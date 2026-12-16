@@ -51,10 +51,12 @@ impl NativeTables {
         let weapons = read_excel(archives, "weapons.txt")?;
         let armor = read_excel(archives, "armor.txt")?;
         let misc = read_excel(archives, "misc.txt")?;
+        let profile = archives.data_profile();
+        let items = [&weapons, &armor, &misc];
         let save = if archives.is_native_base() {
-            TxtSaveTables::from_d2r_base(&isc, &types, [&weapons, &armor, &misc])
+            TxtSaveTables::from_d2r_base_with_profile(&isc, &types, items, profile)
         } else {
-            TxtSaveTables::from_d2r(&isc, &types, [&weapons, &armor, &misc])
+            TxtSaveTables::from_d2r_with_profile(&isc, &types, items, profile)
         }
         .map_err(|detail| io::Error::new(io::ErrorKind::InvalidData, detail))?;
         let stat_cost = stat_cost_bin::read(archives)?;

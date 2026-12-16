@@ -4,6 +4,7 @@
 
 use d2_gs::d2gs_messages::{ServerMessage, s2c};
 use d2_items::item_codec::grouped;
+use d2_tables::DataProfile;
 
 use super::affix::{self, ModList};
 use super::drop::quality;
@@ -11,6 +12,9 @@ use super::generate::{Item, flag, mode, stat};
 use super::pickup::UNIT_ITEM;
 use super::runeword;
 use super::tables::{ItemTables, item_type};
+
+/// Stat IDs the widest profile can address.
+const WIDEST_STAT_COUNT: usize = DataProfile::D2r34Extended.max_stat_count();
 
 /// The Fog bit writer.
 #[derive(Default)]
@@ -340,17 +344,29 @@ fn complex_item(w: &mut BitWriter, tables: &ItemTables, item: &Item, flags: u32,
             }
         }
         if index < 0 || list.is_some() || runeword {
-            w.write(0x1FF, 9);
+            end_stat_list(w, tables);
         }
     }
     Some(())
 }
 
+/// Write a stat ID, as wide as the profile's IDs; the terminator is the highest value.
+fn stat_id(w: &mut BitWriter, profile: DataProfile, id: u32) {
+    w.write(id.min(u32::from(profile.stat_id_terminator())), u32::from(profile.stat_id_bits()));
+}
+
+/// Write the stat ID that ends a modifier list.
+fn end_stat_list(w: &mut BitWriter, tables: &ItemTables) {
+    let profile = tables.data_profile();
+    stat_id(w, profile, u32::from(profile.stat_id_terminator()));
+}
+
 /// Write one modifier list.
 fn stat_list(w: &mut BitWriter, tables: &ItemTables, list: &ModList) -> Option<()> {
-    let mut seen = [0i32; 511];
+    let profile = tables.data_profile();
+    let mut seen = [0i32; WIDEST_STAT_COUNT];
     let raw = |id: u32| list.get(id, 0);
-    for &(key, value) in list.stats.iter().take(0x1FF) {
+    for &(key, value) in list.stats.iter().take(profile.max_stat_count()) {
         let id = key >> 16;
         let param = key & 0xFFFF;
         let save = tables.stat_save.get(id as usize)?;
@@ -373,7 +389,7 @@ fn stat_list(w: &mut BitWriter, tables: &ItemTables, list: &ModList) -> Option<(
         if v == 0 || seen.get(id as usize).is_some_and(|&s| s == v) {
             continue;
         }
-        w.write(id.min(0x1FF), 9);
+        stat_id(w, profile, id);
         if id == 326 {
             continue;
         }
@@ -543,4 +559,32 @@ pub(crate) fn item_message(tables: &ItemTables, item: &Item, item_action: u8, ex
     // Component 6 denotes a dual-wielded secondary arm item, which ground loot cannot be.
     let category = tables.item(item.class_id)?.component();
     Some(s2c::ItemWorld { action: item_action, component: category, item_id: item.guid, bits })
+}
+
+#[cfg(test)]
+mod stat_id_tests {
+    use super::*;
+
+    fn written(profile: DataProfile, ids: &[u32]) -> (Vec<u8>, usize) {
+        let mut w = BitWriter::default();
+        for &id in ids {
+            stat_id(&mut w, profile, id);
+        }
+        let bits = w.bits;
+        (w.into_bytes(), bits)
+    }
+
+    #[test]
+    fn stat_ids_are_nine_bits_except_in_the_extended_profile() {
+        for profile in [DataProfile::Legacy114d, DataProfile::D2r34Vanilla] {
+            assert_eq!(written(profile, &[0x1FF]), (vec![0xFF, 0x01], 9));
+            assert_eq!(written(profile, &[600]), (vec![0xFF, 0x01], 9), "an ID past the field clamps to the terminator");
+            assert_eq!(written(profile, &[510, 3]), (vec![0xFE, 0x07, 0x00], 18));
+        }
+        let extended = DataProfile::D2r34Extended;
+        assert_eq!(written(extended, &[0x3FF]), (vec![0xFF, 0x03], 10));
+        assert_eq!(written(extended, &[511]), (vec![0xFF, 0x01], 10), "a stat past the 9-bit range is a plain ID");
+        assert_eq!(written(extended, &[538, 1022]), (vec![0x1A, 0xFA, 0x0F], 20));
+        assert_eq!(written(extended, &[5000]), (vec![0xFF, 0x03], 10));
+    }
 }

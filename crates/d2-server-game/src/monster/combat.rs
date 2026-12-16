@@ -3453,11 +3453,12 @@ impl Ctx<'_> {
             .map(|f| (f.stats.clone(), f.seed.clone()));
         let mut fallback_seed = seed.clone();
         let d2r34_rules = self.st.rules.uses_d2r34_rules();
+        let data_profile = self.st.rules.data_profile();
         let (damage, unported) = {
             let mut view = skill_cast::UnitView::new(self.st, player);
             // Stat reads and synergy calculations take turns using the same unit view.
             // This includes combat, passive and item lists once at launch.
-            let calc = std::cell::RefCell::new(skills::SkillCalc::new(&rows, &skill_code, &mut view).with_d2r34_rules(d2r34_rules));
+            let calc = std::cell::RefCell::new(skills::SkillCalc::new(&rows, &skill_code, &mut view).with_d2r34_rules(d2r34_rules).with_data_profile(data_profile));
             let read = |id| calc.borrow().unit.stat(id);
             let owner = Owner { stat: &read, class, weapon: weapon.as_ref(), other: other.as_ref(), bonus, skill, merc };
             let mut skill_eval = |skill, code| calc.borrow_mut().missile_skill_param(row.skill, level, skill, code);

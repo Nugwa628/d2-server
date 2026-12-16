@@ -201,7 +201,7 @@ fn native_d2r_stats_installed_admission_states_and_loot_agree() {
         ] {
             let col = fields.col(column).unwrap();
             let original = std::mem::replace(&mut fields.rows[id][col], wrong.to_owned());
-            assert!(check_native_layout(&fields).is_err(), "stat {id} {column}");
+            assert!(check_native_layout(&fields, DataProfile::D2r34Vanilla).is_err(), "stat {id} {column}");
             fields.rows[id][col] = original;
         }
     }

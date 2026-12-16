@@ -107,8 +107,9 @@ impl SkillUnit for UnitView<'_> {
         let unit = self.unit;
         let mut seed = self.st.units[unit as usize].seed.clone();
         let d2r34_rules = self.st.rules.uses_d2r34_rules();
+        let data_profile = self.st.rules.data_profile();
         let mut view = UnitView { st: self.st, unit };
-        let mut calc = SkillCalc::new(&rows, &skill_code, &mut view).with_d2r34_rules(d2r34_rules);
+        let mut calc = SkillCalc::new(&rows, &skill_code, &mut view).with_d2r34_rules(d2r34_rules).with_data_profile(data_profile);
         let mut skill_eval = |skill, code| calc.missile_skill_param(row.skill, level, skill, code);
         let value = missile_special_param_with(&code, &row, param_id, level, Some(&mut seed), Some(&mut skill_eval));
         self.st.units[unit as usize].seed = seed;
@@ -120,8 +121,9 @@ impl SkillUnit for UnitView<'_> {
 /// modelled.
 fn with_calc<R>(st: &mut State, unit: UnitId, f: impl FnOnce(&mut SkillCalc<'_, UnitView<'_>>) -> R) -> (R, Vec<&'static str>) {
     let (rows, code) = st.combat.rules.as_ref().map_or_else(Default::default, |r| (r.skills.clone(), r.skill_code.clone()));
+    let data_profile = st.rules.data_profile();
     let mut view = UnitView { st, unit };
-    let mut calc = SkillCalc::new(&rows, &code, &mut view);
+    let mut calc = SkillCalc::new(&rows, &code, &mut view).with_data_profile(data_profile);
     let value = f(&mut calc);
     let unported = std::mem::take(&mut calc.unported);
     (value, unported)
@@ -583,8 +585,9 @@ impl Ctx<'_> {
         let (rows, skill_code) =
             self.combat_rules().map_or_else(Default::default, |r| (r.skills.clone(), r.skill_code.clone()));
         let d2r34_rules = self.st.rules.uses_d2r34_rules();
+        let data_profile = self.st.rules.data_profile();
         let mut view = UnitView { st: self.st, unit: owner };
-        let mut calc = SkillCalc::new(&rows, &skill_code, &mut view).with_d2r34_rules(d2r34_rules);
+        let mut calc = SkillCalc::new(&rows, &skill_code, &mut view).with_d2r34_rules(d2r34_rules).with_data_profile(data_profile);
         let mut skill_eval = |skill, code| calc.missile_skill_param(row.skill, level, skill, code);
         let mut host = MissileCalcHost { code: &code, row, level, frame, depth: 0, seed, skill_eval: Some(&mut skill_eval) };
         let value = code.get(offset as usize..).filter(|b| !b.is_empty()).map_or(0, |blob| skills::evaluate(blob, &mut host));
@@ -605,7 +608,7 @@ impl Ctx<'_> {
     }
 
     /// Evaluate a skill formula at the given level.
-    pub(super) fn skill_calc_value(&mut self, unit: UnitId, offset: i32, skill: i32, level: i32) -> i32 {
+    pub(crate) fn skill_calc_value(&mut self, unit: UnitId, offset: i32, skill: i32, level: i32) -> i32 {
         self.skill_calc(unit, |c| c.calc(offset, skill, level))
     }
 

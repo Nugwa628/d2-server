@@ -2,6 +2,7 @@
 
 use super::excel::{Field, FieldType as T, Link as L, Sheet, compile_sheet};
 use super::{Ctx, ErrorKind, LinkId, Note, compile_native};
+use crate::DataProfile;
 
 fn strings(key: &[u8]) -> u16 {
     if key == b"label" { 44000 } else { 0 }
@@ -50,6 +51,18 @@ fn native_rejects_unrepresentable_maps_buffers_and_values() {
     let mut classic = Ctx::new(&strings);
     assert_eq!(compile_sheet(&mut classic, &sheet, &fields, 1).unwrap(), [999u16 as u8]);
     assert_eq!(classic.notes[0].note, Note::ValueOutOfRange { bytes: 1 });
+}
+
+#[test]
+fn extended_wraps_out_of_range_cells_like_the_game_while_vanilla_refuses_them() {
+    let sheet = Sheet::parse(&mut Ctx::native(&strings), b"number\r\n999\r\n").unwrap();
+    let fields = [Field::new("number", T::Char, 0, 0, L::None)];
+    let mut vanilla = Ctx::for_profile(DataProfile::D2r34Vanilla, &strings);
+    let error = compile_sheet(&mut vanilla, &sheet, &fields, 1).unwrap_err();
+    assert_eq!(error.kind, ErrorKind::ValueOutOfRange { bytes: 1 });
+    let mut extended = Ctx::for_profile(DataProfile::D2r34Extended, &strings);
+    assert_eq!(compile_sheet(&mut extended, &sheet, &fields, 1).unwrap(), [999u16 as u8]);
+    assert_eq!(extended.notes[0].note, Note::ValueOutOfRange { bytes: 1 });
 }
 
 #[test]

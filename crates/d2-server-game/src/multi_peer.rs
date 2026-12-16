@@ -846,7 +846,7 @@ pub fn route_native_realm_logons(
 ) -> io::Result<()> {
     profile.validate()?;
     if !profile.shared_stash()
-        && (profile.layout != 2 || profile.capabilities != d2_gs::d2r::ALL_CAPABILITIES)
+        && (profile.layout != 2 || profile.capabilities & !d2_gs::d2r::CAP_WIDE_STATS != d2_gs::d2r::ALL_CAPABILITIES)
     {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,

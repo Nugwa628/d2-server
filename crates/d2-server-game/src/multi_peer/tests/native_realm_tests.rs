@@ -1,6 +1,7 @@
 //! Native negotiation ends at the realm router. The game owns the character.
 
 use super::d2r_tests::{PROFILE, connect, expect_bytes};
+use crate::DataProfile;
 use super::*;
 use crate::egress::{
     direct::SHUTDOWN_BROADCAST,
@@ -147,6 +148,45 @@ fn only_matching_selection_reaches_the_realm_catalogue() {
         stop.request_stop();
         router.join().unwrap().unwrap();
     });
+}
+
+/// Both directions of the wide-stats capability: the negotiation has no common subset.
+#[test]
+fn wide_stats_capability_must_match_the_listener_exactly() {
+    let extended = Profile::for_data_profile(PROFILE.build, ALL_CAPABILITIES, DataProfile::D2r34Extended);
+    assert!(extended.supports(d2r::CAP_WIDE_STATS) && !PROFILE.supports(d2r::CAP_WIDE_STATS));
+    assert_eq!(extended.data_profile(), DataProfile::D2r34Extended);
+    assert_eq!((extended.stat_id_bits(), extended.stat_id_terminator()), (10, 0x3FF));
+    for (listener_profile, accepted, refused) in [(extended, extended, PROFILE), (PROFILE, PROFILE, extended)] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let stop = StopHandle::until_owner_panics();
+        thread::scope(|scope| {
+            let router = scope.spawn(|| {
+                route_native_realm_logons(
+                    listener,
+                    Compression::Raw,
+                    None,
+                    1,
+                    &stop,
+                    listener_profile,
+                    &mut |_| unreachable!(),
+                )
+            });
+            let mut socket = connect(address);
+            expect_bytes(&mut socket, &listener_profile.hello().unwrap());
+            socket.write_all(&refused.select(&refused.hello().unwrap()).unwrap()).unwrap();
+            let mut result = [0; PROFILE_LEN];
+            socket.read_exact(&mut result).unwrap();
+            assert_eq!(refused.accepted(&result).unwrap_err().kind(), io::ErrorKind::ConnectionRefused);
+            assert_eq!(socket.read(&mut [0]).unwrap(), 0);
+            let mut socket = connect(address);
+            d2r::negotiate_client(&mut socket, accepted).unwrap();
+            expect_bytes(&mut socket, &open_game::GREETING_RAW);
+            stop.request_stop();
+            router.join().unwrap().unwrap();
+        });
+    }
 }
 
 fn ticket() -> JoinTicket {

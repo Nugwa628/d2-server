@@ -1,14 +1,12 @@
 use std::{collections::HashSet, io, str};
 
-use d2_tables::table::Table;
+use d2_tables::{DataProfile, table::Table};
 use crate::data_source::DataSource;
 
 const BIN_MEMBER: &str = r"data\global\excel\itemstatcost.bin";
 const TXT_MEMBER: &str = r"data\global\excel\itemstatcost.txt";
-// Compiled stat tables contain at most 0x1ff records of 0x144 bytes each.
+// Compiled stat tables hold one 0x144-byte record per stat ID the profile can address.
 const RECORD_BYTES: usize = 0x144;
-const MAX_RECORDS: usize = 0x1ff;
-const MAX_BIN_BYTES: u32 = (4 + MAX_RECORDS * RECORD_BYTES) as u32;
 const STAT_NAME_COLUMN: usize = 1;
 pub(super) const ROSTER_LEVEL_STAT: u32 = 12;
 pub(super) const EXPERIENCE_STAT: u32 = 13;
@@ -41,6 +39,14 @@ pub(super) struct RosterLevelEncoding(());
 pub(super) struct SavedVitalsEncoding(());
 pub(super) struct AuthoredStrengthEncoding(());
 
+const fn max_records(profile: DataProfile) -> usize {
+    profile.max_stat_count()
+}
+
+const fn max_bin_bytes(profile: DataProfile) -> u32 {
+    (4 + max_records(profile) * RECORD_BYTES) as u32
+}
+
 pub(super) fn read(archives: &mut DataSource) -> io::Result<Table> {
     read_for_admission(archives).map(|(table, _)| table)
 }
@@ -49,8 +55,9 @@ pub(super) fn read_for_admission(
     archives: &mut DataSource,
 ) -> io::Result<(Table, AdmissionStatEncodings)> {
     let native = archives.is_native_d2r();
+    let profile = archives.data_profile();
     let Some(binary) = archives
-        .read_gameplay_bounded(BIN_MEMBER, MAX_BIN_BYTES)
+        .read_gameplay_bounded(BIN_MEMBER, max_bin_bytes(profile))
         .map_err(io::Error::other)?
     else {
         if native {
@@ -85,7 +92,7 @@ pub(super) fn read_for_admission(
         };
         return Ok((table, encodings));
     };
-    let mut fields = decode_compiled(&binary.bytes, native).map_err(|detail| {
+    let mut fields = decode_compiled(&binary.bytes, native, profile).map_err(|detail| {
         invalid_data(format!("{BIN_MEMBER} from {}: {detail}", binary.archive))
     })?;
 
@@ -96,7 +103,7 @@ pub(super) fn read_for_admission(
         .map_err(io::Error::other)?
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, TXT_MEMBER))?;
     if native {
-        attach_native_stats(&mut fields, &names.bytes).and_then(|()| check_native_layout(&fields))
+        attach_native_stats(&mut fields, &names.bytes).and_then(|()| check_native_layout(&fields, profile))
     } else {
         attach_names(&mut fields, &names.bytes)
     }
@@ -370,12 +377,12 @@ fn zero_text_field(table: &Table, row: &[String], field: &str) -> bool {
         .is_some_and(|cell| cell.trim().bytes().all(|byte| byte == b'0'))
 }
 
-fn decode_compiled(bytes: &[u8], native: bool) -> Result<Table, String> {
+fn decode_compiled(bytes: &[u8], native: bool, profile: DataProfile) -> Result<Table, String> {
     let (count, records) = bytes
         .split_first_chunk::<4>()
         .ok_or("missing record count")?;
     let count = u32::from_le_bytes(*count) as usize;
-    if !(1..=MAX_RECORDS).contains(&count) {
+    if !(1..=max_records(profile)).contains(&count) {
         return Err(format!("invalid record count {count}"));
     }
     if records.len() != count * RECORD_BYTES {
@@ -500,12 +507,16 @@ fn attach_native_stats(fields: &mut Table, bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-fn check_native_layout(fields: &Table) -> Result<(), String> {
+fn check_native_layout(fields: &Table, profile: DataProfile) -> Result<(), String> {
     if fields.rows.len() < 368 {
         return Err(format!(
             "expected at least 368 native stats, got {}",
             fields.rows.len()
         ));
+    }
+    // An extended package authors its own encodings; the saved-item codec reads them from the table.
+    if profile.is_extended() {
+        return Ok(());
     }
     // Items store biased resistances. State lists send signed resistances
     // directly. The immunity bonuses are unsigned in both streams.
@@ -643,8 +654,12 @@ mod tests {
         saved_stats::{SavedQ8Word, SavedResourceWords, SavedStatSchema, SavedVitalsWords},
     };
 
+    const VANILLA: DataProfile = DataProfile::D2r34Vanilla;
+    const MAX_RECORDS: usize = max_records(VANILLA);
+    const MAX_BIN_BYTES: u32 = max_bin_bytes(VANILLA);
+
     fn decode(bytes: &[u8]) -> Result<Table, String> {
-        decode_compiled(bytes, false)
+        decode_compiled(bytes, false, VANILLA)
     }
 
     fn compiled_rows(count: u16) -> Vec<u8> {
@@ -666,7 +681,7 @@ mod tests {
         let mut bytes = compiled_rows(2);
         record(&mut bytes, 1)[0x09] = 16;
         record(&mut bytes, 1)[0x18] = 8;
-        let mut fields = decode_compiled(&bytes, true).unwrap();
+        let mut fields = decode_compiled(&bytes, true, VANILLA).unwrap();
         let source = concat!(
             "Stat\t*ID\tCSvBits\tCSvParam\tSaved\tCSvSigned\tSave Bits\tSave Add\tSave Param Bits\tSend Bits\tSend Param Bits\tSigned\tValShift\n",
             "first\t1\t\t\t\t\t\t\t\t\t\t\t\nExpansion\n",
@@ -675,7 +690,7 @@ mod tests {
         attach_native_stats(&mut fields, source.as_bytes()).unwrap();
         assert_eq!(fields.get(&fields.rows[0], "ID"), "0");
         assert_eq!(fields.get(&fields.rows[1], "Stat"), "second");
-        assert!(check_native_layout(&fields).is_err());
+        assert!(check_native_layout(&fields, VANILLA).is_err());
         for (old, new) in [
             ("*ID", "ID"),
             ("second", "FIRST"),
@@ -688,7 +703,7 @@ mod tests {
             assert!(attach_native_stats(&mut fields, source.replace(old, new).as_bytes()).is_err());
         }
         record(&mut bytes, 1)[0x18] = 32;
-        assert!(decode_compiled(&bytes, true).is_err());
+        assert!(decode_compiled(&bytes, true, VANILLA).is_err());
     }
 
     fn write_archive(dir: &Path, name: &str, members: &[(&str, &[u8])]) {
@@ -843,6 +858,27 @@ mod tests {
         let max = compiled_rows(MAX_RECORDS as u16);
         assert_eq!(max.len(), MAX_BIN_BYTES as usize);
         assert_eq!(decode(&max).unwrap().rows.len(), MAX_RECORDS);
+    }
+
+    #[test]
+    fn extended_profile_addresses_ten_bit_stat_ids() {
+        const EXTENDED: DataProfile = DataProfile::D2r34Extended;
+        let widened = compiled_rows(539);
+        assert_eq!(decode_compiled(&widened, false, EXTENDED).unwrap().rows.len(), 539);
+        assert_eq!(
+            decode_compiled(&widened, false, VANILLA).err().as_deref(),
+            Some("invalid record count 539")
+        );
+        let max = compiled_rows(max_records(EXTENDED) as u16);
+        assert_eq!(max.len(), max_bin_bytes(EXTENDED) as usize);
+        assert_eq!(decode_compiled(&max, false, EXTENDED).unwrap().rows.len(), 1023);
+        let excessive = (max_records(EXTENDED) as u32 + 1).to_le_bytes();
+        assert_eq!(
+            decode_compiled(&excessive, false, EXTENDED).err().as_deref(),
+            Some("invalid record count 1024")
+        );
+        assert_eq!(max_records(VANILLA), 0x1ff);
+        assert_eq!(max_bin_bytes(VANILLA), (4 + 0x1ff * RECORD_BYTES) as u32);
     }
 
     #[test]

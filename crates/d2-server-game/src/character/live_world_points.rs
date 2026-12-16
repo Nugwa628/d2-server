@@ -107,6 +107,14 @@ pub(crate) fn skill_max_level(row: &SkillAllocRow) -> i32 {
     if row.maxlvl > 0 { i32::from(row.maxlvl) } else { 20 }
 }
 
+/// Skill points the rank after `rank` costs: `skpoints` evaluated at `rank`, one without a formula, none if negative or unreachable.
+pub(crate) fn skill_point_cost_with(skpoints: i32, rank: i32, eval: impl FnOnce(i32, i32) -> Option<i32>) -> Option<i32> {
+    if skpoints < 0 {
+        return Some(1);
+    }
+    eval(skpoints, rank).filter(|&cost| cost >= 0)
+}
+
 /// Weighted lockout duration for repeated sync warps.
 pub(crate) fn sync_warp_penalty_frames(roll_mod_100: i32) -> u32 {
     let mut rem = roll_mod_100;
@@ -387,7 +395,7 @@ impl LiveWorld {
 
     /// Check the requested skill's class, availability, attributes and rank limit. Require the
     /// listed level plus the current base rank and at least one base point in each prerequisite.
-    /// Spend one point, refresh passives and pets and send the new rank (0x21).
+    /// Spend the `skpoints` cost of the next rank, refresh passives and pets and send the new rank (0x21).
     pub(super) fn alloc_skill_point(&mut self, index: usize, packet: &[u8]) {
         if packet.len() != 3 {
             return;
@@ -422,8 +430,7 @@ impl LiveWorld {
             self.game.clients[index].queue_packet(&pkt);
             return;
         }
-        // A skill point cost of -1 means one point per rank.
-        let cost = 1i32;
+        let Some(cost) = self.skill_point_cost(unit_id, skill_id, &row, cur_base) else { return };
         let available = self.area.st.units[unit_id as usize].base_stats().get(&STAT_NEWSKILLS).copied().unwrap_or(0);
         if available < cost {
             return;
@@ -454,6 +461,15 @@ impl LiveWorld {
         if skill_id == crate::monster::live::combat::skill_hex::LEVITATE && crate::item::stats::warlock_equipment(&self.area.st, unit_id) {
             self.area.with_ctx(|ctx| ctx.refresh_carried_equipment(unit_id));
         }
+    }
+
+    /// Skill points the rank after `rank` costs for this player, see [`skill_point_cost_with`].
+    fn skill_point_cost(&mut self, unit_id: UnitId, skill_id: i32, row: &SkillAllocRow, rank: i32) -> Option<i32> {
+        let code_len = self.area.st.combat.rules.as_ref().map_or(0, |rules| rules.skill_code.len());
+        skill_point_cost_with(row.skpoints, rank, |offset, level| {
+            let reachable = usize::try_from(offset).is_ok_and(|offset| offset < code_len);
+            reachable.then(|| self.area.with_ctx(|ctx| ctx.skill_calc_value(unit_id, offset, skill_id, level)))
+        })
     }
 
     /// Check class, availability, level, prerequisites and attributes.
@@ -520,25 +536,17 @@ impl LiveWorld {
             .filter(|&id| tables.skill_alloc.get(id as usize).is_some_and(|row| i32::from(row.charclass) == player_class))
             .collect();
         let mut refunded_skills = 0i32;
-        let class_skills: Vec<(i32, SkillAllocRow)> = tables
-            .skill_alloc
-            .iter()
-            .enumerate()
-            .filter(|(_, r)| i32::from(r.charclass) == player_class)
-            .map(|(id, &r)| (id as i32, r))
-            .collect();
-        for (skill_id, row) in class_skills {
-            let level = self
-                .area
-                .st
-                .combat
-                .skill_levels
-                .get(&unit_id)
-                .and_then(|m| m.get(&skill_id))
-                .copied()
-                .unwrap_or(0);
+        // Price every rank before any skill is cleared, since a formula may read other ranks.
+        let mut class_skills = Vec::new();
+        for (id, &row) in tables.skill_alloc.iter().enumerate().filter(|(_, r)| i32::from(r.charclass) == player_class) {
+            let skill_id = id as i32;
+            let level = self.area.st.combat.skill_levels.get(&unit_id).and_then(|m| m.get(&skill_id)).copied().unwrap_or(0);
+            let refund = (0..level).fold(0i32, |sum, rank| sum.wrapping_add(self.skill_point_cost(unit_id, skill_id, &row, rank).unwrap_or(1)));
+            class_skills.push((skill_id, row, level, refund));
+        }
+        for (skill_id, row, level, refund) in class_skills {
             if level > 0 || grants.contains(&skill_id) {
-                refunded_skills = refunded_skills.wrapping_add(level);
+                refunded_skills = refunded_skills.wrapping_add(refund);
                 if let Some(m) = self.area.st.combat.skill_levels.get_mut(&unit_id) {
                     m.remove(&skill_id);
                 }
@@ -937,6 +945,78 @@ mod tests {
         assert_eq!(skill_max_level(&row), 1);
         row.maxlvl = 20;
         assert_eq!(skill_max_level(&row), 20);
+    }
+
+    struct RankUnit {
+        seed: crate::seed::Seed,
+        rank: i32,
+        /// Base rank of skill 1.
+        rival: i32,
+    }
+
+    impl crate::monster::live::combat::skills::SkillUnit for RankUnit {
+        fn stat(&self, _id: u32) -> i32 {
+            0
+        }
+        fn base_level(&self, skill: i32) -> Option<i32> {
+            Some(if skill == 1 { self.rival } else { self.rank })
+        }
+        fn total_level(&self, skill: i32) -> i32 {
+            if skill == 1 { self.rival } else { self.rank }
+        }
+        fn seed(&mut self) -> &mut crate::seed::Seed {
+            &mut self.seed
+        }
+        fn attack_rate(&self) -> i32 {
+            0
+        }
+        fn is_player(&self) -> bool {
+            true
+        }
+    }
+
+    /// The cost `formula` charges for the rank after `rank`, compiled and run on the shared calc VM.
+    fn formula_cost(formula: &str, rank: i32) -> Option<i32> {
+        formula_cost_with_rival(formula, rank, 0)
+    }
+
+    fn formula_cost_with_rival(formula: &str, rank: i32, rival: i32) -> Option<i32> {
+        use d2_tables::calc::{CalcKind, MapResolver, compile};
+        let resolver = MapResolver::default().skill("rival", 1).skill_calc("lvl", 0x10).skill_calc("blvl", 0x29).skill_calc("ulvl", 0x28);
+        let code = compile(formula.as_bytes(), CalcKind::Skills, &resolver).unwrap();
+        let rows = [crate::monster::live::combat::SkillRow::default(); 2];
+        let mut unit = RankUnit { seed: crate::seed::Seed::from_words(1, 2), rank, rival };
+        let mut calc = crate::monster::live::combat::skills::SkillCalc::new(&rows, &code, &mut unit);
+        skill_point_cost_with(0, rank, |offset, level| Some(calc.calc(offset, 0, level)))
+    }
+
+    #[test]
+    fn skill_point_cost_is_one_without_a_formula() {
+        for rank in [0, 7, 19] {
+            assert_eq!(skill_point_cost_with(-1, rank, |_, _| unreachable!("no formula to run")), Some(1));
+        }
+    }
+
+    #[test]
+    fn skill_point_cost_follows_the_formula_at_the_current_rank() {
+        assert_eq!(formula_cost("1", 3), Some(1));
+        assert_eq!(formula_cost("3", 0), Some(3));
+        let by_level = |rank| formula_cost("(lvl >= 5) ? 2 : 1", rank);
+        assert_eq!([0, 4, 5, 12].map(by_level), [Some(1), Some(1), Some(2), Some(2)]);
+        let by_base = |rank| formula_cost("1 + ((blvl >= 1) ? 1 : 0)", rank);
+        assert_eq!([0, 1, 9].map(by_base), [Some(1), Some(2), Some(2)]);
+        assert_eq!(formula_cost("lvl * 2 + 1", 4), Some(9));
+    }
+
+    #[test]
+    fn skill_point_cost_allows_free_ranks_and_refuses_negative_or_unreachable_formulas() {
+        assert_eq!(formula_cost("0", 3), Some(0));
+        assert_eq!(formula_cost("(lvl >= 5) ? 0 : 1", 5), Some(0));
+        assert_eq!(formula_cost("(lvl >= 5) ? 0 : 1", 4), Some(1));
+        assert_eq!(formula_cost("lvl - 10", 2), None);
+        let exclusive = "(skill('rival'.blvl) == 0) ? 1 : 99";
+        assert_eq!([0, 3].map(|rival| formula_cost_with_rival(exclusive, 0, rival)), [Some(1), Some(99)]);
+        assert_eq!(skill_point_cost_with(40, 0, |_, _| None), None, "an offset outside the code never runs");
     }
 
     #[test]

@@ -8,6 +8,7 @@
 use super::link::{LinkId, LinkMisuse, NAME_LEN, pad_code};
 use super::linkers::Linker;
 use super::{CompileError, Ctx, ErrorKind, Note};
+use crate::DataProfile;
 
 /// How a cell is stored in the record. Some types are not used by the shipped column layouts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -681,7 +682,8 @@ pub(super) fn compile_fields(
 }
 
 fn out_of_range(ctx: &mut Ctx<'_>, bytes: u8, line: Option<u32>, column: String, cell: &[u8]) -> Result<(), CompileError> {
-    if ctx.uses_d2r_schema() {
+    // Only vanilla D2R refuses a cell the game would wrap by a C integer cast.
+    if ctx.data_profile() == DataProfile::D2r34Vanilla {
         return Err(ctx.error(ErrorKind::ValueOutOfRange { bytes }, line, Some(column), Some(cell)));
     }
     ctx.note(Note::ValueOutOfRange { bytes }, line, Some(column), Some(cell));

@@ -1031,6 +1031,7 @@ impl DataSource {
     fn compile_own(&mut self) -> Result<Arc<CompiledTables>, ArchiveError> {
         let strings = self.load_strings()?;
         let native = self.is_native_d2r();
+        let data_profile = self.data_profile;
         // Whether the override directory holds a text table is known before the compile, which
         // may stop at a table that neither holds.
         let mut legacy_override = self.kind == DataKind::Legacy
@@ -1083,7 +1084,7 @@ impl DataSource {
         };
         let compiled = strings.with_lookup(|lookup| {
             if native {
-                data_tables::compile_native(&mut source, lookup)
+                data_tables::compile_for_profile(data_profile, &mut source, lookup)
             } else if legacy_override || (is_legacy && has_mod_hooks) {
                 data_tables::compile_legacy_overrides(&mut source, lookup)
             } else {

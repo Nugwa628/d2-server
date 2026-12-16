@@ -755,7 +755,7 @@ pub fn serve_with_stash(config: Config, shared_stash: bool) -> io::Result<()> {
         if !config.live_world {
             return Err(invalid_input("native realm requires a live world"));
         }
-        let profile = crate::tcpip::native_profile_with_stash(archives.data_build().map_err(io::Error::other)?, shared_stash)?;
+        let profile = crate::tcpip::native_profile_for(archives.data_build().map_err(io::Error::other)?, shared_stash, data_root.data_profile())?;
         let rotw = Arc::new(NativeTables::read(&mut archives)?);
         let mut base_archives = data_root.for_native_edition(1).open(true).map_err(io::Error::other)?;
         let base = Arc::new(NativeTables::read(&mut base_archives)?);

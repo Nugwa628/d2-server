@@ -20,6 +20,7 @@ use std::{
     time::Instant,
 };
 
+use crate::DataProfile;
 use crate::admission::{Admission, Tables};
 
 use d2_gs::{
@@ -780,7 +781,7 @@ pub(crate) fn serve_session_with_world(
 
 fn host_profile(root: &DataRoot, build: Option<u32>, shared_stash: bool) -> io::Result<Option<Profile>> {
     if root.is_native_d2r() {
-        native_profile_with_stash(build, shared_stash).map(Some)
+        native_profile_for(build, shared_stash, root.data_profile()).map(Some)
     } else if shared_stash {
         Err(invalid_input("--shared-stash requires --d2r"))
     } else {
@@ -788,20 +789,18 @@ fn host_profile(root: &DataRoot, build: Option<u32>, shared_stash: bool) -> io::
     }
 }
 
-pub(crate) fn native_profile_with_stash(build: Option<u32>, shared_stash: bool) -> io::Result<Profile> {
-    if !shared_stash {
-        return native_profile(build);
-    }
-    let build = build.filter(|&build| build == 95032)
-        .ok_or_else(|| invalid_input("--shared-stash requires D2R build 95032"))?;
-    let profile = Profile::new(build, d2_gs::d2r::STASH_CAPABILITIES);
-    profile.validate()?;
-    Ok(profile)
-}
-
-pub(crate) fn native_profile(build: Option<u32>) -> io::Result<Profile> {
+/// The wire profile a native host offers; the extended data profile adds the wide-stat capability.
+pub(crate) fn native_profile_for(build: Option<u32>, shared_stash: bool, data_profile: DataProfile) -> io::Result<Profile> {
     let build = build.ok_or_else(|| invalid_input("missing native D2R build"))?;
-    let profile = Profile::new(build, ALL_CAPABILITIES);
+    let capabilities = if shared_stash {
+        if build != 95032 {
+            return Err(invalid_input("--shared-stash requires D2R build 95032"));
+        }
+        d2_gs::d2r::STASH_CAPABILITIES
+    } else {
+        ALL_CAPABILITIES
+    };
+    let profile = Profile::for_data_profile(build, capabilities, data_profile);
     profile.validate()?;
     Ok(profile)
 }
@@ -2029,6 +2028,25 @@ mod tests {
         assert!(!legal_player_name(&[b'A'; NAME_FIELD]));
         assert_eq!(terminated(&field(b"Name")), Some(&b"Name"[..]));
         assert_eq!(terminated(&[b'A'; NAME_FIELD]), None);
+    }
+
+    #[test]
+    fn native_profile_offers_wide_stats_only_for_the_extended_data_profile() {
+        use d2_gs::d2r::{CAP_WIDE_STATS, EXTENDED_CAPABILITIES, EXTENDED_STASH_CAPABILITIES, STASH_CAPABILITIES};
+        let vanilla = native_profile_for(Some(95032), false, DataProfile::D2r34Vanilla).unwrap();
+        assert_eq!(vanilla.capabilities, ALL_CAPABILITIES);
+        let extended = native_profile_for(Some(95032), false, DataProfile::D2r34Extended).unwrap();
+        assert_eq!(extended.capabilities, EXTENDED_CAPABILITIES);
+        assert!(extended.supports(CAP_WIDE_STATS) && !vanilla.supports(CAP_WIDE_STATS));
+        let stash = native_profile_for(Some(95032), true, DataProfile::D2r34Vanilla).unwrap();
+        assert_eq!(stash.capabilities, STASH_CAPABILITIES);
+        let wide_stash = native_profile_for(Some(95032), true, DataProfile::D2r34Extended).unwrap();
+        assert_eq!(wide_stash.capabilities, EXTENDED_STASH_CAPABILITIES);
+        assert!(wide_stash.shared_stash());
+        for profile in [DataProfile::D2r34Vanilla, DataProfile::D2r34Extended] {
+            assert!(native_profile_for(Some(93847), true, profile).is_err(), "shared storage needs build 95032");
+            assert!(native_profile_for(None, false, profile).is_err());
+        }
     }
 
     #[test]

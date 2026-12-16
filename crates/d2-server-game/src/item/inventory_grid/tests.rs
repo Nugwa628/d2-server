@@ -160,3 +160,57 @@ fn installed_native_inventory_matches_the_top_level_text_table() {
         assert!(archives.later_report().notes().is_empty());
     }
 }
+
+fn grid_table(rows: &[(&str, u8, u8)]) -> Table {
+    let mut text = String::from("class\tgridX\tgridY\n");
+    for (index, &(name, x, y)) in rows.iter().enumerate() {
+        if index == 10 {
+            text.push_str("Expansion\t\t\n");
+        }
+        text.push_str(&format!("{name}\t{x}\t{y}\n"));
+    }
+    Table::parse("inventory.txt", text.as_bytes())
+}
+
+/// An extended package's grids: 10x6 backpacks, a 10x8 cube and a 16x16 hireling-free big bank.
+fn extended_rows() -> Vec<(&'static str, u8, u8)> {
+    let mut rows = vec![("Amazon", 10, 6), ("Sorceress", 10, 6), ("Necromancer", 10, 6), ("Paladin", 10, 6), ("Barbarian", 10, 6)];
+    rows.extend([("Monster", 10, 10), ("Trade Page 1", 10, 4), ("Trade Page 2", 10, 4), ("Bank Page 1", 6, 4)]);
+    rows.extend([("Transmogrify Box Page 1", 10, 8), ("Big Bank Page 1", 16, 16), ("Hireling", 0, 0)]);
+    rows.extend([("Druid", 10, 6), ("Assassin", 10, 6), ("Warlock", 10, 6)]);
+    rows.extend([("Amazon2", 10, 6), ("Sorceress2", 10, 6), ("Necromancer2", 10, 6), ("Paladin2", 10, 6), ("Barbarian2", 10, 6)]);
+    rows.extend([("Monster2", 10, 10), ("Trade Page 1-2", 10, 4), ("Trade Page 2-2", 10, 4), ("Bank Page2", 6, 4)]);
+    rows.extend([("Transmogrify Box2", 10, 8), ("Big Bank Page2", 16, 16), ("Hireling2", 0, 0)]);
+    rows.extend([("Druid2", 10, 6), ("Assassin2", 10, 6), ("Warlock2", 10, 6)]);
+    rows
+}
+
+#[test]
+fn native_grids_follow_the_table_for_ten_by_six_backpacks_and_ten_by_eight_cubes() {
+    let table = grid_table(&extended_rows());
+    let grids = InventoryGrids::from_table(&table, Layout::Native);
+    assert!(grids.uses_d2r_layout());
+    for class in 0..=7 {
+        assert_eq!(grids.native_backpack(class, 3), Some([10, 6]), "class {class}");
+        assert_eq!(grids.page(i32::from(class), PAGE_INVENTORY, true, true), Some((10, 6)));
+    }
+    assert_eq!(grids.page(0, 3, true, false), Some((10, 8)), "the cube page");
+    assert_eq!(grids.page(0, 1, true, false), Some((10, 4)));
+    assert_eq!(grids.page(0, 2, true, false), Some((10, 4)));
+    assert_eq!(grids.page(0, 4, false, false), Some((6, 4)), "the classic stash");
+    assert_eq!(grids.page(0, 4, true, false), Some((16, 16)), "the big stash page reads its own dimensions");
+    let second = grids.layout.class_row(0, true, true).unwrap();
+    assert_eq!(grids.dimensions(second), Some((10, 6)));
+    assert_eq!(grids.dimensions(grids.layout.hireling_row(false)), None);
+}
+
+#[test]
+fn grid_dimensions_are_not_fixed_by_the_vanilla_sizes() {
+    let mut rows = extended_rows();
+    rows[0] = ("Amazon", 12, 8);
+    rows[9] = ("Transmogrify Box Page 1", 12, 10);
+    let grids = InventoryGrids::from_table(&grid_table(&rows), Layout::Native);
+    assert_eq!(grids.native_backpack(0, 3), Some([12, 8]));
+    assert_eq!(grids.page(0, 3, true, false), Some((12, 10)));
+    assert_eq!(grids.native_backpack(1, 3), Some([10, 6]));
+}

@@ -4,9 +4,7 @@ use super::tables::level_breakpoints;
 use super::{SkillRow, cstat};
 use crate::monster::hit::apply_percent;
 use crate::seed::Seed;
-
-/// Argument counts for min, max, rand, skill, miss, stat and sklvl.
-pub(crate) const CALC_METHOD_ARGS: [u8; 7] = [2, 2, 2, 2, 2, 2, 3];
+use d2_tables::DataProfile;
 
 /// The `tohit` parameter reads attack rate.
 const STAT_TOHIT: i32 = 19;
@@ -14,132 +12,16 @@ const STAT_TOHIT: i32 = 19;
 const ITEMSTATCOST_ROWS: i32 = 359;
 const NATIVE_ITEMSTATCOST_ROWS: i32 = 368;
 
-/// Method calls and parameter reads for the formula evaluator.
-pub(crate) trait CalcHost {
-    /// The parameter callback (opcodes 4, 5, 6); the code is truncated to a byte by the
-    /// callback's signature.
-    fn param(&mut self, code: u8) -> i32;
-    /// Method `index` of the table, called with the popped operands oldest first.
-    fn method(&mut self, index: usize, a: i32, b: i32, c: i32) -> i32;
-    /// The method's argument count, `None` past the table.
-    fn arg_count(&self, index: usize) -> Option<u8>;
-}
+pub(crate) use d2_tables::calc::{CalcHost, eval_with_host as evaluate};
 
-/// Evaluate stack bytecode. Opcodes 4 through 9 read parameters or signed literals at three
-/// widths. Division by zero yields zero and nonpositive powers give one. Empty pops read zero and
-/// full stacks drop pushes. Unknown opcodes return the top value, but running off the end returns
-/// zero.
-pub(crate) fn evaluate(code: &[u8], host: &mut impl CalcHost) -> i32 {
-    let len = code.len();
-    if len == 0 {
-        return 0;
-    }
-    let mut stack = [0i32; 64];
-    let mut n = 0usize;
-    let pop = |stack: &[i32; 64], n: &mut usize| -> i32 {
-        if *n == 0 {
-            0
-        } else {
-            *n -= 1;
-            stack[*n]
-        }
-    };
-    let push = |stack: &mut [i32; 64], n: &mut usize, value: i32| {
-        if *n < 64 {
-            stack[*n] = value;
-            *n += 1;
-        }
-    };
-    let byte = |at: usize| code.get(at).copied().unwrap_or(0);
-    let half = |at: usize| i16::from_le_bytes([byte(at), byte(at + 1)]);
-    let word = |at: usize| i32::from_le_bytes([byte(at), byte(at + 1), byte(at + 2), byte(at + 3)]);
-    let mut pc = 0usize;
-    loop {
-        let operand = pc + 1;
-        let mut next = operand;
-        match code[pc] {
-            op @ (4 | 5 | 6 | 7 | 8 | 9) => {
-                if operand >= len {
-                    return 0;
-                }
-                let (value, size) = match op {
-                    4 => (host.param(byte(operand)), 1),
-                    5 => (host.param(half(operand) as u8), 2),
-                    6 => (host.param(word(operand) as u8), 4),
-                    7 => (i32::from(byte(operand) as i8), 1),
-                    8 => (i32::from(half(operand)), 2),
-                    _ => (word(operand), 4),
-                };
-                push(&mut stack, &mut n, value);
-                next = operand + size;
-            }
-            1 => {
-                let index = usize::from(byte(operand));
-                next = operand + 1;
-                match host.arg_count(index) {
-                    Some(3) => {
-                        let c = pop(&stack, &mut n);
-                        let b = pop(&stack, &mut n);
-                        let a = pop(&stack, &mut n);
-                        let value = host.method(index, a, b, c);
-                        push(&mut stack, &mut n, value);
-                    }
-                    Some(count @ 0..=2) => {
-                        let (a, b) = match count {
-                            2 => {
-                                let b = pop(&stack, &mut n);
-                                (pop(&stack, &mut n), b)
-                            }
-                            1 => (pop(&stack, &mut n), 0),
-                            _ => (0, 0),
-                        };
-                        let value = host.method(index, a, b, 0);
-                        push(&mut stack, &mut n, value);
-                    }
-                    _ => push(&mut stack, &mut n, 0),
-                }
-            }
-            op @ 10..=20 => {
-                let b = pop(&stack, &mut n);
-                let a = pop(&stack, &mut n);
-                let value = match op {
-                    10 => i32::from(a < b),
-                    11 => i32::from(a > b),
-                    12 => i32::from(a <= b),
-                    13 => i32::from(a >= b),
-                    14 => i32::from(a == b),
-                    15 => i32::from(a != b),
-                    16 => a.wrapping_add(b),
-                    17 => a.wrapping_sub(b),
-                    18 => a.wrapping_mul(b),
-                    19 if b == 0 => 0,
-                    19 => a.wrapping_div(b),
-                    _ if b > 0 => (1..b).fold(a, |acc, _| acc.wrapping_mul(a)),
-                    _ => 1,
-                };
-                push(&mut stack, &mut n, value);
-            }
-            21 => {
-                let a = pop(&stack, &mut n);
-                push(&mut stack, &mut n, a.wrapping_neg());
-            }
-            22 => {
-                let c = pop(&stack, &mut n);
-                let b = pop(&stack, &mut n);
-                let value = if n == 0 {
-                    c
-                } else {
-                    n -= 1;
-                    if stack[n] == 0 { c } else { b }
-                };
-                push(&mut stack, &mut n, value);
-            }
-            _ => return if n > 0 { stack[n - 1] } else { 0 },
-        }
-        pc = next;
-        if pc >= len {
-            return 0;
-        }
+/// Highest stat id plus one that `stat(...)` may read; the extended profile follows its wider ids.
+fn stat_bound(profile: DataProfile, native: bool) -> i32 {
+    if profile.is_extended() {
+        profile.max_stat_count() as i32
+    } else if native {
+        NATIVE_ITEMSTATCOST_ROWS
+    } else {
+        ITEMSTATCOST_ROWS
     }
 }
 
@@ -191,6 +73,8 @@ pub(crate) struct SkillCalc<'a, U: SkillUnit + ?Sized> {
     pub(crate) unported: Vec<&'static str>,
     /// The game runs the D2R 3.4 mechanics, whatever the table layout.
     d2r34_rules: bool,
+    /// The table layout; stat reads accept the ids it can address.
+    data_profile: DataProfile,
 }
 
 struct Frame<'c, 'a, U: SkillUnit + ?Sized> {
@@ -221,7 +105,7 @@ impl<U: SkillUnit + ?Sized> CalcHost for Frame<'_, '_, U> {
             // To-hit uses attack rate. Other stat reads use the stored combat value.
             5 => {
                 let native = self.calc.rows.get(self.skill as usize).is_some_and(|row| row.uses_d2r_schema());
-                let count = if native { NATIVE_ITEMSTATCOST_ROWS } else { ITEMSTATCOST_ROWS };
+                let count = stat_bound(self.calc.data_profile, native);
                 if !(0..count).contains(&a) {
                     0
                 } else if a == STAT_TOHIT {
@@ -239,7 +123,7 @@ impl<U: SkillUnit + ?Sized> CalcHost for Frame<'_, '_, U> {
     }
 
     fn arg_count(&self, index: usize) -> Option<u8> {
-        CALC_METHOD_ARGS.get(index).copied()
+        d2_tables::calc::method::ARG_COUNTS.get(index).copied()
     }
 }
 
@@ -253,7 +137,12 @@ fn weapon_part(row: &SkillRow, weapon: Option<i32>) -> i32 {
 
 impl<'a, U: SkillUnit + ?Sized> SkillCalc<'a, U> {
     pub(crate) fn new(rows: &'a [SkillRow], code: &'a [u8], unit: &'a mut U) -> Self {
-        Self { rows, code, unit, unported: Vec::new(), d2r34_rules: false }
+        Self { rows, code, unit, unported: Vec::new(), d2r34_rules: false, data_profile: DataProfile::default() }
+    }
+
+    pub(crate) fn with_data_profile(mut self, profile: DataProfile) -> Self {
+        self.data_profile = profile;
+        self
     }
 
     pub(crate) fn with_d2r34_rules(mut self, enabled: bool) -> Self {
@@ -553,4 +442,58 @@ impl<'a, U: SkillUnit + ?Sized> SkillCalc<'a, U> {
 /// Scale mana cost by levels above one before applying the mana shift.
 pub(crate) fn mana_cost(row: &SkillRow, level: i32) -> i32 {
     (i32::from(row.lvlmana) * (level - 1) + i32::from(row.mana)) << (row.manashift & 31)
+}
+
+#[cfg(test)]
+mod stat_bound_tests {
+    use super::*;
+
+    #[test]
+    fn stat_reads_stay_below_the_rows_of_the_profile() {
+        assert_eq!(stat_bound(DataProfile::Legacy114d, false), 359);
+        assert_eq!(stat_bound(DataProfile::D2r34Vanilla, true), 368);
+        assert_eq!(stat_bound(DataProfile::D2r34Extended, true), 1023);
+        assert_eq!(stat_bound(DataProfile::D2r34Extended, false), 1023);
+    }
+
+    struct WideUnit(crate::seed::Seed);
+
+    impl SkillUnit for WideUnit {
+        fn stat(&self, id: u32) -> i32 {
+            if id == 538 { 77 } else { 1 }
+        }
+        fn base_level(&self, _skill: i32) -> Option<i32> {
+            Some(1)
+        }
+        fn total_level(&self, _skill: i32) -> i32 {
+            1
+        }
+        fn seed(&mut self) -> &mut Seed {
+            &mut self.0
+        }
+        fn attack_rate(&self) -> i32 {
+            5
+        }
+        fn is_player(&self) -> bool {
+            true
+        }
+    }
+
+    fn stat_formula(profile: DataProfile, text: &str) -> i32 {
+        use d2_tables::calc::{CalcKind, MapResolver, compile};
+        let resolver = MapResolver::default().stat("wide", 538).stat("tohit", STAT_TOHIT).stat("strength", 0);
+        let code = compile(text.as_bytes(), CalcKind::Skills, &resolver).unwrap();
+        let rows = [SkillRow { native: true, ..Default::default() }];
+        let mut unit = WideUnit(Seed::from_words(1, 2));
+        SkillCalc::new(&rows, &code, &mut unit).with_data_profile(profile).calc(0, 0, 1)
+    }
+
+    #[test]
+    fn formulas_read_wide_stats_only_under_the_extended_profile() {
+        assert_eq!(stat_formula(DataProfile::D2r34Extended, "stat('wide'.base)"), 77);
+        assert_eq!(stat_formula(DataProfile::D2r34Vanilla, "stat('wide'.base)"), 0, "past the native rows reads zero");
+        assert_eq!(stat_formula(DataProfile::D2r34Extended, "stat('tohit'.base)"), 5, "attack rate still comes from the unit");
+        assert_eq!(stat_formula(DataProfile::D2r34Vanilla, "stat('strength'.base)"), 1);
+        assert_eq!(stat_formula(DataProfile::D2r34Extended, "stat(1023, 1) + stat(0 - 1, 1)"), 0);
+    }
 }
