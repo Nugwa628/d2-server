@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::monster::live::EVENT_REMOVE_STATE;
+use crate::ruleset::classic_113c::charm_length;
 use crate::monster::states::{Expire, StatList};
 use crate::monster::ai::AiHost;
 use crate::monster::damage;
@@ -1628,7 +1629,7 @@ impl Ctx<'_> {
         damage.result_flags |= row.result_flags as u16;
         damage.hit_flags |= row.hit_flags;
         let chance = if level <= 0 { 0 } else { skills::diminishing(level, row.param[4], row.param[5]) };
-        let (length, range) = (row.param[2], row.param[3]);
+        let (length, range) = (self.conversion_length(player, skill_id, level, row), row.param[3]);
         let hits = self.apply_area_effect(player, at, radius, row.aurafilter as u32, false, |ctx, unit| {
             if !ctx.mind_blast_convert(unit, player, chance, length, range) {
                 let mut copy = damage.clone();
@@ -1640,6 +1641,15 @@ impl Ctx<'_> {
         let frame = self.now();
         self.ass_log(AssEvent::Area { frame, unit: player, func: 51, hits });
         true
+    }
+
+    /// Base conversion frames: D2R 3.4 evaluates calc2, every classic ruleset reads Param3 (bug #527).
+    pub(crate) fn conversion_length(&mut self, player: UnitId, skill_id: i32, level: i32, row: &SkillRow) -> i32 {
+        if self.st.rules.uses_d2r34_rules() {
+            self.skill_calc_value(player, row.calc[1], skill_id, level)
+        } else {
+            charm_length::classic_length(true, row.param[2])
+        }
     }
 
     /// Only hostile non-hireling monsters eligible for an AI switch can convert. Roll on the
@@ -1658,7 +1668,8 @@ impl Ctx<'_> {
         if !converted {
             return false;
         }
-        let end = (self.um(caster).seed.draw_below(range) as i32).wrapping_add(self.now() as i32).wrapping_add(length);
+        let roll = self.um(caster).seed.draw_below(range) as i32;
+        let end = charm_length::conversion_end(self.now(), length, roll);
         let index = match self.u(unit).states.by_state(STATE_CONVERSION) {
             Some(index) => index,
             None => {
@@ -1936,5 +1947,83 @@ impl Ctx<'_> {
             stored.seed = flight.seed;
         }
         if hit { 1 } else { 3 }
+    }
+}
+
+#[cfg(test)]
+mod charm_length_tests {
+    use super::*;
+    use crate::RuntimeProfile;
+    use crate::monster::live::Area;
+    use crate::monster::live_tests::kill_award_area;
+
+    const MIND_BLAST: i32 = 273;
+    const CASTER: UnitId = 0;
+    const ZOMBIE: UnitId = 2;
+    const PARAM3: i32 = 250;
+    const CALC2: i32 = 60;
+    const RANGE: i32 = 7;
+
+    /// A Mind Blast row whose calc2 (60) differs from its Param3 (250) and whose conversion chance always succeeds.
+    fn area(profile: RuntimeProfile) -> Area {
+        let mut area = kill_award_area();
+        area.st.rules.runtime_profile = profile;
+        area.st.rules.states.flags.resize(196, 0);
+        area.st.rules.class.mdt[0] |= 1 << 2;
+        area.st.rules.class.flags[2] |= 1;
+        area.st.rules.class.flags2 |= 1 << crate::monster::tables::flag::IS_ATT;
+        let mut rows = vec![SkillRow::default(); MIND_BLAST as usize + 1];
+        let row = &mut rows[MIND_BLAST as usize];
+        row.native = true;
+        row.param[2] = PARAM3;
+        row.param[3] = RANGE;
+        row.calc[1] = 1;
+        area.st.combat.rules = Some(CombatRules { skills: rows.into(), skill_code: vec![0, 7, CALC2 as u8, 0].into(), ..Default::default() });
+        area
+    }
+
+    fn profiles() -> [(RuntimeProfile, i32); 3] {
+        [
+            (RuntimeProfile::d2r34_vanilla(), CALC2),
+            (RuntimeProfile::d2r34_classic_113c(), PARAM3),
+            (RuntimeProfile::legacy_114d(), PARAM3),
+        ]
+    }
+
+    #[test]
+    fn length_reads_param3_unless_d2r34_rules_evaluate_calc2() {
+        for (profile, want) in profiles() {
+            let got = area(profile).with_ctx(|ctx| {
+                let row = ctx.skill_row(MIND_BLAST);
+                ctx.conversion_length(CASTER, MIND_BLAST, 1, &row)
+            });
+            assert_eq!(got, want, "{profile:?}");
+        }
+    }
+
+    #[test]
+    fn conversion_rolls_the_chance_then_the_length() {
+        for (profile, length) in profiles() {
+            let mut area = area(profile);
+            let mut expect = area.st.units[CASTER as usize].seed.clone();
+            let chance_roll = (expect.draw() % 100) as i32;
+            let length_roll = expect.draw_below(RANGE) as i32;
+            let converted = area.with_ctx(|ctx| ctx.mind_blast_convert(ZOMBIE, CASTER, 99, length, RANGE));
+            assert!(converted && chance_roll <= 99, "{profile:?} converts");
+            assert_eq!(area.st.units[CASTER as usize].seed, expect, "{profile:?}: one chance draw, then one length draw");
+            let list = area.st.units[ZOMBIE as usize].states.by_state(STATE_CONVERSION).expect("conversion list");
+            let now = area.with_ctx(|ctx| ctx.now()) as i32;
+            assert_eq!(area.st.units[ZOMBIE as usize].states.lists[list].timeout, now + length + length_roll, "{profile:?}");
+        }
+    }
+
+    #[test]
+    fn a_failed_chance_draws_no_length() {
+        let mut area = area(RuntimeProfile::d2r34_classic_113c());
+        let mut expect = area.st.units[CASTER as usize].seed.clone();
+        expect.draw();
+        assert!(!area.with_ctx(|ctx| ctx.mind_blast_convert(ZOMBIE, CASTER, -1, PARAM3, RANGE)));
+        assert_eq!(area.st.units[CASTER as usize].seed, expect);
+        assert!(!area.st.units[ZOMBIE as usize].states.get(STATE_CONVERSION));
     }
 }
