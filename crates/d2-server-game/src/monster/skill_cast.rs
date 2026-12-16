@@ -7,6 +7,7 @@ use crate::monster::live::EVENT_REMOVE_STATE;
 use super::aura::{AreaSource, MODIFIERLIST_LEVEL, MODIFIERLIST_SKILL};
 use crate::monster::states::{Expire, StatList};
 use super::*;
+use crate::ruleset::classic_113c::skill_gates;
 
 /// Elemental damage codes used by skills.
 mod etype {
@@ -696,7 +697,7 @@ impl Ctx<'_> {
                 let speed = (record.speed as u32).wrapping_mul((100 + fcr).min(0xAF) as u32) / 100;
                 (pmode::CAST, AnimState::init(record, (speed as i32).clamp(0, 0x7FFF)), 0)
             }
-            18 if self.st.rules.uses_d2r34_rules() && skill_warlock_weapon::sequence(skill_id, &row) => {
+            18 if self.runs_d2r_added_skill(&row) && skill_warlock_weapon::sequence(skill_id, &row) => {
                 let level = skill_level(self.st, self.u(player), skill_id);
                 self.ensure_sequence_rate(player, skill_id, level, &row);
                 let rate = self.skill_attack_rate(player, skill_id, arms);
@@ -851,7 +852,10 @@ impl Ctx<'_> {
     /// start handler unless `usemanaondo` defers payment. This path does not check skill delay.
     pub(super) fn srv_start_skill(&mut self, player: UnitId, skill_id: i32) -> bool {
         let row = self.skill_row(skill_id);
-        if self.uses_d2r34_skill(&row) && skill_pet::handles(skill_id) {
+        if skill_gates::refuses_start(&row) {
+            return false;
+        }
+        if self.runs_d2r_added_skill(&row) && skill_pet::handles(skill_id) {
             if skill_id == skill_pet::HEALTH_LINK {
                 return self.start_health_link(player, &row);
             }
@@ -893,7 +897,7 @@ impl Ctx<'_> {
         if !self.skill_aim_is_clear(player, row.line_of_sight) {
             return false;
         }
-        if self.st.rules.uses_d2r34_rules() && (373..=skill_bind::BIND).contains(&skill_id) {
+        if self.runs_d2r_added_skill(&row) && (373..=skill_bind::BIND).contains(&skill_id) {
             let ok = if skill_id == skill_bind::BIND {
                 self.bind_start(player, level, &row)
             } else {
@@ -909,7 +913,7 @@ impl Ctx<'_> {
             return true;
         }
         let ok = match row.srvstfunc {
-            68 if self.st.rules.uses_d2r34_rules() && skill_warlock_weapon::sequence(skill_id, &row) => {
+            68 if self.runs_d2r_added_skill(&row) && skill_warlock_weapon::sequence(skill_id, &row) => {
                 let ok = self.warlock_weapon_start(player, skill_id, &row);
                 if ok {
                     self.ensure_sequence_rate(player, skill_id, level, &row);
@@ -1070,14 +1074,14 @@ impl Ctx<'_> {
     /// Run the item effect's start handler without spending mana or charges.
     pub(super) fn start_item_effect_skill(&mut self, unit: UnitId, skill_id: i32, level: i32) -> bool {
         let row = self.skill_row(skill_id);
-        if !self.skill_aim_is_clear(unit, row.line_of_sight) {
+        if skill_gates::refuses_start(&row) || !self.skill_aim_is_clear(unit, row.line_of_sight) {
             return false;
         }
-        if self.st.rules.uses_d2r34_rules() && skill_id == skill_bind::BIND {
+        if self.runs_d2r_added_skill(&row) && skill_id == skill_bind::BIND {
             // A triggered item effect cannot establish a player channel.
             return false;
         }
-        if self.st.rules.uses_d2r34_rules() && (373..=381).contains(&skill_id) {
+        if self.runs_d2r_added_skill(&row) && (373..=381).contains(&skill_id) {
             return self.demon_start(unit, skill_id, &row);
         }
         match row.srvstfunc {
@@ -1142,18 +1146,18 @@ impl Ctx<'_> {
 
     /// Dispatch the skill's effect by function index.
     pub(super) fn dispatch_srvdofunc(&mut self, player: UnitId, skill_id: i32, level: i32, func: i32) -> bool {
-        if skill_pet::handles(skill_id) && self.uses_d2r34_skill(&self.skill_row(skill_id)) {
+        if skill_pet::handles(skill_id) && self.runs_d2r_added_skill(&self.skill_row(skill_id)) {
             return self.pet_attack(player, skill_id, level, func);
         }
-        if self.st.rules.uses_d2r34_rules() && skill_id == skill_bind::BIND {
+        if self.st.rules.runs_d2r_added_content() && skill_id == skill_bind::BIND {
             return func == 158 && self.bind_tick(player, level);
         }
-        if self.st.rules.uses_d2r34_rules() && (373..=381).contains(&skill_id) {
+        if self.st.rules.runs_d2r_added_content() && (373..=381).contains(&skill_id) {
             return self.demon_do(player, skill_id, level, func);
         }
         if matches!(func, 168..=171) {
             let row = self.skill_row(skill_id);
-            if !self.uses_d2r34_skill(&row) || row.srvdofunc != func {
+            if !self.runs_d2r_added_skill(&row) || row.srvdofunc != func {
                 return false;
             }
         }
@@ -1161,19 +1165,19 @@ impl Ctx<'_> {
         match func {
             // Native Town Portal reuses the classic monster Frenzy slot.
             109 if self.st.rules.uses_d2r_data() => self.town_portal_skill(player),
-            157 if self.st.rules.uses_d2r34_rules() && skill_sigil::is_sigil(skill_id) => self.cast_sigil(player, skill_id, level),
+            157 if self.st.rules.runs_d2r_added_content() && skill_sigil::is_sigil(skill_id) => self.cast_sigil(player, skill_id, level),
             28 if skill_id == skill_sigil::ABYSS && self.skill_row(skill_id).uses_d2r_schema() => {
-                self.st.rules.uses_d2r34_rules() && self.meteor(player, skill_id, level, &self.skill_row(skill_id))
+                self.st.rules.runs_d2r_added_content() && self.meteor(player, skill_id, level, &self.skill_row(skill_id))
             }
-            164 | 166 if self.st.rules.uses_d2r34_rules() && skill_warlock_weapon::handles(skill_id, func) => {
+            164 | 166 if self.st.rules.runs_d2r_added_content() && skill_warlock_weapon::handles(skill_id, func) => {
                 self.warlock_weapon_attack(player, skill_id, level)
             }
             _ if skill_fire::handles_cast(skill_id, func) => {
                 // A native spell must never fall through to a different classic
                 // handler that happens to use the same function number.
-                self.st.rules.uses_d2r34_rules() && self.cast_fire_skill(player, skill_id, level)
+                self.st.rules.runs_d2r_added_content() && self.cast_fire_skill(player, skill_id, level)
             }
-            165 if self.st.rules.uses_d2r34_rules() && skill_id == skill_hex::ELDRITCH_BLAST => self.eldritch_blast(player, level),
+            165 if self.st.rules.runs_d2r_added_content() && skill_id == skill_hex::ELDRITCH_BLAST => self.eldritch_blast(player, level),
             0 => false,
             1 if self.u(player).kind == UNIT_MONSTER => {
                 self.mon_do_attack(player, level);
@@ -1253,7 +1257,7 @@ impl Ctx<'_> {
             33..=54 | 142 | 143 => self.ass_do(player, skill_id, level) || !classic_player,
             30..=32 | 55..=63 => self.nec_do_func(player, skill_id, level) || !classic_player,
             83..=112 | 125..=141 | 147..=149 | 152 | 169 | 171 => self.mon_do(player, skill_id, level),
-            167 if self.st.rules.uses_d2r34_rules() && skill_id == skill_miasma::CHAINS => self.miasma_chains(player, level),
+            167 if self.st.rules.runs_d2r_added_content() && skill_id == skill_miasma::CHAINS => self.miasma_chains(player, level),
             _ => {
                 self.unported(player, "skill do function outside the ported Amazon, Sorceress, Paladin, Druid, Barbarian, Assassin and Necromancer sets");
                 false
@@ -1264,7 +1268,7 @@ impl Ctx<'_> {
     /// Run the skill at the supplied level. Periodic effects use the aura list's stored level.
     pub(super) fn spawn_missile_function_at(&mut self, player: UnitId, skill_id: i32, level: i32) {
         let row = self.skill_row(skill_id);
-        if row.uses_d2r_schema() && (skill_sigil::is_sigil(skill_id) || skill_id == skill_sigil::ABYSS) && !self.st.rules.uses_d2r34_rules() {
+        if row.uses_d2r_schema() && (skill_sigil::is_sigil(skill_id) || skill_id == skill_sigil::ABYSS) && !self.st.rules.runs_d2r_added_content() {
             return;
         }
         if row.use_mana_on_do() && !self.check_mana_for_cast(player, skill_id, &row, level) {
@@ -1280,7 +1284,7 @@ impl Ctx<'_> {
     /// Apply release effects only after the skill's action has resolved.
     pub(super) fn finish_skill_action(&mut self, player: UnitId, skill_id: i32, level: i32, row: SkillRow, applied: bool) {
         let ground_cast = row.uses_d2r_schema() && (skill_sigil::is_sigil(skill_id) || skill_id == skill_sigil::ABYSS);
-        if !applied && (ground_cast || (self.st.rules.uses_d2r34_rules()
+        if !applied && (ground_cast || (self.st.rules.runs_d2r_added_content()
             && ((373..=skill_bind::BIND).contains(&skill_id)
                 || skill_fire::handles_cast(skill_id, row.srvdofunc)
                 || skill_warlock_weapon::handles(skill_id, row.srvdofunc))))
@@ -1346,6 +1350,11 @@ impl Ctx<'_> {
     /// The skill row carries the D2R table schema and the running game rules are the D2R 3.4 ones.
     pub(super) fn uses_d2r34_skill(&self, row: &SkillRow) -> bool {
         self.st.rules.uses_d2r34_rules() && row.uses_d2r_schema()
+    }
+
+    /// D2R-added skill rows run under every rule set that loads D2R data; D2R's rework of vanilla mechanics stays on `uses_d2r34_skill`.
+    pub(super) fn runs_d2r_added_skill(&self, row: &SkillRow) -> bool {
+        skill_gates::runs_added_skill(&self.st.rules, row)
     }
 
     /// Global delays share the ordinary delay state. Each local cooldown has
@@ -2003,7 +2012,7 @@ impl Ctx<'_> {
         let row = self.missile_row(flight.missile)?;
         let prev = std::mem::replace(&mut self.st.combat.source_missile, Some(guid));
         let out = match row.srv_hit_func {
-            1 if self.st.rules.uses_d2r34_rules() && skill_fire::ring_missile(&flight, &row) => {
+            1 if self.st.rules.runs_d2r_added_content() && skill_fire::ring_missile(&flight, &row) => {
                 Some(self.ring_explosion(guid, flight, &row))
             }
             1 => Some(self.area_elemental_explosion(guid, &flight, &row)),
@@ -2014,8 +2023,8 @@ impl Ctx<'_> {
             9 | 10 | 20 => self.ama_hit_function(guid, target),
             17 | 18 | 21 | 26 => self.bar_hit_function(guid, target),
             3 | 36 | 37 => self.ass_hit_function(guid, target),
-            34 | 42 if self.st.rules.uses_d2r34_rules() => self.warlock_weapon_impact(guid, &flight, &row, target),
-            41 if self.st.rules.uses_d2r34_rules() => self.miasma_hit(&flight, &row, target),
+            34 | 42 if self.st.rules.runs_d2r_added_content() => self.warlock_weapon_impact(guid, &flight, &row, target),
+            41 if self.st.rules.runs_d2r_added_content() => self.miasma_hit(&flight, &row, target),
             _ => self.sorc_hit_function(guid, target).or_else(|| self.extra_hit_function(guid, target)),
         };
         self.st.combat.source_missile = prev;
@@ -2233,11 +2242,11 @@ impl Ctx<'_> {
     /// Apply missile damage effects after the initial damage calculation.
     pub(super) fn missile_damage_function(&mut self, flight: &mut Flight, row: &MissileRow, target: UnitId, damage: &mut Damage) {
         match row.srv_dmg_func {
-            15 if self.st.rules.uses_d2r34_rules() && row.uses_d2r_schema() && row.etype == etype::MAGIC => {
+            15 if self.st.rules.runs_d2r_added_content() && row.uses_d2r_schema() && row.etype == etype::MAGIC => {
                 self.bolt_damage(flight, row, target, damage);
             }
             // Echo damage shares the post-block weapon-copy path with mirrored arrows.
-            16 if self.st.rules.uses_d2r34_rules() && skill_warlock_weapon::echo_missile(flight.skill, row) => {
+            16 if self.st.rules.runs_d2r_added_content() && skill_warlock_weapon::echo_missile(flight.skill, row) => {
                 damage.hit_flags |= row.hit_flags as i32;
             }
             1 => {
@@ -2308,5 +2317,126 @@ impl Ctx<'_> {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod gate_tests {
+    use super::*;
+    use crate::RuntimeProfile;
+    use crate::monster::live::Area;
+    use crate::monster::live_tests::kill_award_area;
+
+    const PLAYER: UnitId = 0;
+    const ZOMBIE: UnitId = 2;
+    const MANA: i32 = 100 << 8;
+    const PROFILES: [(RuntimeProfile, bool); 3] = [
+        (RuntimeProfile::d2r34_vanilla(), true),
+        (RuntimeProfile::d2r34_classic_113c(), true),
+        (RuntimeProfile::legacy_114d(), false),
+    ];
+
+    fn row(srvstfunc: i32, srvdofunc: i32) -> SkillRow {
+        SkillRow { native: true, flags: 0x400, srvstfunc, srvdofunc, srvmissile: [-1; 4], delay: -1, global_delay: -1, ..Default::default() }
+    }
+
+    fn area(profile: RuntimeProfile, rows: &[(usize, SkillRow)], skill_code: &[u8]) -> Area {
+        let mut area = kill_award_area();
+        area.st.rules.runtime_profile = profile;
+        area.st.rules.states.flags.resize(186, 0);
+        let mut skills = vec![SkillRow::default(); rows.iter().map(|&(id, _)| id).max().unwrap_or(0) + 1];
+        for &(id, row) in rows {
+            skills[id] = row;
+            area.st.combat.set_player_skill(PLAYER, id as i32, 1);
+        }
+        area.st.combat.rules = Some(CombatRules { skills: skills.into(), skill_code: skill_code.to_vec().into(), ..Default::default() });
+        area.st.units[PLAYER as usize].set(cstat::MANA, MANA);
+        area
+    }
+
+    fn unported(area: &Area) -> usize {
+        area.st.events.iter().filter(|event| matches!(event, Event::Unported { .. })).count()
+    }
+
+    #[test]
+    fn warlock_start_dispatch_follows_added_content_not_the_d2r34_mechanics() {
+        for (profile, routed) in PROFILES {
+            // A routed demon or Bind start refuses without a pet type or target; a null start function of an unrouted row succeeds.
+            let rows = [(373, row(0, 56)), (382, row(0, 158)), (375, row(0, 155))];
+            let mut area = area(profile, &rows, &[]);
+            area.with_ctx(|ctx| {
+                for skill in [373, 382, 375] {
+                    assert_eq!(ctx.srv_start_skill(PLAYER, skill), !routed, "{profile} skill {skill}");
+                    assert_eq!(ctx.start_item_effect_skill(PLAYER, skill, 1), !routed, "{profile} item effect {skill}");
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn warlock_do_dispatch_follows_added_content_not_the_d2r34_mechanics() {
+        let rows = [(382, row(64, 158)), (400, row(0, 157)), (384, row(0, 165)), (375, row(0, 155)), (419, row(0, 56))];
+        for (profile, routed) in PROFILES {
+            let mut area = area(profile, &rows, &[]);
+            for (skill, func) in [(382, 158), (400, 157), (384, 165), (375, 155)] {
+                let before = unported(&area);
+                assert!(!area.with_ctx(|ctx| ctx.dispatch_srvdofunc(PLAYER, skill, 1, func)), "{profile} skill {skill}");
+                // A routed Warlock handler refuses this bare row; an unrouted one reaches the unported fallback.
+                assert_eq!(unported(&area) - before, usize::from(!routed), "{profile} skill {skill} func {func}");
+            }
+        }
+    }
+
+    #[test]
+    fn start_slot_71_refuses_without_mana_do_or_hit() {
+        let refusing = row(71, 2);
+        for profile in [RuntimeProfile::d2r34_vanilla(), RuntimeProfile::d2r34_classic_113c()] {
+            let mut area = area(profile, &[(7, SkillRow { mana: 4, startmana: 4, ..refusing }), (8, SkillRow { mana: 4, ..row(0, 2) })], &[]);
+            area.with_ctx(|ctx| {
+                ctx.um(PLAYER).target = Some(ZOMBIE);
+                assert!(!ctx.srv_start_skill(PLAYER, 7), "{profile}");
+                assert!(!ctx.start_item_effect_skill(PLAYER, 7, 1), "{profile}");
+                // The same row with a null start function does start, so the refusal above is the slot's.
+                assert!(ctx.srv_start_skill(PLAYER, 8), "{profile}");
+            });
+            let spent = MANA - area.st.units[PLAYER as usize].stat(cstat::MANA);
+            assert_eq!(spent, 0, "{profile}: no mana spent by the refused start");
+            assert!(!area.st.combat.do_done.contains(&PLAYER), "{profile}: no do function");
+            assert!(area.st.combat.flights.is_empty(), "{profile}: no missile");
+            assert!(area.st.events.iter().all(|event| !matches!(event, Event::Hit { .. })), "{profile}: no hit");
+        }
+    }
+
+    #[test]
+    fn start_slot_71_is_a_d2r_schema_slot_only() {
+        let legacy = SkillRow { native: false, ..row(71, 0) };
+        let mut area = area(RuntimeProfile::legacy_114d(), &[(7, legacy)], &[]);
+        assert!(area.with_ctx(|ctx| ctx.srv_start_skill(PLAYER, 7)));
+    }
+
+    /// The delay column is the global delay under the classic rules: 245 frames block every delayed cast, with no per-skill cooldown.
+    #[test]
+    fn global_delay_245_frames_under_classic_113c_uses_the_skill_delay_state_only() {
+        let delayed = SkillRow { delay: 0, global_delay: 4, ..row(0, 2) };
+        let code = [8, 245, 0, 0, 8, 100, 0, 0];
+        let mut classic = area(RuntimeProfile::d2r34_classic_113c(), &[(7, delayed)], &code);
+        classic.with_ctx(|ctx| {
+            ctx.finish_skill_action(PLAYER, 7, 1, delayed, true);
+            let now = ctx.now() as i32;
+            let list = ctx.u(PLAYER).states.by_state(STATE_SKILLDELAY).expect("skill delay list");
+            assert_eq!(ctx.u(PLAYER).states.lists[list].timeout, now + 245);
+            assert!(!ctx.u(PLAYER).state(STATE_COOLDOWN));
+            assert!(ctx.u(PLAYER).state(STATE_SKILLDELAY));
+            assert_eq!(ctx.skill_calc_value(PLAYER, 0, 7, 1), 245);
+            assert_eq!(ctx.can_use_skill(PLAYER, 7), can_use::CANUSE_DELAY);
+        });
+        let mut native = area(RuntimeProfile::d2r34_vanilla(), &[(7, delayed)], &code);
+        native.with_ctx(|ctx| {
+            ctx.finish_skill_action(PLAYER, 7, 1, delayed, true);
+            let now = ctx.now() as i32;
+            let list = ctx.u(PLAYER).states.by_state(STATE_SKILLDELAY).expect("skill delay list");
+            assert_eq!(ctx.u(PLAYER).states.lists[list].timeout, now + 100);
+            assert!(ctx.u(PLAYER).state(STATE_COOLDOWN));
+        });
     }
 }

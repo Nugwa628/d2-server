@@ -16,6 +16,6 @@ mod runeword;
 pub(crate) mod carry1;
 mod apple_use;
 mod item_guards;
-mod skill_gates;
+pub(crate) mod skill_gates;
 mod uber_tests;
 pub(crate) mod slot_contract;
