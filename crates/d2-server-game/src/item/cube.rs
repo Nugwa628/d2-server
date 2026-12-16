@@ -183,7 +183,7 @@ pub(crate) fn parse_cubemain(bytes: &[u8]) -> io::Result<Vec<Recipe>> {
 pub(crate) const PAGE_CUBE: u8 = 3;
 /// Transmutation sound played on the player.
 pub(crate) const SOUND_TRANSMUTE: u16 = 4;
-/// Maximum player level.
+/// D2R's item level clamp for outputs; the classic extended rules lift it to `ITEM_LEVEL_FIELD_MAX`.
 const MAX_LEVEL: i32 = 99;
 /// Track up to 48 cube items during input matching.
 const USED_FLAGS: usize = 0x30;
@@ -844,7 +844,7 @@ impl Loot {
                     item_level = item_level.wrapping_add(affix::apply_percent(entry.item_level, i32::from(out.ilvl), 100));
                 }
             }
-            item_level = item_level.max(1).min(MAX_LEVEL);
+            item_level = clamp_output_level(item_level, output_level_cap(tables));
             if out.flags & output_flag::MOD != 0 {
                 let Some(guid) = entry.unit else { continue };
                 let class_id = match out.kind {
@@ -1162,5 +1162,28 @@ impl Loot {
         // Arm durability and quantity replenishment on the new cube output and any socketed fillers.
         self.refresh_item_and_fillers_replenish(&placed, self.current_frame);
         true
+    }
+}
+
+/// The item level field of the serializer is 7 bits wide.
+pub(crate) const ITEM_LEVEL_FIELD_MAX: i32 = 127;
+
+/// The highest output item level: the field maximum under the classic extended rules, else 99.
+pub(crate) fn output_level_cap(tables: &ItemTables) -> i32 {
+    if tables.runtime_profile().uses_classic_113c_rules() { ITEM_LEVEL_FIELD_MAX } else { MAX_LEVEL }
+}
+
+/// An output's item level: at least 1, at most `cap`.
+pub(crate) fn clamp_output_level(level: i32, cap: i32) -> i32 {
+    level.clamp(1, cap)
+}
+
+impl Recipe {
+    /// Items the `useitem` slots after the first make of input 1 (zero unless output a is `useitem`).
+    pub(crate) fn extra_dupe_copies(&self) -> usize {
+        if self.outputs[0].kind != kind::USE_ITEM {
+            return 0;
+        }
+        self.outputs[1..].iter().filter(|out| out.kind == kind::USE_ITEM).count()
     }
 }
