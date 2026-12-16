@@ -2,6 +2,7 @@
 //! area damage of the `deathDmg` classes, the corpse explosion of the Stygian Doll family and
 //! the `SplEndDeath` 1 change into the `minion1` class.
 
+use super::damage::{Arith, clamp_i32};
 use super::summon::apply_percent_inline;
 use super::umod::missile::MONSTER_CORPSE_EXPLODE;
 use super::*;
@@ -26,8 +27,27 @@ const SKILL_ATTACK: i32 = 0;
 /// The doll's physical damage range before the roll: the maximum is `ce_percent` of the
 /// level-scaled maximum hit points, the minimum 60 % of that. Returns `(maximum, minimum)`.
 pub(crate) fn doll_explosion_range(max_hp: i32, ce_percent: i32) -> (i32, i32) {
+    doll_explosion_range_for(max_hp, ce_percent, false)
+}
+
+/// [`doll_explosion_range`] with the percent steps in `i64`, clamped to `i32`, under the classic 1.13c rules.
+pub(crate) fn doll_explosion_range_for(max_hp: i32, ce_percent: i32, classic_113c: bool) -> (i32, i32) {
+    let a = Arith::new(classic_113c);
+    if classic_113c {
+        let max = a.percent(max_hp, ce_percent, 100);
+        return (max, a.percent(max, DOLL_MIN_PERCENT, 100));
+    }
     let max = apply_percent(max_hp, ce_percent, 100);
     (max, apply_percent_inline(max, DOLL_MIN_PERCENT, 100))
+}
+
+/// The doll's damage `(roll + minimum) << 7`; under the classic 1.13c rules the sum and shift are in `i64`, clamped to `i32`.
+pub(crate) fn doll_explosion_phys(roll: i32, min: i32, classic_113c: bool) -> i32 {
+    if classic_113c {
+        clamp_i32((i64::from(roll) + i64::from(min)) << 7)
+    } else {
+        roll.wrapping_add(min) << 7
+    }
 }
 
 impl Ctx<'_> {
@@ -74,11 +94,12 @@ impl Ctx<'_> {
         let Some(guid) = self.umod_creating_a_missile(unit, MONSTER_CORPSE_EXPLODE, SKILL_ATTACK, 1, at) else { return };
         let Some(percent) = self.st.combat.rules.as_ref().and_then(|r| r.monskill.umod.ce_damage_percent) else { return };
         let rules = self.st.class_rules(unit);
-        let (difficulty, multiplayer) = (rules.difficulty, rules.multiplayer);
+        let (difficulty, multiplayer, classic) = (rules.difficulty, rules.multiplayer, rules.uses_classic_113c_rules());
         let scaled = level_scaled(rules, multiplayer, self.u(unit).stat(stat::LEVEL), 1);
-        let (max, min) = doll_explosion_range(scaled.max_hp, percent[usize::from(difficulty.min(2))]);
-        let roll = self.um(unit).seed.draw_below(max.wrapping_sub(min)) as i32;
-        let damage = Damage { phys: roll.wrapping_add(min) << 7, ..Damage::default() };
+        let (max, min) = doll_explosion_range_for(scaled.max_hp, percent[usize::from(difficulty.min(2))], classic);
+        let span = Arith::new(classic).sub(max, min);
+        let roll = self.um(unit).seed.draw_below(span) as i32;
+        let damage = Damage { phys: doll_explosion_phys(roll, min, classic), ..Damage::default() };
         self.missile_area_damage(guid, at, DOLL_EXPLOSION_RADIUS, &damage, DOLL_EXPLOSION_FLAGS);
     }
 
@@ -92,5 +113,29 @@ impl Ctx<'_> {
         ai_view::transform_monster_class(self, unit, minion, 1);
         self.reschedule_think(unit);
         true
+    }
+}
+
+#[cfg(test)]
+mod wide_tests {
+    use super::{doll_explosion_phys, doll_explosion_range, doll_explosion_range_for};
+
+    #[test]
+    fn doll_range_matches_when_nothing_overflows() {
+        assert_eq!(doll_explosion_range_for(5_000, 150, true), doll_explosion_range(5_000, 150));
+        assert_eq!(doll_explosion_range_for(5_000, 150, false), (7_500, 4_500));
+    }
+
+    #[test]
+    fn doll_range_clamps_under_classic_rules_and_wraps_otherwise() {
+        assert_eq!(doll_explosion_range_for(2_000_000_000, 400, true), (i32::MAX, 1_288_490_188));
+        assert_eq!(doll_explosion_range_for(2_000_000_000, 400, false).0, -589_934_592);
+    }
+
+    #[test]
+    fn doll_damage_shift_clamps_under_classic_rules_and_drops_bits_otherwise() {
+        assert_eq!(doll_explosion_phys(1 << 24, 1 << 24, true), i32::MAX);
+        assert_eq!(doll_explosion_phys(1 << 24, 1 << 24, false), 0);
+        assert_eq!(doll_explosion_phys(10, 5, true), doll_explosion_phys(10, 5, false));
     }
 }

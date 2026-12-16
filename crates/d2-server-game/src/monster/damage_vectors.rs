@@ -1059,3 +1059,171 @@ pub(super) const DAMAGE_VECTORS: &[DmgVector] = &[
         calls: &[RecalcWeapons { unit: 1, reset: 0 }, ItemBonus { kind: 1 }, ItemBonus { kind: 2 }, UnitEvent { kind: 3, target: 3, unit: 1 }, ApplyWeapons { unit: 1, reset: 0 }],
     },
 ];
+
+#[cfg(test)]
+mod classic_113c_vectors {
+    use super::super::ai::{UnitId, UNIT_MONSTER, UNIT_PLAYER};
+    use super::super::damage::{calculate_offensive_damage, calculate_physical_damage, Damage, DamageHost, ItemId};
+    use crate::seed::Seed;
+
+    const ATTACKER: UnitId = 0;
+    const TARGET: UnitId = 1;
+    const MIN_DAMAGE: u32 = 21;
+    const MAX_DAMAGE: u32 = 22;
+    const DAMAGE_PERCENT: u32 = 25;
+    const FIRE_MIN: u32 = 48;
+    const FIRE_MAX: u32 = 49;
+    const DEADLY_STRIKE: u32 = 141;
+
+    struct Mini {
+        wide: bool,
+        attacker_kind: u32,
+        stats: &'static [(u32, i32)],
+        unchecked: &'static [(u32, i32)],
+        crit: u8,
+        seed: Seed,
+    }
+
+    fn lookup(table: &[(u32, i32)], stat: u32) -> i32 {
+        table.iter().find(|(s, _)| *s == stat).map_or(0, |(_, v)| *v)
+    }
+
+    impl DamageHost for Mini {
+        fn unit_type(&self, unit: UnitId) -> u32 {
+            if unit == ATTACKER { self.attacker_kind } else { UNIT_PLAYER }
+        }
+        fn seed_mut(&mut self, _: UnitId) -> &mut Seed {
+            &mut self.seed
+        }
+        fn recalc_dual_wield_weapon_stats(&mut self, _: UnitId, _: i32) {}
+        fn apply_equipped_weapon_stats(&mut self, _: UnitId, _: i32) {}
+        fn alignment(&self, _: UnitId) -> i32 {
+            0
+        }
+        fn current_stat(&self, unit: UnitId, stat: u32) -> i32 {
+            if unit == ATTACKER { lookup(self.stats, stat) } else { 0 }
+        }
+        fn stat_unchecked(&self, unit: UnitId, stat: u32) -> i32 {
+            if unit == ATTACKER { lookup(self.unchecked, stat) } else { 0 }
+        }
+        fn set_unit_stat(&mut self, _: UnitId, _: u32, _: i32, _: u16) {}
+        fn is_demon(&self, _: UnitId) -> bool {
+            false
+        }
+        fn is_undead(&self, _: UnitId) -> bool {
+            false
+        }
+        fn merc_type(&self, _: UnitId) -> i32 {
+            0
+        }
+        fn active_weapon(&self, _: UnitId) -> Option<ItemId> {
+            None
+        }
+        fn item_is_a(&mut self, _: UnitId, _: ItemId, _: u32) -> bool {
+            false
+        }
+        fn item_stat_bonus_values(&self, _: UnitId, _: u16) -> Vec<(i16, i32)> {
+            Vec::new()
+        }
+        fn mon_type_equiv(&self, _: i32, _: i32) -> bool {
+            false
+        }
+        fn monstats_mon_type(&self, _: UnitId) -> Option<i32> {
+            None
+        }
+        fn monstats_crit(&self, unit: UnitId) -> Option<u8> {
+            (unit == ATTACKER && self.attacker_kind == UNIT_MONSTER).then_some(self.crit)
+        }
+        fn weapon_handedness(&self, _: UnitId) -> i32 {
+            1
+        }
+        fn weapon_damage_bonuses(&mut self, _: UnitId, _: ItemId) -> (i32, i32, i32) {
+            (0, 0, 0)
+        }
+        fn item_bonus_damage(&mut self, _: UnitId, _: ItemId, _: i32) -> i32 {
+            0
+        }
+        fn dispatch_unit_events(&mut self, _: u32, _: UnitId, _: UnitId, _: &mut Damage) {}
+        fn set_overlay(&mut self, _: UnitId, _: u32, _: i32) {}
+        fn uses_classic_113c_rules(&self) -> bool {
+            self.wide
+        }
+    }
+
+    fn host(wide: bool, attacker_kind: u32, stats: &'static [(u32, i32)], unchecked: &'static [(u32, i32)], crit: u8) -> Mini {
+        Mini { wide, attacker_kind, stats, unchecked, crit, seed: Seed::from_words(0x1111, 0x2222) }
+    }
+
+    fn offensive(wide: bool, kind: u32, stats: &'static [(u32, i32)], unchecked: &'static [(u32, i32)], crit: u8, input: Damage) -> Damage {
+        let mut damage = input;
+        calculate_offensive_damage(&mut host(wide, kind, stats, unchecked, crit), ATTACKER, TARGET, &mut damage, 0, 0x80);
+        damage
+    }
+
+    #[test]
+    fn ordinary_values_match_across_rule_sets() {
+        const STATS: &[(u32, i32)] = &[(MIN_DAMAGE, 5), (MAX_DAMAGE, 12), (DAMAGE_PERCENT, 150), (FIRE_MIN, 3), (FIRE_MAX, 9)];
+        let narrow = offensive(false, UNIT_PLAYER, STATS, &[], 0, Damage::default());
+        let wide = offensive(true, UNIT_PLAYER, STATS, &[], 0, Damage::default());
+        assert_eq!(narrow, wide);
+        assert!(narrow.phys >= 5 << 8 && narrow.fire >= 3 << 8);
+    }
+
+    #[test]
+    fn enhanced_damage_times_base_saturates_instead_of_wrapping() {
+        const STATS: &[(u32, i32)] = &[(MIN_DAMAGE, 4_000_000), (MAX_DAMAGE, 4_000_001), (DAMAGE_PERCENT, 200)];
+        let run = |wide| {
+            let mut host = host(wide, UNIT_PLAYER, STATS, &[], 0);
+            calculate_physical_damage(&mut host, ATTACKER, true, None, 0, 0, 0, 0, 0x80)
+        };
+        assert_eq!(run(true), i32::MAX as u32);
+        assert_eq!(run(false), 0);
+    }
+
+    #[test]
+    fn deadly_strike_doubling_saturates() {
+        const STATS: &[(u32, i32)] = &[(MIN_DAMAGE, 5_000_000), (MAX_DAMAGE, 5_000_000)];
+        const DEADLY: &[(u32, i32)] = &[(DEADLY_STRIKE, 100)];
+        let wide = offensive(true, UNIT_PLAYER, STATS, DEADLY, 0, Damage::default());
+        let narrow = offensive(false, UNIT_PLAYER, STATS, DEADLY, 0, Damage::default());
+        assert_eq!(wide.phys, i32::MAX);
+        assert!(narrow.phys < 0);
+        assert_eq!(wide.result_flags, narrow.result_flags);
+    }
+
+    #[test]
+    fn monster_critical_doubles_every_type_with_clamping() {
+        let input = Damage { hit_flags: 1, phys: 1_500_000_000, fire: 1_500_000_000, cold: 1_000, ..Damage::default() };
+        let wide = offensive(true, UNIT_MONSTER, &[], &[], 100, input.clone());
+        let narrow = offensive(false, UNIT_MONSTER, &[], &[], 100, input);
+        assert_eq!((wide.phys, wide.fire, wide.cold), (i32::MAX, i32::MAX, 2_000));
+        assert_eq!((narrow.phys, narrow.fire, narrow.cold), (-1_294_967_296, -1_294_967_296, 2_000));
+    }
+
+    #[test]
+    fn elemental_range_shift_keeps_fixed_point_and_clamps() {
+        const STATS: &[(u32, i32)] = &[(FIRE_MIN, 20_000_000), (FIRE_MAX, 20_000_000)];
+        let wide = offensive(true, UNIT_PLAYER, STATS, &[], 0, Damage { hit_flags: 1, ..Damage::default() });
+        let narrow = offensive(false, UNIT_PLAYER, STATS, &[], 0, Damage { hit_flags: 1, ..Damage::default() });
+        assert_eq!(wide.fire, i32::MAX);
+        assert_eq!(narrow.fire, 825_032_704);
+    }
+
+    #[test]
+    fn conversion_percent_and_sums_clamp_to_saved_width() {
+        let input = Damage { hit_flags: 1, phys: 2_000_000_000, conv: 1, conv_pct: 200, ..Damage::default() };
+        let wide = offensive(true, UNIT_PLAYER, &[], &[], 0, input.clone());
+        let narrow = offensive(false, UNIT_PLAYER, &[], &[], 0, input);
+        assert_eq!((wide.phys, wide.fire), (0, i32::MAX));
+        assert_eq!((narrow.phys, narrow.fire), (0, -294_967_296));
+    }
+
+    #[test]
+    fn burn_rounding_scales_in_wide_precision() {
+        let input = Damage { hit_flags: 1, burn: 20_000_000, ..Damage::default() };
+        let wide = offensive(true, UNIT_PLAYER, &[], &[], 0, input.clone());
+        let narrow = offensive(false, UNIT_PLAYER, &[], &[], 0, input);
+        assert_eq!(wide.burn, 40_000_002);
+        assert_eq!(narrow.burn, 20_000_000);
+    }
+}

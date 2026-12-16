@@ -7935,6 +7935,9 @@ impl DamageHost for Ctx<'_> {
     fn set_overlay(&mut self, unit: UnitId, overlay: u32, _arg: i32) {
         self.set_unit_overlay(unit, overlay as i32);
     }
+    fn uses_classic_113c_rules(&self) -> bool {
+        self.st.rules.uses_classic_113c_rules()
+    }
 }
 
 impl DefenseHost for Ctx<'_> {
