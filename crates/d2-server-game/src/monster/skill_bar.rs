@@ -5,6 +5,7 @@ use crate::monster::hit::StateArgs;
 use crate::monster::live::{EVENT_AI_THINK, EVENT_REMOVE_STATE};
 use crate::monster::states::{Expire, StatList};
 use crate::path::{PATTERN_SMALL_UNIT, PLAYER_MOVE_MASK};
+use crate::ruleset::classic_113c::whirlwind;
 
 /// Skill movement state.
 pub(crate) const STATE_SKILL_MOVE: u32 = 18;
@@ -112,16 +113,7 @@ pub(crate) fn weapon_attack_frames(frames: i32, anim_speed: i32, ias: i32, rate:
 
 /// Whirlwind hit interval from attack frames, defaulting to ten when unarmed.
 pub(crate) fn whirlwind_interval(attack_frames: Option<i32>) -> i32 {
-    match attack_frames {
-        None => 10,
-        Some(f) if f < 0xC => 4,
-        Some(f) if f < 0xF => 6,
-        Some(f) if f < 0x12 => 8,
-        Some(f) if f < 0x14 => 10,
-        Some(f) if f < 0x17 => 0xC,
-        Some(f) if f >= 0x1A => 0x10,
-        Some(_) => 0xE,
-    }
+    attack_frames.map_or(whirlwind::NO_WEAPON_DELAY, whirlwind::classic_delay)
 }
 
 /// Native Whirlwind uses the first nonzero Attack1 marker, including its zero-based index.
@@ -278,6 +270,16 @@ fn args(id: i32, skill: i32, level: i32, origin: Option<(i32, i32)>, aim: (i32, 
 }
 
 impl Ctx<'_> {
+    /// Skill rows D2R added (start functions 64-70, action functions 153-171) run wherever D2R data is loaded.
+    fn runs_added_skill(&self, row: &SkillRow) -> bool {
+        self.st.rules.runs_d2r_added_content() && row.uses_d2r_schema()
+    }
+
+    /// D2R's reworked spin timing applies to every Whirlwind action row, only under D2R rules.
+    fn native_spin(&self, row: &SkillRow) -> bool {
+        row.srvdofunc == 76 && self.uses_d2r34_skill(row)
+    }
+
     fn barb_log(&mut self, event: BarbEvent) {
         self.st.combat.barb.log.push(event);
     }
@@ -384,7 +386,7 @@ impl Ctx<'_> {
 
     /// Resolve a lethal hit deferred during the native movement skill.
     fn finish_skill_movement(&mut self, unit: UnitId, skill: i32) {
-        if self.st.rules.uses_d2r34_rules() && self.u(unit).kind == UNIT_MONSTER && self.u(unit).state(STATE_DEATH_DELAY)
+        if self.st.rules.runs_d2r_added_content() && self.u(unit).kind == UNIT_MONSTER && self.u(unit).state(STATE_DEATH_DELAY)
             && matches!(self.skill_row(skill).srvdofunc, 168 | 170)
         {
             self.set_uninterruptable_state(unit, false);
@@ -525,7 +527,7 @@ impl Ctx<'_> {
 
     /// Double Swing shares its native start slot with other weapon skills.
     pub(super) fn native_double_swing(&self, row: &SkillRow) -> bool {
-        self.uses_d2r34_skill(row) && row.srvstfunc == 68 && row.srvdofunc == 70
+        self.runs_added_skill(row) && row.srvstfunc == 68 && row.srvdofunc == 70
     }
 
     /// Sequence timing and the start handler share one temporary attack-rate list.
@@ -550,7 +552,7 @@ impl Ctx<'_> {
     /// Dispatch Barbarian skill starts.
     pub(super) fn bar_start(&mut self, player: UnitId, skill_id: i32, level: i32) -> bool {
         let row = self.skill_row(skill_id);
-        if matches!(row.srvdofunc, 168 | 170) && !self.uses_d2r34_skill(&row) {
+        if matches!(row.srvdofunc, 168 | 170) && !self.runs_added_skill(&row) {
             return false;
         }
         let ok = match row.srvstfunc {
@@ -732,7 +734,7 @@ impl Ctx<'_> {
         self.set_passive_stats(player, index, skill_id, level, row);
         self.set_aura_events(player, skill_id, level, row);
         self.toggle_gfx(player, row.aurastate as u32);
-        if is_player && skill_id == 151 && self.uses_d2r34_skill(row) {
+        if is_player && self.native_spin(row) {
             for delay in [1, 2] {
                 self.set_event_kind(player, EVENT_MODE_CHANGE, self.now().wrapping_add(delay), 4, 0);
             }
@@ -973,7 +975,7 @@ impl Ctx<'_> {
             76 => self.whirlwind(player, skill_id, level, &row),
             77 => self.leap(player, skill_id, level, &row),
             78 => self.leap_attack(player, skill_id, level, &row),
-            168 if self.uses_d2r34_skill(&row) => {
+            168 if self.runs_added_skill(&row) => {
                 // Every action consumes the chance draw, even before escalation.
                 let chance = self.skill_calc_value(player, row.calc[2], skill_id, level);
                 if (self.um(player).seed.draw_below(100) as i32) < chance {
@@ -987,7 +989,7 @@ impl Ctx<'_> {
                 }
                 ok
             }
-            170 if self.uses_d2r34_skill(&row) => {
+            170 if self.runs_added_skill(&row) => {
                 // The follow-up also runs on flight checks and failed strikes.
                 let ok = self.leap_attack(player, skill_id, level, &row);
                 let effect = self.skill_calc_value(player, row.calc[4], skill_id, level);
@@ -1587,7 +1589,7 @@ impl Ctx<'_> {
                 self.monster_sequence_restart(player);
             }
             i32::from(self.um(player).seed.draw() & 1 == 0)
-        } else if skill_id == 151 && self.uses_d2r34_skill(row) && self.u(player).kind == UNIT_PLAYER {
+        } else if self.native_spin(row) && self.u(player).kind == UNIT_PLAYER {
             let now = self.now() as i32;
             if !ended {
                 let end = self.timers.pending(TimerFamily::Player, player, EVENT_END_ANIM);
@@ -2215,4 +2217,58 @@ impl Ctx<'_> {
         1
     }
 
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::egress::frame::Game;
+    use crate::monster::live::Area;
+    use crate::monster::live_tests::fixture_rules;
+    use crate::ruleset::classic_113c::golden::Golden;
+    use crate::{DataProfile, GameRules, RuntimeProfile};
+
+    const WHIRLWIND_GOLDEN: &str = include_str!("../ruleset/classic_113c/golden/whirlwind.tsv");
+
+    /// `(native_spin, runs_added_skill)` of `row` in an empty area running `profile`.
+    fn gates(profile: RuntimeProfile, row: SkillRow) -> (bool, bool) {
+        let mut rules = fixture_rules();
+        rules.runtime_profile = profile;
+        let mut area = Area::new(rules, &Game::default(), &[], &[]);
+        area.with_ctx(|ctx| (ctx.native_spin(&row), ctx.runs_added_skill(&row)))
+    }
+
+    #[test]
+    fn spin_dispatch_follows_the_action_function_not_the_skill_id() {
+        let spin = SkillRow { native: true, srvdofunc: 76, ..Default::default() };
+        let other = SkillRow { native: true, srvdofunc: 168, ..Default::default() };
+        // Every srvdofunc 76 row is a native spin under D2R rules, whatever its skill id; no other action function is.
+        assert_eq!(gates(RuntimeProfile::d2r34_vanilla(), spin), (true, true));
+        assert_eq!(gates(RuntimeProfile::d2r34_vanilla(), other), (false, true));
+        // Classic 1.13c rules never take D2R's spin timing, so every spin row keeps the 1.13c table.
+        assert_eq!(gates(RuntimeProfile::d2r34_classic_113c(), spin), (false, true));
+        let legacy_rows = RuntimeProfile::new(DataProfile::Legacy114d, GameRules::Classic113cExtended);
+        assert_eq!(gates(legacy_rows, SkillRow { srvdofunc: 76, ..Default::default() }), (false, false));
+        assert_eq!(gates(RuntimeProfile::legacy_114d(), spin), (false, false));
+    }
+
+    #[test]
+    fn added_skills_need_d2r_data_and_a_d2r_row() {
+        let added = SkillRow { native: true, srvdofunc: 170, ..Default::default() };
+        assert!(gates(RuntimeProfile::d2r34_classic_113c(), added).1);
+        assert!(gates(RuntimeProfile::d2r34_vanilla(), added).1);
+        assert!(!gates(RuntimeProfile::d2r34_vanilla(), SkillRow { native: false, ..added }).1);
+        assert!(!gates(RuntimeProfile::legacy_114d(), added).1);
+    }
+
+    #[test]
+    fn interval_is_the_golden_delay_table_and_ten_unarmed() {
+        let golden = Golden::parse(WHIRLWIND_GOLDEN).unwrap();
+        let table: Vec<_> = golden.records().filter(|r| r["fn"] == 0).collect();
+        assert!(table.len() > 40);
+        for r in table {
+            assert_eq!(i64::from(whirlwind_interval(Some(r["a"] as i32))), r["out"], "frames {}", r["a"]);
+        }
+        assert_eq!(whirlwind_interval(None), 10);
+    }
 }

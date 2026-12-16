@@ -1,7 +1,7 @@
 //! Classic 1.13c ruleset: one module per Phase 2 lane.
 
 pub mod golden;
-mod whirlwind;
+pub(crate) mod whirlwind;
 mod stun_len;
 mod charm_length;
 mod lob_aim;
