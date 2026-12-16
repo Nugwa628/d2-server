@@ -4,6 +4,7 @@
 //! damage effects adjust stun, poison, overlays and knockback.
 
 use super::*;
+use crate::ruleset::classic_113c::stun_len;
 use skill_druid::{DruidEvent, MONSTATS2_LARGE, MONSTATS2_SMALL, knockback_chance, volcano_offset};
 
 #[cfg(test)]
@@ -304,9 +305,9 @@ impl Ctx<'_> {
     pub(super) fn druid_damage_function(&mut self, flight: &mut Flight, row: &MissileRow, damage: &mut Damage, target: Option<UnitId>) -> bool {
         match row.srv_dmg_func {
             7 => {
-                // Use the first damage parameter for stun duration, falling back to skill range.
-                let len = if row.d_param[0] > 0 { row.d_param[0] } else { skill_range(&self.skill_row(flight.skill), flight.level) };
-                damage.stun_len = len;
+                // The missile's own length wins; otherwise its skill's first two parameters give it.
+                let skill = self.skill_row(flight.skill);
+                damage.stun_len = stun_len::length(row.d_param[0], skill.param[0], skill.param[1], flight.level);
                 damage.hit_class = 0x60;
             }
             // Apply the skill's progress overlay to the target.
@@ -358,5 +359,50 @@ impl Ctx<'_> {
             _ => return false,
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod stun_tests {
+    use super::*;
+    use crate::monster::live_tests::kill_award_area;
+
+    const SKILL: usize = 3;
+    const MISSILE: usize = 2;
+
+    fn stun(profile: crate::RuntimeProfile, d_param1: i32, level: i32) -> (bool, i32, i32) {
+        let mut area = kill_award_area();
+        area.st.rules.runtime_profile = profile;
+        let mut skills = vec![SkillRow::default(); SKILL + 1];
+        skills[SKILL].param[0] = 10;
+        skills[SKILL].param[1] = 5;
+        let mut missiles = vec![MissileRow::default(); MISSILE + 1];
+        missiles[MISSILE] = MissileRow { srv_dmg_func: 7, vel: 16, range: 8, size: 1, ..Default::default() };
+        missiles[MISSILE].d_param[0] = d_param1;
+        let row = missiles[MISSILE];
+        area.st.combat.rules = Some(CombatRules { runtime_profile: profile, skills: skills.into(), missiles, ..Default::default() });
+        area.st.combat.game_seed.set(Seed::from_initial(7));
+        let args = MissileArgs {
+            id: MISSILE, skill: SKILL as i32, level, origin: Some((102, 100)), aim: (110, 100), activate: None,
+            flag2: false, quantity: -1, velocity: None, frames: None, sub_loop: None,
+        };
+        let guid = area.with_ctx(|ctx| ctx.creating_missile(0, &args)).unwrap();
+        let mut flight = area.st.combat.flights[&guid].clone();
+        let mut damage = Damage::default();
+        let handled = area.with_ctx(|ctx| ctx.druid_damage_function(&mut flight, &row, &mut damage, None));
+        (handled, damage.stun_len, damage.hit_class)
+    }
+
+    #[test]
+    fn skill_parameters_set_the_stun_length_under_every_profile() {
+        for profile in [crate::RuntimeProfile::d2r34_classic_113c(), crate::RuntimeProfile::d2r34_vanilla(), crate::RuntimeProfile::legacy_114d()] {
+            // Param1 + (level - 1) * Param2 of the missile's skill, never the fourth calculation.
+            assert_eq!(stun(profile, 0, 3), (true, 20, 0x60));
+            assert_eq!(stun(profile, 0, 1), (true, 10, 0x60));
+            assert_eq!(stun(profile, -4, 2), (true, 15, 0x60));
+            // The missile's own length wins, even at level zero.
+            assert_eq!(stun(profile, 25, 3), (true, 25, 0x60));
+            assert_eq!(stun(profile, 25, 0).1, 25);
+        }
     }
 }

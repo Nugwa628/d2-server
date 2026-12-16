@@ -1189,3 +1189,74 @@ impl Ctx<'_> {
         true
     }
 }
+
+#[cfg(test)]
+mod hit_tests {
+    use super::*;
+    use crate::monster::live::{self, Event};
+    use crate::monster::live_tests::kill_award_area;
+
+    const MISSILE: usize = 2;
+    const SKILL: usize = 3;
+    // The fixture's only monster class.
+    const CLASS: i32 = 5;
+
+    fn launch(hit_func: i32, par1: i32, par2: i32, skill: i32, level: i32) -> (live::Area, u32) {
+        let mut area = kill_award_area();
+        let mut missiles = vec![MissileRow::default(); MISSILE + 1];
+        missiles[MISSILE] = MissileRow { srv_hit_func: hit_func, hit_par1: par1, hit_par2: par2, vel: 16, range: 8, size: 1, ..Default::default() };
+        let skills = vec![SkillRow::default(); SKILL + 1];
+        area.st.combat.rules = Some(CombatRules { skills: skills.into(), missiles, ..Default::default() });
+        area.st.combat.game_seed.set(Seed::from_initial(7));
+        let args = MissileArgs {
+            id: MISSILE, skill, level, origin: Some((102, 100)), aim: (110, 100), activate: None,
+            flag2: false, quantity: -1, velocity: None, frames: None, sub_loop: None,
+        };
+        let guid = area.with_ctx(|ctx| ctx.creating_missile(0, &args)).unwrap();
+        (area, guid)
+    }
+
+    fn spawned(area: &live::Area) -> Vec<(i32, Option<UnitId>)> {
+        area.st.combat.extra.log.iter().filter_map(|e| if let ExtraMissileEvent::MonsterSpawn { class, spawned, .. } = e { Some((*class, *spawned)) } else { None }).collect()
+    }
+
+    #[test]
+    fn hit_6_spawns_the_monster_in_the_requested_mode() {
+        for (par2, expected) in [(mode::DEATH as i32, mode::DEATH), (mode::NEUTRAL as i32, mode::NEUTRAL), (0x10, mode::NEUTRAL), (-1, mode::NEUTRAL)] {
+            let (mut area, guid) = launch(6, CLASS, par2, SKILL as i32, 1);
+            assert_eq!(area.with_ctx(|ctx| ctx.missile_hit_function(guid, None)), Some(1));
+            let log = spawned(&area);
+            let [(class, Some(unit))] = log[..] else { panic!("{par2}: {log:?}") };
+            assert_eq!(class, CLASS);
+            assert_eq!(area.st.units[unit as usize].mode, expected, "hit_par2 {par2}");
+        }
+    }
+
+    #[test]
+    fn hit_6_without_a_class_spawns_nothing() {
+        let units = launch(6, -1, 0, SKILL as i32, 1).0.st.units.len();
+        let (mut area, guid) = launch(6, -1, 0, SKILL as i32, 1);
+        assert_eq!(area.with_ctx(|ctx| ctx.missile_hit_function(guid, None)), Some(1));
+        assert!(spawned(&area).is_empty());
+        assert_eq!(area.st.units.len(), units);
+    }
+
+    #[test]
+    fn hit_23_runs_the_skill_function_with_the_missiles_skill_and_level() {
+        let unported = |area: &live::Area| area.st.events.iter().filter(|e| matches!(e, Event::Unported { unit: 0, .. })).count();
+        // Function 175 has no handler, so reaching it proves the dispatch ran for the owner.
+        let (mut area, guid) = launch(23, 175, 0, SKILL as i32, 2);
+        assert_eq!(area.with_ctx(|ctx| ctx.missile_hit_function(guid, Some(2))), Some(1));
+        assert_eq!(unported(&area), 1);
+        // The impact target is kept on the missile and the owner's own target is restored.
+        assert_eq!(area.st.combat.flights[&guid].target, Some(2));
+        assert_eq!(area.st.units[0].target, None);
+
+        for (skill, level) in [(0, 2), (SKILL as i32, 0)] {
+            let (mut area, guid) = launch(23, 175, 0, skill, level);
+            assert_eq!(area.with_ctx(|ctx| ctx.missile_hit_function(guid, Some(2))), Some(1));
+            assert_eq!(unported(&area), 0, "skill {skill} level {level}");
+            assert_eq!(area.st.combat.flights[&guid].target, None);
+        }
+    }
+}

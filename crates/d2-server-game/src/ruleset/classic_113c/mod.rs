@@ -2,7 +2,7 @@
 
 pub mod golden;
 pub(crate) mod whirlwind;
-mod stun_len;
+pub(crate) mod stun_len;
 pub(crate) mod charm_length;
 mod lob_aim;
 mod state_trails;
