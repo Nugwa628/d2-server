@@ -2118,6 +2118,7 @@ impl Area {
         self.st.combat.summon.untrack_player(id as UnitId);
         self.st.pending_interacts.remove(&client);
         self.st.combat.party_life.remove(&(id as UnitId));
+        self.st.combat.skill_spends.remove(&(id as UnitId));
         self.st.ai.player_reveals.remove(&(id as UnitId));
         // Clear all player event kinds, which are below 15.
         for kind in 0..15 {

@@ -357,6 +357,78 @@ fn respec_clears_player_owned_fire_bolt_before_reapplying_the_starter_staff() {
     assert_eq!(skill_select::base_level(st, player, FIRE_BOLT), Some(0));
 }
 
+/// Point Fire Bolt's `skpoints` at a freshly compiled formula.
+fn install_fire_bolt_skpoints(world: &mut LiveWorld, formula: &str) {
+    use d2_tables::calc::{CalcKind, MapResolver, compile};
+    use std::sync::Arc;
+
+    let resolver = MapResolver::default().skill_calc("ulvl", 0x28).stat("newskills", 5);
+    let code = compile(formula.as_bytes(), CalcKind::Skills, &resolver).unwrap();
+    let skill_code = Arc::make_mut(&mut world.area.st.combat.rules.as_mut().unwrap().skill_code);
+    let offset = skill_code.len() as i32;
+    skill_code.extend_from_slice(&code);
+    let mut tables = (**world.npc.tables.as_ref().unwrap()).clone();
+    tables.skill_alloc[36].skpoints = offset;
+    world.npc.tables = Some(Arc::new(tables));
+}
+
+fn fire_bolt_world() -> (LiveWorld, UnitId) {
+    let (mut world, _, _, _) = created_session(&test_data(), 1);
+    let player = world.player_unit_id(0).unwrap();
+    world.area.st.units[player as usize].set(super::STAT_LEVEL, 10);
+    world.area.st.units[player as usize].set(super::STAT_NEWSKILLS, 10);
+    (world, player)
+}
+
+fn newskills(world: &LiveWorld, player: UnitId) -> i32 {
+    world.area.st.units[player as usize].stat(super::STAT_NEWSKILLS)
+}
+
+#[test]
+#[ignore = "requires a local Legacy Diablo II install via D2_SERVER_TEST_DATA"]
+fn respec_refunds_the_cost_paid_at_the_old_level_not_the_current_formula() {
+    let (mut world, player) = fire_bolt_world();
+    install_fire_bolt_skpoints(&mut world, "(ulvl >= 15) ? 3 : 1");
+    for _ in 0..2 {
+        world.alloc_skill_point(0, &[0x3B, 36, 0]);
+    }
+    assert_eq!(newskills(&world, player), 8);
+    world.area.st.units[player as usize].set(super::STAT_LEVEL, 20);
+    world.respec_player(0);
+    assert_eq!(newskills(&world, player), 10, "two ranks paid 1 each at level 10 refund 2, not 6");
+    assert!(world.area.st.combat.skill_spends.get(&player).is_none_or(|spends| spends.is_empty()));
+}
+
+#[test]
+#[ignore = "requires a local Legacy Diablo II install via D2_SERVER_TEST_DATA"]
+fn respec_cannot_dupe_points_through_a_newskills_gated_formula() {
+    let (mut world, player) = fire_bolt_world();
+    install_fire_bolt_skpoints(&mut world, "(stat('newskills'.base) >= 3) ? 1 : 5");
+    for _ in 0..3 {
+        world.alloc_skill_point(0, &[0x3B, 36, 0]);
+    }
+    assert_eq!(newskills(&world, player), 7);
+    world.area.st.units[player as usize].set(super::STAT_NEWSKILLS, 0);
+    world.respec_player(0);
+    assert_eq!(newskills(&world, player), 3, "the three paid points return and nothing more");
+}
+
+#[test]
+#[ignore = "requires a local Legacy Diablo II install via D2_SERVER_TEST_DATA"]
+fn respec_refunds_save_loaded_ranks_at_the_fixed_cost_or_one_for_a_formula() {
+    let (mut world, player) = fire_bolt_world();
+    world.area.st.units[player as usize].set(super::STAT_NEWSKILLS, 0);
+    install_fire_bolt_skpoints(&mut world, "2");
+    world.area.st.combat.set_player_skill(player, 36, 3);
+    world.respec_player(0);
+    assert_eq!(newskills(&world, player), 6, "a constant cost refunds per loaded rank");
+
+    install_fire_bolt_skpoints(&mut world, "(ulvl >= 5) ? 4 : 2");
+    world.area.st.combat.set_player_skill(player, 36, 3);
+    world.respec_player(0);
+    assert_eq!(newskills(&world, player), 9, "a formula refunds one per loaded rank without running it");
+}
+
 #[test]
 #[ignore = "requires a local Legacy Diablo II install via D2_SERVER_TEST_DATA"]
 fn respec_reselects_the_charged_hand_after_reapplying_the_staff() {

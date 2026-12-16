@@ -115,6 +115,67 @@ pub(crate) fn skill_point_cost_with(skpoints: i32, rank: i32, eval: impl FnOnce(
     eval(skpoints, rank).filter(|&cost| cost >= 0)
 }
 
+/// What a loaded rank refunds on respec, derived without reading any mutable player state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SkPoints {
+    /// Blank `skpoints`: one point per rank.
+    Default,
+    /// A formula without stat, skill or level reads: always the same cost.
+    Fixed(i32),
+    /// A formula that can read level, stats or other ranks.
+    Formula,
+}
+
+/// Records any read of player state, so a formula that never reads any is a constant.
+struct ConstantProbe {
+    reads: bool,
+}
+
+impl d2_tables::calc::CalcHost for ConstantProbe {
+    fn param(&mut self, _code: u8) -> i32 {
+        self.reads = true;
+        0
+    }
+
+    fn method(&mut self, _index: usize, _a: i32, _b: i32, _c: i32) -> i32 {
+        self.reads = true;
+        0
+    }
+
+    fn arg_count(&self, index: usize) -> Option<u8> {
+        d2_tables::calc::method::ARG_COUNTS.get(index).copied()
+    }
+}
+
+impl SkPoints {
+    /// Classify the `skpoints` offset into the compiled skill code.
+    pub(crate) fn of(skpoints: i32, skill_code: &[u8]) -> Self {
+        if skpoints < 0 {
+            return Self::Default;
+        }
+        let Some(code) = usize::try_from(skpoints).ok().and_then(|at| skill_code.get(at..)) else { return Self::Formula };
+        let mut probe = ConstantProbe { reads: false };
+        let value = d2_tables::calc::eval_with_host(code, &mut probe);
+        if probe.reads || value < 0 { Self::Formula } else { Self::Fixed(value) }
+    }
+
+    /// Points a rank loaded from a save refunds; a formula refunds one, as the original reset does.
+    fn loaded_rank_refund(self) -> i32 {
+        match self {
+            Self::Fixed(cost) => cost,
+            Self::Default | Self::Formula => 1,
+        }
+    }
+}
+
+/// Points a respec refunds for a skill at `level`: the recorded spends of this session's ranks, then the loaded ranks.
+pub(crate) fn respec_skill_refund(spent: &[i32], level: i32, skpoints: SkPoints) -> i32 {
+    let ranks = usize::try_from(level).unwrap_or(0);
+    let bought = &spent[..spent.len().min(ranks)];
+    let loaded = i32::try_from(ranks - bought.len()).unwrap_or(i32::MAX);
+    bought.iter().fold(loaded.wrapping_mul(skpoints.loaded_rank_refund()), |sum, &cost| sum.wrapping_add(cost))
+}
+
 /// Weighted lockout duration for repeated sync warps.
 pub(crate) fn sync_warp_penalty_frames(roll_mod_100: i32) -> u32 {
     let mut rem = roll_mod_100;
@@ -436,6 +497,7 @@ impl LiveWorld {
             return;
         }
         let new_points = available.wrapping_sub(cost);
+        self.area.st.combat.skill_spends.entry(unit_id).or_default().entry(skill_id).or_default().push(cost);
         self.area.st.units[unit_id as usize].set(STAT_NEWSKILLS, new_points);
         self.game.clients[index].changed_stats.push((STAT_NEWSKILLS as u16, new_points as u32));
         let new_level = cur_base.wrapping_add(1);
@@ -536,12 +598,15 @@ impl LiveWorld {
             .filter(|&id| tables.skill_alloc.get(id as usize).is_some_and(|row| i32::from(row.charclass) == player_class))
             .collect();
         let mut refunded_skills = 0i32;
-        // Price every rank before any skill is cleared, since a formula may read other ranks.
+        // Refund what was actually spent, never a re-priced formula that gear, level or spare points can move.
+        let skill_code = self.area.st.combat.rules.as_ref().map(|rules| rules.skill_code.clone()).unwrap_or_default();
+        let mut spends = self.area.st.combat.skill_spends.remove(&unit_id).unwrap_or_default();
         let mut class_skills = Vec::new();
         for (id, &row) in tables.skill_alloc.iter().enumerate().filter(|(_, r)| i32::from(r.charclass) == player_class) {
             let skill_id = id as i32;
             let level = self.area.st.combat.skill_levels.get(&unit_id).and_then(|m| m.get(&skill_id)).copied().unwrap_or(0);
-            let refund = (0..level).fold(0i32, |sum, rank| sum.wrapping_add(self.skill_point_cost(unit_id, skill_id, &row, rank).unwrap_or(1)));
+            let spent = spends.remove(&skill_id).unwrap_or_default();
+            let refund = respec_skill_refund(&spent, level, SkPoints::of(row.skpoints, &skill_code));
             class_skills.push((skill_id, row, level, refund));
         }
         for (skill_id, row, level, refund) in class_skills {
@@ -1017,6 +1082,36 @@ mod tests {
         let exclusive = "(skill('rival'.blvl) == 0) ? 1 : 99";
         assert_eq!([0, 3].map(|rival| formula_cost_with_rival(exclusive, 0, rival)), [Some(1), Some(99)]);
         assert_eq!(skill_point_cost_with(40, 0, |_, _| None), None, "an offset outside the code never runs");
+    }
+
+    fn compiled(formula: &str) -> Vec<u8> {
+        use d2_tables::calc::{CalcKind, MapResolver, compile};
+        let resolver = MapResolver::default().skill_calc("ulvl", 0x28).skill_calc("lvl", 0x10).stat("newskills", 5);
+        compile(formula.as_bytes(), CalcKind::Skills, &resolver).unwrap()
+    }
+
+    #[test]
+    fn skpoints_classifies_blank_constant_and_state_reading_formulas() {
+        assert_eq!(SkPoints::of(-1, &[]), SkPoints::Default);
+        assert_eq!(SkPoints::of(0, &compiled("2")), SkPoints::Fixed(2));
+        assert_eq!(SkPoints::of(0, &compiled("0")), SkPoints::Fixed(0));
+        for formula in ["ulvl", "lvl + 1", "(ulvl < 5) ? 2 : 1", "stat('newskills'.base) + 1"] {
+            assert_eq!(SkPoints::of(0, &compiled(formula)), SkPoints::Formula, "{formula}");
+        }
+        assert_eq!(SkPoints::of(99, &compiled("2")), SkPoints::Formula, "an offset outside the code");
+        assert_eq!(SkPoints::of(0, &compiled("lvl - 10")), SkPoints::Formula, "a negative constant never refunds");
+    }
+
+    #[test]
+    fn respec_refund_uses_recorded_spends_then_the_loaded_rate() {
+        let formula = SkPoints::Formula;
+        assert_eq!(respec_skill_refund(&[1, 1, 3], 3, formula), 5);
+        assert_eq!(respec_skill_refund(&[2, 4], 5, formula), 9, "three loaded ranks refund one each");
+        assert_eq!(respec_skill_refund(&[], 4, SkPoints::Fixed(2)), 8);
+        assert_eq!(respec_skill_refund(&[], 4, SkPoints::Default), 4);
+        assert_eq!(respec_skill_refund(&[7, 7], 1, formula), 7, "spends beyond the current rank are ignored");
+        assert_eq!(respec_skill_refund(&[7], 0, formula), 0);
+        assert_eq!(respec_skill_refund(&[], -3, SkPoints::Fixed(5)), 0);
     }
 
     #[test]

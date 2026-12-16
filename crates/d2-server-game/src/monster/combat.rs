@@ -1012,6 +1012,8 @@ pub(crate) struct CombatState {
     pub(crate) right_skill: BTreeMap<UnitId, i32>,
     /// Base skill levels beyond the default skills (level 1).
     pub(crate) skill_levels: BTreeMap<UnitId, BTreeMap<i32, i32>>,
+    /// Skill points each player spent per rank this session, in purchase order; a respec refunds exactly these.
+    pub(crate) skill_spends: BTreeMap<UnitId, BTreeMap<i32, Vec<i32>>>,
     /// Skill currently in use.
     pub(crate) current_skill: BTreeMap<UnitId, i32>,
     /// Skill ID and owning item GUID for the active charged skill.
@@ -1217,6 +1219,7 @@ impl Default for CombatState {
             left_skill: BTreeMap::new(),
             right_skill: BTreeMap::new(),
             skill_levels: BTreeMap::new(),
+            skill_spends: BTreeMap::new(),
             current_skill: BTreeMap::new(),
             current_owner: BTreeMap::new(),
             ranged: BTreeSet::new(),
