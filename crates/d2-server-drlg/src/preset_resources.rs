@@ -1062,6 +1062,36 @@ mod tests {
     }
 
     #[test]
+    fn named_loader_accepts_a_ds1_whose_header_lists_editor_markers() {
+        use crate::ds1_header::Ds1Plane;
+
+        let names: [&[u8]; 4] = [
+            b"DS1EDIT_WRKSPC_TILE_X=57",
+            b"data\\global\\tiles\\floor.tg1",
+            b"DS1EDIT_VERSION=Build YYYY/MM/DD 2006/03/05, Allegro 4.2.1",
+            b"DS1EDIT_SAVE_COUNT=12",
+        ];
+        // Version 18, a 1x1 grid, act 1, no tag layer, the file list, then the layer counts.
+        let mut ds1: Vec<u8> = [18_i32, 0, 0, 1, 0, names.len() as i32]
+            .iter()
+            .flat_map(|word| word.to_le_bytes())
+            .collect();
+        for name in names {
+            ds1.extend_from_slice(name);
+            ds1.push(0);
+        }
+        // One wall layer and one floor layer, their four planes (wall, orientation, floor, shadow) and no objects.
+        for word in [1_i32, 1, 0, 0, 0x0050_0002, 0, 0] {
+            ds1.extend_from_slice(&word.to_le_bytes());
+        }
+        let directory = tempfile::tempdir().unwrap();
+        write_archive(directory.path().join("d2data.mpq"), &[("marked.ds1", &ds1)]);
+        let mut archives = DataSource::open_legacy(directory.path(), false).unwrap();
+        let loaded = load_named_collision_inputs(&mut archives, "marked.ds1", &[], [0..1, 0..1]).unwrap();
+        assert_eq!(loaded.grid.cell(Ds1Plane::Floor(0), 0, 0), Ok(0x0050_0002));
+    }
+
+    #[test]
     fn preset_inspection_reports_an_invalid_def_before_a_short_types_table() {
         use stormlib_rs::{AddFileOptions, CreateOptions, MpqArchive};
 

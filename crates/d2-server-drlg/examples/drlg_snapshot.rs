@@ -8,10 +8,11 @@
 use std::collections::HashMap;
 use std::io::{self, Write};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use d2_server_drlg::DataProfile;
 use d2_server_drlg::data_source::{DataRoot, DataSource};
+use d2_server_drlg::mods::{ServerMods, init_server_mods};
 use d2_server_drlg::preset_resources::{
     act1_town::moor_border::{
         PrimaryBorder,
@@ -102,6 +103,37 @@ fn parse_profile(text: &str) -> Result<DataProfile, String> {
 fn mod_toml_profile(text: &str) -> Option<DataProfile> {
     let line = text.lines().find(|line| line.trim_start().starts_with("data_profile"))?;
     parse_profile(line.split_once('=')?.1.trim().trim_matches('"')).ok()
+}
+
+/// Keeps the mounted package overlays (and the staging folder behind them) alive for the run.
+struct Overlays {
+    _mods: Option<ServerMods>,
+    _stage: Option<tempfile::TempDir>,
+}
+
+/// Mounts the mod package's asset overlays (its DS1 and DT1 files) the way the server does.
+/// A folder holding `mod.toml` is one package: it is linked into a private packages folder first.
+fn mount_overlays(mods_dir: &Path) -> Result<Overlays, String> {
+    let (root, stage) = if mods_dir.join("mod.toml").is_file() {
+        let stage = tempfile::tempdir().map_err(|error| format!("cannot stage mod package: {error}"))?;
+        let package = mods_dir.canonicalize().map_err(|error| format!("cannot read {}: {error}", mods_dir.display()))?;
+        link_dir(&package, &stage.path().join("package")).map_err(|error| format!("cannot stage mod package: {error}"))?;
+        (stage.path().to_path_buf(), Some(stage))
+    } else {
+        (mods_dir.to_path_buf(), None)
+    };
+    let mods = init_server_mods(Some(&root), false, None).map_err(|error| format!("cannot mount mod overlays: {error}"))?;
+    Ok(Overlays { _mods: mods, _stage: stage })
+}
+
+#[cfg(unix)]
+fn link_dir(target: &Path, link: &Path) -> io::Result<()> {
+    std::os::unix::fs::symlink(target, link)
+}
+
+#[cfg(not(unix))]
+fn link_dir(_: &Path, _: &Path) -> io::Result<()> {
+    Err(io::Error::other("pass the folder that holds the mod packages, not one package"))
 }
 
 fn parse_args(args: &[String]) -> Result<Args, String> {
@@ -503,6 +535,7 @@ fn run() -> Result<(), String> {
         (None, Some(dir)) => std::fs::read_to_string(dir.join("mod.toml")).ok().and_then(|text| mod_toml_profile(&text)).unwrap_or_default(),
         (None, None) => DataProfile::default(),
     };
+    let _overlays = mods_dir.as_deref().map(mount_overlays).transpose()?;
     let mut archives = DataRoot::native_d2r(&game_dir)
         .with_data_profile(profile)
         .map_err(|error| error.to_string())?
