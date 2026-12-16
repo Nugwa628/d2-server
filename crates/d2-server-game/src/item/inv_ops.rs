@@ -7,7 +7,7 @@ use super::generate::{Item, PAGE_NONE, flag, mode, stat};
 use super::ground::Loot;
 use super::pickup::{
     BELT_CELLS, InteractTarget, PAGE_INVENTORY, Status, UNIT_PLAYER, UPDATE_PUT_IN_BELT, UPDATE_PUT_IN_CONTAINER, Update,
-    find_grid_position, page_cells,
+    find_grid_position, item_footprint, page_cells, stored_item_applies,
 };
 use super::serialize::{self, action};
 use super::stack::{current, item_has_durability, max_stack, stackables_equal, update_item_stats};
@@ -16,11 +16,10 @@ use crate::path::CollisionMap;
 
 /// Horadric Cube code (`"box "`, `0x20786f62`).
 const CUBE_CODE: u32 = u32::from_le_bytes(*b"box ");
-/// Trade grids (1 and 2), cube (3) and stash (4).
+/// Trade grids (1 and 2) and cube (3).
 const PAGE_TRADE_OTHER: u8 = 1;
 const PAGE_TRADE_OWN: u8 = 2;
 const PAGE_CUBE: u8 = 3;
-const PAGE_STASH: u8 = 4;
 /// Maximum ground item distance along either axis.
 const ACCESSIBLE_GROUND_RANGE: i32 = 10;
 /// Refusal sound when trading with a cube outside inventory.
@@ -472,13 +471,14 @@ impl Loot {
                 let (ow, oh) = (i32::from(r.inv_width()), i32::from(r.inv_height()));
                 x < other.pos.0 + ow && other.pos.0 < x + cw && y < other.pos.1 + oh && other.pos.1 < y + ch
             });
-        if collides {
+        if collides || !tables.inventory_grids.extra_placement_allowed(page, x, y, cw, ch, tables.is_charm(inv.items[cursor_idx].class_id)) {
             return Status::BadParams;
         }
 
         let mut unported = Vec::new();
         // Move the grid item to the cursor (0x9C action 0x0D).
         let mut lifted = inv.items.remove(grid_idx);
+        let lifted_applies = stored_item_applies(tables, page, lifted.pos, item_footprint(tables, lifted.class_id).unwrap_or((1, 1)));
         lifted.page = PAGE_NONE;
         lifted.mode = mode::CURSOR;
         // A grid exchange changes the page and mode of each item independently.
@@ -492,7 +492,7 @@ impl Loot {
         lifted.flags &= !flag::DISABLED;
         let lifted_clone = lifted.clone();
         inv.items.push(lifted);
-        if page != PAGE_STASH {
+        if lifted_applies {
             inv.update_item_skill(tables, &data.skill_rules, player_guid, false, &lifted_clone, &mut unported);
         }
         inv.upsert(grid_guid, Update::Ex(action::SWAP_IN_CONTAINER));
@@ -512,7 +512,7 @@ impl Loot {
         placed.flags &= !flag::DISABLED;
         let placed_clone = placed.clone();
         inv.items.push(placed);
-        if page != PAGE_STASH {
+        if stored_item_applies(tables, page, (x, y), (cw, ch)) {
             inv.update_item_skill(tables, &data.skill_rules, player_guid, true, &placed_clone, &mut unported);
         }
         inv.upsert(cursor_guid, Update::Ex(action::SWAP_IN_CONTAINER));
@@ -647,6 +647,8 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
+
+    const PAGE_STASH: u8 = 4;
     use crate::item::drop::quality;
     use crate::item::ground::LootData;
     use crate::seed::Seed;
@@ -868,5 +870,46 @@ mod tests {
         let pkts = loot.updated_item_packets(0, 1);
         assert_eq!(pkts.len(), 2);
         assert!(pkts.iter().all(|p| p[0] == 0x9C && p[1] == action::SWAP_IN_CONTAINER));
+    }
+
+    #[test]
+    #[ignore = "requires a local Legacy Diablo II install via D2_SERVER_TEST_DATA"]
+    fn extra_page_items_round_trip_through_the_save_list() {
+        use crate::item::inventory_grid::extra_page_tests::extra_config;
+
+        let root = PathBuf::from(std::env::var_os("D2_SERVER_TEST_DATA").expect("set D2_SERVER_TEST_DATA"));
+        let mut archives = crate::data_source::DataSource::open_legacy(&root, true).unwrap();
+        let mut loot_data = LootData::load(&mut archives).unwrap();
+        loot_data.tables.inventory_grids = loot_data.tables.inventory_grids.clone().with_extra_pages(extra_config()).unwrap();
+        let data = Arc::new(loot_data);
+        let character = crate::character::PreparedCharacterTables::read(&mut archives).unwrap();
+        let fresh = |seed| {
+            let mut loot = Loot::new(Arc::clone(&data), seed);
+            loot.inventory(0).class_id = Some(1);
+            loot.inventory(0).expansion = true;
+            loot
+        };
+
+        let mut loot = fresh(1);
+        let placed = [(40, b"cm1 ", 6, (2, 2)), (41, b"hp1 ", 6, (12, 3)), (42, b"hp1 ", 5, (3, 1)), (43, b"hp1 ", PAGE_INVENTORY, (0, 0))];
+        for (guid, code, page, pos) in placed {
+            let item = make(&data.tables, guid, code, mode::CONTAINER, page, pos, None);
+            loot.inventory(0).items.push(item);
+        }
+        let list = loot.carried_item_list(0);
+        assert!(loot.unported.is_empty(), "{:?}", loot.unported);
+        let base = character.empty_save("Pages", 1, true).unwrap();
+        let d2s = character.write_with_carried(&base, true, &list, 0, 0).unwrap();
+        let (range, records) = character.player_items(&d2s).unwrap();
+        assert_eq!(&d2s[range], &list[..]);
+        assert_eq!(records.iter().map(|r| r.page).collect::<Vec<_>>(), [7, 7, 6, 1]);
+
+        let mut restored = fresh(2);
+        assert_eq!(restored.restore_carried(0, &records, 0).len(), placed.len());
+        assert!(restored.unported.is_empty(), "{:?}", restored.unported);
+        restored.end_frame();
+        let at = |loot: &mut Loot| loot.inventory(0).items.iter().map(|i| (i.page, i.pos)).collect::<Vec<_>>();
+        assert_eq!(at(&mut restored), [(6, (2, 2)), (6, (12, 3)), (5, (3, 1)), (PAGE_INVENTORY, (0, 0))]);
+        assert_eq!(restored.carried_item_list(0), list, "the restored inventory writes the same player list");
     }
 }

@@ -10,6 +10,7 @@ use super::ground::Loot;
 use super::pickable::{Pickable, check_if_pickable};
 use super::serialize::{self, action};
 use super::stack::DEFAULT_ITEM_SKILLS;
+use super::inventory_grid::ExtraPage;
 use super::tables::{ItemTables, item_type};
 use crate::monster::live::distance_between;
 use crate::path::CollisionMap;
@@ -240,6 +241,35 @@ fn placement_score(cells: &[bool], width: usize, height: usize, col: usize, row:
     if score < ((w + h) * 2) as u32 { score } else { 0xFF }
 }
 
+/// The footprint of a base item in cells.
+pub(crate) fn item_footprint(tables: &ItemTables, class_id: i32) -> Option<(i32, i32)> {
+    let row = tables.item(class_id)?;
+    Some((i32::from(row.inv_width()), i32::from(row.inv_height())))
+}
+
+/// First row-major cell of an extra page the charm rect rules allow, inside a charm rect when asked.
+pub(crate) fn find_extra_page_position(page: &ExtraPage, cells: &[bool], w: usize, h: usize, charm: bool, in_charm_rect: bool) -> Option<(usize, usize)> {
+    let (cols, rows) = page.dimensions();
+    let (cols, rows) = (usize::from(cols), usize::from(rows));
+    if w == 0 || h == 0 || w > cols || h > rows {
+        return None;
+    }
+    (0..=rows - h).flat_map(|y| (0..=cols - w).map(move |x| (x, y))).find(|&(x, y)| {
+        let (cx, cy, cw, ch) = (x as i32, y as i32, w as i32, h as i32);
+        rect_empty(cells, cols, x, y, w, h)
+            && page.placement_allowed(cx, cy, cw, ch, charm)
+            && (!in_charm_rect || page.charm_rect_containing(cx, cy, cw, ch).is_some())
+    })
+}
+
+/// Whether a stored item grants its owner bonuses: not on the stash, on extra pages only in a charm rect.
+pub(crate) fn stored_item_applies(tables: &ItemTables, page: u8, pos: (i32, i32), size: (i32, i32)) -> bool {
+    match tables.inventory_grids.extra_page(page) {
+        Some(extra) => extra.charm_rect_containing(pos.0, pos.1, size.0, size.1).is_some(),
+        None => page != super::save::PAGE_STASH,
+    }
+}
+
 /// Single-row items scan columns from the right. Taller items scan rows from the top. Keep the
 /// first highest score and stop at 0xFF.
 pub(crate) fn find_grid_position(cells: &[bool], width: usize, height: usize, w: usize, h: usize) -> Option<(usize, usize)> {
@@ -374,6 +404,22 @@ impl Inventory {
 impl Inventory {
     pub(crate) fn page_grid(&self, tables: &ItemTables, class: i32, page: u8) -> Option<(u8, u8)> {
         tables.inventory_grids.page(class, page, self.expansion, self.rotw)
+    }
+
+    /// First extra page cell for a base item; a charm takes a charm rect on any page first.
+    pub(crate) fn auto_place_extra(&self, tables: &ItemTables, class_id: i32) -> Option<(u8, (i32, i32))> {
+        let (w, h) = item_footprint(tables, class_id)?;
+        let (w, h) = (usize::try_from(w).ok()?, usize::try_from(h).ok()?);
+        let charm = tables.is_charm(class_id);
+        let passes: &[bool] = if charm { &[true, false] } else { &[false] };
+        passes.iter().find_map(|&in_charm_rect| {
+            tables.inventory_grids.extra_pages().iter().find_map(|extra| {
+                let (cols, rows) = extra.dimensions();
+                let cells = page_cells(tables, self, extra.page_id(), usize::from(cols), usize::from(rows));
+                let (x, y) = find_extra_page_position(extra, &cells, w, h, charm, in_charm_rect)?;
+                Some((extra.page_id(), (x as i32, y as i32)))
+            })
+        })
     }
 
     fn pickup_blocked(&self) -> bool {
@@ -638,19 +684,24 @@ impl Loot {
         let (width, height) = (usize::from(width), usize::from(height));
         let row = tables.item(item.class_id).expect("ground item row");
         let cells = grid_cells(tables, self.inventory(client), width, height);
-        let Some((x, y)) = find_grid_position(&cells, width, height, usize::from(row.inv_width()), usize::from(row.inv_height())) else {
+        let backpack = find_grid_position(&cells, width, height, usize::from(row.inv_width()), usize::from(row.inv_height()))
+            .map(|(x, y)| (PAGE_INVENTORY, (x as i32, y as i32)));
+        // A full backpack overflows to the configured extra pages, in order.
+        let Some((page, pos)) = backpack.or_else(|| self.inventory(client).auto_place_extra(tables, item.class_id)) else {
             self.get_item_page_for_unit(client, SOUND_INVENTORY_FULL, index);
             return false;
         };
         let mut item = self.take_from_ground(map, index);
         item.mode = mode::CONTAINER;
-        item.page = PAGE_INVENTORY;
-        item.pos = (x as i32, y as i32);
+        item.page = page;
+        item.pos = pos;
         let picked = item.clone();
         let mut unported = Vec::new();
         let inventory = self.inventory(client);
         // Update the owner's item skills.
-        inventory.update_item_skill(tables, &data.skill_rules, picker.guid, true, &picked, &mut unported);
+        if stored_item_applies(tables, page, pos, (i32::from(row.inv_width()), i32::from(row.inv_height()))) {
+            inventory.update_item_skill(tables, &data.skill_rules, picker.guid, true, &picked, &mut unported);
+        }
         inventory.queue_pickup(item.guid, UPDATE_PUT_IN_CONTAINER);
         inventory.items.push(item);
         self.unported.extend(unported);
