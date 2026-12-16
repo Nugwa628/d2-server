@@ -64,6 +64,11 @@ pub(crate) struct GameNpc {
     pub(crate) proxies: Vec<GambleInventory>,
     /// Hireling slots populated during inventory initialization.
     pub(crate) hire: Vec<HireSlot>,
+    /// GUIDs of items generated for this store, in stock or queued. Anything else was sold back.
+    pub(crate) generated: Vec<u32>,
+    /// Successful stock rerolls of this NPC.
+    #[allow(dead_code)] // The live world drives rerolls once it binds `reroll_stock`.
+    pub(crate) reroll_generation: u32,
 }
 
 impl GameNpc {
@@ -95,8 +100,40 @@ impl GameNpc {
         }
         self.items.clear();
         self.overflow.clear();
+        self.generated.clear();
         self.store_filled = false;
         self.last_tick = 0;
+    }
+
+    /// Validate a reroll, charge its gold cost and drop the generated stock. Items the player
+    /// sold back stay. Call `finish_reroll` after regenerating the stock from the NPC seed.
+    #[allow(dead_code)] // The live world drives rerolls once it binds `reroll_stock`.
+    pub(crate) fn begin_reroll(&mut self, policy: RerollPolicy, trade_pending: bool, gold: &mut i32) -> Result<(), RerollError> {
+        let store = self.store.ok_or(RerollError::NoStore)?;
+        if store.gamble {
+            return Err(RerollError::Gambling);
+        }
+        if !self.store_filled {
+            return Err(RerollError::NotStocked);
+        }
+        if trade_pending {
+            return Err(RerollError::TradePending);
+        }
+        if *gold < policy.gold_cost {
+            return Err(RerollError::InsufficientGold { needed: policy.gold_cost });
+        }
+        *gold -= policy.gold_cost;
+        let generated = std::mem::take(&mut self.generated);
+        self.items.retain(|item| !generated.contains(&item.guid));
+        self.overflow.retain(|entry| !matches!(entry, QueueEntry::Item(item) if generated.contains(&item.guid)));
+        Ok(())
+    }
+
+    /// Count the regenerated stock and advance the reroll generation.
+    #[allow(dead_code)] // The live world drives rerolls once it binds `reroll_stock`.
+    pub(crate) fn finish_reroll(&mut self) -> d2_mod::VendorRerollOutcome {
+        self.reroll_generation = self.reroll_generation.saturating_add(1);
+        d2_mod::VendorRerollOutcome { item_count: u16::try_from(self.items.len()).unwrap_or(u16::MAX), generation: self.reroll_generation }
     }
 
     /// Remove the player's interaction and any gambling inventory.
@@ -105,6 +142,45 @@ impl GameNpc {
             self.proxies.retain(|p| p.player != player);
         }
         self.interactions.retain(|e| e.0 != player);
+    }
+}
+
+/// Gold charged per reroll. The default is free.
+#[allow(dead_code)] // The live world drives rerolls once it binds `reroll_stock`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct RerollPolicy {
+    pub(crate) gold_cost: i32,
+}
+
+impl RerollPolicy {
+    /// Read `vendor-refresh.gold_cost` from a mod package's `[config]` table, clamped to a valid price.
+    #[allow(dead_code)] // The live world drives rerolls once it binds `reroll_stock`.
+    pub(crate) fn from_config(config: &d2_mod::ModConfig) -> Self {
+        let cost = config.get_i64("vendor-refresh.gold_cost").unwrap_or(0).clamp(0, i64::from(i32::MAX));
+        Self { gold_cost: cost as i32 }
+    }
+}
+
+/// Why a stock reroll was refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RerollError {
+    NoStore,
+    Gambling,
+    NotStocked,
+    TradePending,
+    InsufficientGold { needed: i32 },
+}
+
+impl From<RerollError> for d2_mod::BridgeError {
+    fn from(error: RerollError) -> Self {
+        use d2_mod::BridgeError;
+        match error {
+            RerollError::NoStore => BridgeError::InvalidRequest("npc has no store".to_owned()),
+            RerollError::Gambling => BridgeError::Denied("gambling stock is rolled per player".to_owned()),
+            RerollError::NotStocked => BridgeError::Denied("store has not been opened yet".to_owned()),
+            RerollError::TradePending => BridgeError::Denied("a trade transaction is pending".to_owned()),
+            RerollError::InsufficientGold { needed } => BridgeError::Denied(format!("rerolling costs {needed} gold")),
+        }
     }
 }
 
@@ -346,7 +422,9 @@ pub(crate) fn set_charged_skill_charges(bits: u32, mask: u32, item: &mut Item, s
     item.socketed.iter_mut().any(|socketed| set_charged_skill_charges(bits, mask, socketed, skill, level, count))
 }
 
-/// Reroll the stock of vendor `npc_unit_id` for a player. Seam stub until the vendor lane lands.
+/// Bridge entry for rerolling vendor `npc_unit_id`. The NPC control and its seed live in the live
+/// world, so the world drives `begin_reroll`, `rolls::fill_store` and `finish_reroll` itself;
+/// this seam reports `Unsupported` until the world binds it.
 pub(crate) fn reroll_stock(_player_unit_id: u32, _npc_unit_id: u32) -> Result<d2_mod::VendorRerollOutcome, d2_mod::BridgeError> {
     Err(d2_mod::BridgeError::Unsupported)
 }
@@ -406,6 +484,7 @@ pub(crate) fn stock_item(t: &ItemTables, npc: &mut GameNpc, mut item: Item) -> O
         return None;
     }
     item.page = page;
+    npc.generated.push(item.guid);
     repair_item(t, &mut item);
     item.flags |= flag::IDENTIFIED;
     let guid = item.guid;
@@ -624,4 +703,169 @@ pub(crate) fn roll_socket_count(t: &ItemTables, item: &mut Item, requested: i32)
     }
     item.flags |= flag::SOCKETED;
     item.set(stat::ITEM_NUMSOCKETS, allowed);
+}
+
+#[cfg(test)]
+mod reroll_tests {
+    use super::*;
+    use crate::item::tables::{ItemRow, ItemTypeRow};
+    use crate::seed::Seed;
+
+    fn item(guid: u32) -> Item {
+        Item {
+            guid,
+            class_id: 0,
+            code: 0,
+            item_type: 0,
+            quality: 2,
+            file_index: 0,
+            item_level: 30,
+            version: 0x65,
+            flags: flag::IDENTIFIED,
+            mode: mode::CONTAINER,
+            page: PAGE_TRADE1,
+            previous_page: 0,
+            body_loc: 0,
+            pos: (0, 0),
+            seed: Seed::from_words(1, 2),
+            item_seed: Seed::from_words(3, 4),
+            init_seed: 1,
+            mod_seed: 3,
+            stats: Default::default(),
+            variant: 0,
+            prefixes: [0; 3],
+            suffixes: [0; 3],
+            rare_prefix: 0,
+            rare_suffix: 0,
+            auto_magic: 0,
+            mods: Vec::new(),
+            action_stamp: 0,
+            unported: Vec::new(),
+            socketed: Vec::new(),
+            native: None,
+            named: Default::default(),
+        }
+    }
+
+    const SOLD_BACK: u32 = 9;
+
+    /// A filled Charsi store with two generated items, one queued generated item and one sold-back item.
+    fn stocked() -> GameNpc {
+        let mut npc = GameNpc { class: 0x9a, store: store_of(0x9a), store_filled: true, ..GameNpc::default() };
+        npc.items = vec![item(1), item(2), item(SOLD_BACK)];
+        npc.overflow = vec![QueueEntry::Item(item(3)), QueueEntry::Trade { unit: 5, param: 0, action: 4 }];
+        npc.generated = vec![1, 2, 3];
+        npc
+    }
+
+    /// Stand-in for the world's store fill: each pick draws from the NPC seed.
+    fn regenerate(npc: &mut GameNpc, seed: &mut Seed, count: usize) {
+        for _ in 0..count {
+            let guid = 100 + seed.draw() % 1000;
+            npc.items.push(item(guid));
+            npc.generated.push(guid);
+        }
+    }
+
+    fn guids(npc: &GameNpc) -> Vec<u32> {
+        npc.items.iter().map(|i| i.guid).collect()
+    }
+
+    #[test]
+    fn reroll_replaces_generated_stock_and_keeps_sold_back_items() {
+        let mut npc = stocked();
+        let mut gold = 500;
+        npc.begin_reroll(RerollPolicy::default(), false, &mut gold).unwrap();
+        assert_eq!(guids(&npc), vec![SOLD_BACK]);
+        assert!(matches!(npc.overflow[..], [QueueEntry::Trade { unit: 5, .. }]));
+        regenerate(&mut npc, &mut Seed::from_words(0x1111, 0x2222), 3);
+        let outcome = npc.finish_reroll();
+        assert_eq!((outcome.item_count, outcome.generation), (4, 1));
+        assert!(npc.items.iter().any(|i| i.guid == SOLD_BACK));
+        assert_eq!(gold, 500, "the default policy is free");
+    }
+
+    #[test]
+    fn rerolls_follow_the_npc_seed_and_advance_the_generation() {
+        let run = || {
+            let mut npc = stocked();
+            let mut seed = Seed::from_words(0xabcd, 0x1234);
+            let mut seen = Vec::new();
+            for generation in 1..=2 {
+                npc.begin_reroll(RerollPolicy::default(), false, &mut 0).unwrap();
+                regenerate(&mut npc, &mut seed, 4);
+                assert_eq!(npc.finish_reroll().generation, generation);
+                seen.push(guids(&npc));
+            }
+            seen
+        };
+        let (first, second) = (run(), run());
+        assert_eq!(first, second, "identical seeds reproduce the stock");
+        assert_ne!(first[0], first[1], "the second reroll draws the next seed values");
+    }
+
+    #[test]
+    fn gold_cost_is_charged_only_when_affordable() {
+        let policy = RerollPolicy { gold_cost: 300 };
+        let mut npc = stocked();
+        let mut gold = 299;
+        assert_eq!(npc.begin_reroll(policy, false, &mut gold), Err(RerollError::InsufficientGold { needed: 300 }));
+        assert_eq!((gold, guids(&npc)), (299, vec![1, 2, SOLD_BACK]));
+        gold = 1000;
+        npc.begin_reroll(policy, false, &mut gold).unwrap();
+        assert_eq!(gold, 700);
+    }
+
+    #[test]
+    fn refusals_leave_stock_and_gold_untouched() {
+        let policy = RerollPolicy { gold_cost: 10 };
+        let gambler = GameNpc { store: store_of(0x93), ..stocked() };
+        let unopened = GameNpc { store_filled: false, ..stocked() };
+        let villager = GameNpc { store: None, ..stocked() };
+        let cases = [
+            (stocked(), true, RerollError::TradePending),
+            (gambler, false, RerollError::Gambling),
+            (unopened, false, RerollError::NotStocked),
+            (villager, false, RerollError::NoStore),
+        ];
+        for (mut npc, pending, expected) in cases {
+            let mut gold = 100;
+            assert_eq!(npc.begin_reroll(policy, pending, &mut gold), Err(expected));
+            assert_eq!((gold, guids(&npc), npc.generated.len()), (100, vec![1, 2, SOLD_BACK], 3), "{expected:?}");
+        }
+    }
+
+    #[test]
+    fn refusals_map_to_bridge_errors() {
+        use d2_mod::BridgeError;
+        assert!(matches!(BridgeError::from(RerollError::NoStore), BridgeError::InvalidRequest(_)));
+        for error in [RerollError::Gambling, RerollError::NotStocked, RerollError::TradePending, RerollError::InsufficientGold { needed: 5 }] {
+            assert!(matches!(BridgeError::from(error), BridgeError::Denied(_)), "{error:?}");
+        }
+    }
+
+    #[test]
+    fn vanilla_stores_track_stock_without_changing_it() {
+        let mut kind = vec![0; 0x40];
+        kind[ITEMTYPES_STOREPAGE] = PAGE_TRADE1;
+        let t = ItemTables::synthetic(vec![ItemRow(vec![0; 0x200])], vec![ItemTypeRow(kind)], vec![]);
+        let mut npc = GameNpc { store: store_of(0x9a), ..GameNpc::default() };
+        assert_eq!(stock_item(&t, &mut npc, item(21)), None, "a store without grid space queues the item");
+        assert_eq!((npc.generated.clone(), npc.overflow.len(), npc.reroll_generation), (vec![21], 1, 0));
+        npc.reset_proxy();
+        assert!(npc.generated.is_empty() && npc.items.is_empty() && npc.overflow.is_empty());
+        assert_eq!(reroll_stock(1, 2), Err(d2_mod::BridgeError::Unsupported));
+    }
+
+    #[test]
+    fn policy_reads_a_clamped_gold_cost_from_config() {
+        let policy = |toml: &str| {
+            let manifest = d2_mod::ModManifest::parse_toml(&format!("id = 'm'\nname = 'M'\n[config.vendor-refresh]\n{toml}")).unwrap();
+            RerollPolicy::from_config(&manifest.config)
+        };
+        assert_eq!(policy("enabled = true"), RerollPolicy::default());
+        assert_eq!(policy("gold_cost = 2500").gold_cost, 2500);
+        assert_eq!(policy("gold_cost = -4").gold_cost, 0);
+        assert_eq!(policy("gold_cost = 99999999999").gold_cost, i32::MAX);
+    }
 }
