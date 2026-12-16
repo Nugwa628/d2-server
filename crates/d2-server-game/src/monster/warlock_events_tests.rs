@@ -150,3 +150,24 @@ fn oversized_rank_cannot_publish_a_truncated_roster() {
     assert!(area.sync_warlock_states(&mut game, &ACTIVE).is_err());
     assert!(game.clients.iter_mut().all(|client| events(client).is_empty()));
 }
+
+#[test]
+fn rosters_and_successes_follow_added_content_not_the_d2r34_mechanics() {
+    use crate::RuntimeProfile;
+    for (profile, published) in [
+        (RuntimeProfile::d2r34_vanilla(), true),
+        (RuntimeProfile::d2r34_classic_113c(), true),
+        (RuntimeProfile::legacy_114d(), false),
+    ] {
+        let (mut area, mut game) = fixture();
+        area.st.rules.runtime_profile = profile;
+        assert_eq!(area.st.rules.runs_d2r_added_content(), published);
+        let bound = list_pet(&mut area, 3, 34, 382, 6);
+        assert_eq!(area.st.combat.warlock.summons.contains_key(&bound.unit_id), published);
+        area.with_ctx(|ctx| ctx.warlock_success(0, 379, Some(2)));
+        flush_direct(&mut area.st, &mut game);
+        area.sync_warlock_states(&mut game, &[STATE_JOINING; 2]).unwrap();
+        let sent = game.clients.iter_mut().map(|client| events(client).len()).sum::<usize>();
+        assert_eq!(sent > 0, published);
+    }
+}

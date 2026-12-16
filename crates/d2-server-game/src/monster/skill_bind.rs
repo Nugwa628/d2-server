@@ -122,7 +122,7 @@ impl Ctx<'_> {
     /// sides, die or leave the link while the player is still channeling.
     fn bind_attempt(&mut self, caster: UnitId, level: i32, row: &SkillRow, tick: Option<i32>) -> Option<(UnitId, i32, i32)> {
         let player = registered_actor(self.st, caster)?;
-        if !self.st.rules.uses_d2r34_rules() || player.kind != UNIT_PLAYER || player.room.is_none()
+        if !self.st.rules.runs_d2r_added_content() || player.kind != UNIT_PLAYER || player.room.is_none()
             || player.stat(stat::HITPOINTS) <= 0 || self.mode_zero_death(caster) || self.unit_in_town(caster) || level <= 0
             || !row.uses_d2r_schema() || row.srvstfunc != 64 || row.srvdofunc != 158 || self.summon_pet_type(BIND) <= 0
             || row.aurastate <= 0 || !self.st.rules.states.valid(row.aurastate as u32)
@@ -279,7 +279,7 @@ impl Ctx<'_> {
 
     pub(super) fn bind_tick(&mut self, caster: UnitId, level: i32) -> bool {
         let row = self.skill_row(BIND);
-        if !self.uses_d2r34_skill(&row) || row.srvstfunc != 64 || row.srvdofunc != 158 {
+        if !(self.st.rules.runs_d2r_added_content() && row.uses_d2r_schema()) || row.srvstfunc != 64 || row.srvdofunc != 158 {
             return false;
         }
         let Some([guid, tick, _]) = self.st.combat.skill_params.remove(&caster) else { return false };
@@ -357,5 +357,34 @@ impl Ctx<'_> {
         self.lifecycle_transition(target, change, true);
         self.reschedule_think(target);
         self.send_pet_ally_info(caster, target);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{RuntimeProfile, monster::live_tests::kill_award_area};
+
+    fn marker_consumed(profile: RuntimeProfile) -> bool {
+        let mut area = kill_award_area();
+        area.st.rules.runtime_profile = profile;
+        let mut rows = vec![SkillRow::default(); BIND as usize + 1];
+        let row = &mut rows[BIND as usize];
+        row.native = true;
+        row.srvstfunc = 64;
+        row.srvdofunc = 158;
+        area.st.combat.rules = Some(CombatRules { skills: rows.into(), ..Default::default() });
+        area.with_ctx(|ctx| {
+            ctx.st.combat.skill_params.insert(0, [1, 0, 0]);
+            assert!(!ctx.bind_tick(0, 1));
+            !ctx.st.combat.skill_params.contains_key(&0)
+        })
+    }
+
+    #[test]
+    fn bind_runs_wherever_added_content_runs() {
+        assert!(marker_consumed(RuntimeProfile::d2r34_vanilla()));
+        assert!(marker_consumed(RuntimeProfile::d2r34_classic_113c()));
+        assert!(!marker_consumed(RuntimeProfile::legacy_114d()));
     }
 }

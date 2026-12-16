@@ -88,7 +88,7 @@ fn scale_hit(hit: &mut Damage, percent: i32) {
 
 impl Ctx<'_> {
     pub(in crate::monster::live) fn warlock_melee_skill(&self, skill: i32) -> bool {
-        self.st.rules.uses_d2r34_rules() && matches!(skill, CLEAVE | MIRROR) && sequence(skill, &self.skill_row(skill))
+        self.st.rules.runs_d2r_added_content() && matches!(skill, CLEAVE | MIRROR) && sequence(skill, &self.skill_row(skill))
     }
 
     pub(super) fn has_warlock_weapon(&self, player: UnitId, skill: i32, row: &SkillRow) -> bool {
@@ -281,5 +281,30 @@ impl Ctx<'_> {
         self.teleport_to(owner, at);
         self.apply_area_damage(owner, at, radius, &hit);
         Some(1)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{RuntimeProfile, monster::live_tests::kill_award_area};
+
+    fn melee(profile: RuntimeProfile, skill: i32, seqnum: i32) -> bool {
+        let mut area = kill_award_area();
+        area.st.rules.runtime_profile = profile;
+        let mut rows = vec![SkillRow::default(); MIRROR as usize + 1];
+        rows[skill as usize].seqnum = seqnum;
+        area.st.combat.rules = Some(CombatRules { skills: rows.into(), ..Default::default() });
+        area.with_ctx(|ctx| ctx.warlock_melee_skill(skill))
+    }
+
+    #[test]
+    fn warlock_melee_runs_wherever_added_content_runs() {
+        for (skill, seqnum) in [(CLEAVE, 24), (MIRROR, 25)] {
+            assert!(melee(RuntimeProfile::d2r34_vanilla(), skill, seqnum));
+            assert!(melee(RuntimeProfile::d2r34_classic_113c(), skill, seqnum));
+            assert!(!melee(RuntimeProfile::legacy_114d(), skill, seqnum));
+        }
+        assert!(!melee(RuntimeProfile::d2r34_classic_113c(), ECHO, 24));
     }
 }
