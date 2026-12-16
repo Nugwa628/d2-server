@@ -2,6 +2,7 @@
 # build target, host artifacts and target artifacts never share flags. Cargo resolves
 # "host-tuple" to the actual host. Executables land in target/<triple>/<profile>/.
 [build]
+target-dir = "../target/d2-server"
 target = "host-tuple"
 
 # Static MSVC runtime, as in the monorepo builds this crate was qualified with.
