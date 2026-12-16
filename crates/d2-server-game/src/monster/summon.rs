@@ -183,6 +183,16 @@ pub(crate) struct SummonRules {
     pub(crate) overlay_count: i32,
     /// The montype equivalence matrix.
     pub(crate) mon_types: crate::monster::mon_type::MonTypes,
+    /// Mod-configured pet spread and owner leash; empty unless [`SummonRules::apply_mod_config`] names pettypes.
+    pub(crate) pet_mechanics: crate::ruleset::classic_113c::PetMechanics,
+}
+
+impl SummonRules {
+    /// Read the mod package's `[config]` pet mechanics, replacing any set before.
+    pub(crate) fn apply_mod_config(&mut self, config: &d2_mod::ModConfig) -> io::Result<()> {
+        self.pet_mechanics = crate::ruleset::classic_113c::PetMechanics::from_mod_config(config)?;
+        Ok(())
+    }
 }
 
 impl std::fmt::Debug for SummonRules {
@@ -296,6 +306,8 @@ pub(crate) struct SummonState {
     pub(crate) uber_deaths: [bool; 3],
     /// Player pet lists indexed by type.
     pub(crate) pets: BTreeMap<UnitId, Vec<PetList>>,
+    /// Leashed pets held in a fight, by pet GUID.
+    pub(crate) leash_holds: crate::ruleset::classic_113c::owner_leash::HoldTable,
     /// Pet skills in acquisition order. Learned ranks and equipment grants share owner OWN.
     skill_order: BTreeMap<UnitId, Vec<(i32, u32)>>,
     /// Hirelings already killed and retained for revival.
@@ -613,6 +625,7 @@ impl Ctx<'_> {
             ctx.teleport_pet_to_room(pet, at, room);
             moved += 1;
         });
+        self.spread_pets(owner, at, room);
         moved
     }
 

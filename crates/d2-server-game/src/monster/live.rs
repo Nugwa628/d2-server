@@ -3237,6 +3237,7 @@ impl Area {
         self.sync_players_in(game);
         self.dispatch_player_timers_with_objects(frame, game, &ticks, player_objects, rescue);
         self.dispatch_timers_with_recovery(frame, &[TimerFamily::Monster], Some(game), &PlayerTicks::default(), &mut |_, _, _, _| {}, rescue);
+        self.leash_pets(game);
         self.deliver_herald();
         // Flush player relocations and vitals (teleport, knockback, skill movement, damage) to
         // `game.clients` before object timers run: object event handlers (`object_effects.rs`)

@@ -9,6 +9,7 @@ use super::*;
 use crate::item::statlist::{UnitRef, unit_type};
 use crate::monster::live::ai_view::{SpawnRow, spawn_row};
 use crate::monster::live::{Area, attach_monster_path, push_live_monster, SpawnSpec};
+use crate::ruleset::classic_113c::{owner_leash, pet_spread};
 
 /// Hirelings use friendly alignment.
 const ALIGN_GOOD_LIVE: i32 = 1;
@@ -127,6 +128,12 @@ impl Area {
             return 0;
         };
         self.with_game_ctx(game, |ctx| ctx.relocate_pets(owner, at, room))
+    }
+
+    /// The once-a-second owner leash check of the configured pettypes; a no-op unless the mod names some.
+    pub(crate) fn leash_pets(&mut self, game: &mut Game) {
+        let frame = self.st.frame;
+        self.with_game_ctx(Some(game), |ctx| ctx.leash_pets(frame));
     }
 
     /// First listed hireling and its level, including dead hirelings.
@@ -474,6 +481,85 @@ impl Ctx<'_> {
         }
         self.st.map.active_act = prev_act;
         None
+    }
+
+    /// A warp stacks pets on the owner's spot: move each spread pet left there to the first free ring spot.
+    pub(super) fn spread_pets(&mut self, owner: UnitId, at: (i32, i32), room: u32) {
+        let Some(spread) = self.summon_rules().map(|r| &r.pet_mechanics.spread).filter(|s| !s.is_empty()).cloned() else { return };
+        let guids = self.listed_pets(owner, |pet_type| spread.covers(pet_type));
+        let mut placed = Vec::new();
+        for guid in guids {
+            let Some(pet) = self.find_monster(guid) else { continue };
+            let unit = self.u(pet);
+            if self.st.combat.summon.merc_dying.contains(&pet) || unit.room != Some(room) || !pet_spread::on_owner(unit.pos, at) {
+                continue;
+            }
+            let size = self.merc_size(unit.class_id);
+            if let Some(spot) = pet_spread::first_free_spot(at, &placed, |spot| self.spot_free(room, spot, size)) {
+                self.teleport_pet_to_room(pet, spot, room);
+                placed.push(spot);
+            }
+        }
+    }
+
+    /// GUIDs of the owner's pets of the pettypes `wanted` accepts, list by list.
+    fn listed_pets(&self, owner: UnitId, wanted: impl Fn(usize) -> bool) -> Vec<u32> {
+        let Some(lists) = self.st.combat.summon.pets.get(&owner) else { return Vec::new() };
+        lists.iter().enumerate().filter(|&(index, _)| wanted(index)).flat_map(|(_, list)| list.pets.iter().copied()).collect()
+    }
+
+    /// The spot is inside the room and clear of every [`pet_spread::SPOT_MASK`] bit for a body of `size` sub-tiles.
+    fn spot_free(&mut self, room: u32, (x, y): (i32, i32), size: i32) -> bool {
+        let prev_act = self.st.map.active_act;
+        if !self.st.map.room_acts.is_empty() {
+            self.st.map.active_act = Some(self.st.map.room_act(room as usize));
+        }
+        let room = room as usize;
+        let inside = self.st.map.find_better_nearby_room(Some(room), x, y) == Some(room);
+        let free = inside && self.st.map.block_all_width(Some(room), x, y, size, pet_spread::SPOT_MASK) == 0;
+        self.st.map.active_act = prev_act;
+        free
+    }
+
+    /// The owner leash check of one frame; every leashed pet beyond the warp distance goes back to its owner unless held in a fight.
+    pub(super) fn leash_pets(&mut self, frame: u32) {
+        let Some(leash) = self.summon_rules().map(|r| &r.pet_mechanics.leash).filter(|l| l.due(frame)).cloned() else { return };
+        let now_ms = u64::from(frame) * owner_leash::FRAME_MS;
+        let owners: Vec<UnitId> = self.st.combat.summon.pets.keys().copied().collect();
+        for owner in owners {
+            for guid in self.listed_pets(owner, |pet_type| leash.pet_types().contains(&pet_type)) {
+                self.leash_pet(&leash, owner, guid, now_ms);
+            }
+        }
+    }
+
+    fn leash_pet(&mut self, leash: &owner_leash::OwnerLeash, owner: UnitId, guid: u32, now_ms: u64) {
+        let Some(pet) = self.find_monster(guid) else { return };
+        let (o, p) = (self.u(owner), self.u(pet));
+        let (Some(owner_room), Some(pet_room)) = (o.room, p.room) else { return };
+        let same_act = self.st.map.room_act(owner_room as usize) == self.st.map.room_act(pet_room as usize);
+        if o.dead() || p.dead() || !same_act || self.st.combat.summon.merc_dying.contains(&pet) {
+            return;
+        }
+        let (owner_pos, class) = (o.pos, p.class_id);
+        let distance_sq = owner_leash::distance_sq(p.pos, owner_pos);
+        let fighting = self.pet_fighting(pet, owner_pos);
+        let held_ms = self.st.combat.summon.leash_holds.hold_for(guid, leash.would_hold(distance_sq, fighting), now_ms);
+        if leash.decide(distance_sq, fighting, held_ms) == owner_leash::Verdict::Warp {
+            let row = self.hire_spawn_row(class);
+            let (at, room) = self.spawn_monster_at_unit_pos(owner_pos, owner_room, row, 1).unwrap_or((owner_pos, owner_room));
+            self.teleport_pet_to_room(pet, at, room);
+        }
+    }
+
+    /// The pet's own target is alive, within [`owner_leash::FIGHT_NEAR`] of the pet (its reach) and of the owner.
+    fn pet_fighting(&self, pet: UnitId, owner_pos: (i32, i32)) -> bool {
+        let unit = self.u(pet);
+        let target = unit.target.filter(|&t| t != pet && !self.st.combat.summon.freed.contains(&t));
+        let target = target.and_then(|t| self.st.units.get(t as usize)).filter(|t| owner_leash::alive(t.mode));
+        let near = i64::from(owner_leash::FIGHT_NEAR).pow(2);
+        let in_reach = target.is_some_and(|t| owner_leash::distance_sq(unit.pos, t.pos) <= near);
+        owner_leash::fighting(target.is_some(), in_reach, target.map_or(0, |t| owner_leash::distance_sq(t.pos, owner_pos)))
     }
 
     /// Move the existing path to the owner's resolved cell, even when it is occupied.
@@ -1243,5 +1329,181 @@ mod tests {
         );
         assert_eq!(u5.room, Some(town_room5 as u32), "living hireling relocated into new act town");
         assert_eq!(u5.pos, (town_pt5[0], town_pt5[1]));
+    }
+}
+
+#[cfg(test)]
+mod pet_mechanics_tests {
+    use super::tests::{VICTIM, travel_area};
+    use super::*;
+    use crate::egress::frame::Game;
+    use crate::monster::ai::mode;
+    use crate::ruleset::classic_113c::owner_leash::distance_sq;
+    use crate::ruleset::classic_113c::pet_spread::tests::config;
+
+    fn configure(area: &mut Area, toml: &str) {
+        area.st.combat.rules.as_mut().unwrap().summon.apply_mod_config(&config(toml)).unwrap();
+    }
+
+    fn owner_pos(area: &Area) -> (i32, i32) {
+        area.st.units[0].pos
+    }
+
+    fn pet_pos(area: &Area) -> (i32, i32) {
+        area.st.units[VICTIM as usize].pos
+    }
+
+    #[test]
+    fn unconfigured_pets_stay_on_the_owner_after_a_warp() {
+        for toml in ["", "[config.pet_spread]\npettypes = [3]"] {
+            let (mut area, _) = travel_area(1);
+            configure(&mut area, toml);
+            let owner = owner_pos(&area);
+            area.teleport_player_pets(None, 0, owner, 0);
+            assert_eq!(pet_pos(&area), owner, "{toml:?}");
+        }
+    }
+
+    #[test]
+    fn a_spread_pet_takes_the_first_free_ring_spot() {
+        let (mut area, _) = travel_area(1);
+        configure(&mut area, "[config.pet_spread]\npettypes = [2]");
+        let owner = owner_pos(&area);
+        // The second player stands on the first ring spot (3, 0), so the second spot is the first free one.
+        assert_eq!(area.st.units[1].pos, (owner.0 + 3, owner.1));
+        area.teleport_player_pets(None, 0, owner, 0);
+        assert_eq!(pet_pos(&area), (owner.0, owner.1 + 3));
+        let path = area.st.units[VICTIM as usize].path.dynamic.as_ref().unwrap();
+        assert_eq!(path.subtile(), [owner.0 as u16, (owner.1 + 3) as u16]);
+        assert!(area.st.teleported.contains(&VICTIM));
+    }
+
+    #[test]
+    fn a_blocked_ring_spot_is_skipped() {
+        let owner = owner_pos(&travel_area(1).0);
+        // The second player holds (3, 0); each mask bit on (0, 3) then sends the pet to (-3, 0).
+        for flag in [0x0001, 0x0008, 0x0080, 0x0100, 0x0400, 0x0800, 0x1000, 0x2000] {
+            let (mut area, _) = travel_area(1);
+            configure(&mut area, "[config.pet_spread]\npettypes = [2]");
+            area.st.map.add_width(Some(0), owner.0, owner.1 + 3, 1, flag);
+            area.teleport_player_pets(None, 0, owner, 0);
+            assert_eq!(pet_pos(&area), (owner.0 - 3, owner.1), "flag {flag:#x}");
+        }
+        let (mut area, _) = travel_area(1);
+        configure(&mut area, "[config.pet_spread]\npettypes = [2]");
+        for spot in [(owner.0, owner.1 + 3), (owner.0 - 3, owner.1)] {
+            area.st.map.add_width(Some(0), spot.0, spot.1, 1, 0x0001);
+        }
+        area.teleport_player_pets(None, 0, owner, 0);
+        assert_eq!(pet_pos(&area), (owner.0, owner.1 - 3));
+    }
+
+    #[test]
+    fn a_pet_off_the_owner_spot_is_left_where_it_is() {
+        let (mut area, _) = travel_area(1);
+        configure(&mut area, "[config.pet_spread]\npettypes = [2]");
+        let owner = owner_pos(&area);
+        area.with_ctx(|ctx| ctx.spread_pets(0, owner, 0));
+        assert_ne!(pet_pos(&area), owner);
+        assert!(!area.st.teleported.contains(&VICTIM));
+    }
+
+    #[test]
+    fn nothing_leashes_without_config() {
+        let (mut area, _) = travel_area(1);
+        let owner = owner_pos(&area);
+        area.st.units[VICTIM as usize].pos = (owner.0 + 30, owner.1);
+        area.st.frame = 25;
+        area.leash_pets(&mut Game::default());
+        assert_eq!(pet_pos(&area), (owner.0 + 30, owner.1));
+    }
+
+    #[test]
+    fn a_far_leashed_pet_is_warped_on_the_check_frame_only() {
+        let (mut area, _) = travel_area(1);
+        configure(&mut area, "[config.owner_leash]\npettypes = [2]");
+        let owner = owner_pos(&area);
+        let far = (owner.0 + 21, owner.1);
+        area.st.units[VICTIM as usize].pos = far;
+        let mut game = Game::default();
+        area.st.frame = 26;
+        area.leash_pets(&mut game);
+        assert_eq!(pet_pos(&area), far);
+        area.st.frame = 25;
+        area.leash_pets(&mut game);
+        assert!(distance_sq(pet_pos(&area), owner) <= 9 * 9 + 9 * 9, "{:?}", pet_pos(&area));
+        assert!(area.st.teleported.contains(&VICTIM));
+    }
+
+    #[test]
+    fn a_pet_within_the_warp_distance_stays() {
+        let (mut area, _) = travel_area(1);
+        configure(&mut area, "[config.owner_leash]\npettypes = [2]");
+        let owner = owner_pos(&area);
+        area.st.units[VICTIM as usize].pos = (owner.0 + 20, owner.1);
+        area.st.frame = 25;
+        area.leash_pets(&mut Game::default());
+        assert_eq!(pet_pos(&area), (owner.0 + 20, owner.1));
+    }
+
+    #[test]
+    fn a_fighting_pet_is_held_for_at_most_the_hold_time() {
+        let (mut area, merc) = travel_area(1);
+        configure(&mut area, "[config.owner_leash]\npettypes = [2]");
+        let owner = owner_pos(&area);
+        let far = (owner.0 + 30, owner.1);
+        area.st.units[VICTIM as usize].pos = far;
+        area.st.units[merc as usize].pos = (owner.0 + 10, owner.1);
+        area.st.units[VICTIM as usize].target = Some(merc);
+        let mut game = Game::default();
+        for frame in [25, 50, 100, 124] {
+            area.st.frame = frame;
+            area.leash_pets(&mut game);
+            assert_eq!(pet_pos(&area), far, "frame {frame}");
+        }
+        area.st.frame = 125;
+        area.leash_pets(&mut game);
+        assert_ne!(pet_pos(&area), far);
+        assert!(distance_sq(pet_pos(&area), owner) < 20 * 20);
+    }
+
+    #[test]
+    fn a_dead_or_distant_target_does_not_hold_the_pet() {
+        for (target_mode, offset) in [(mode::DEAD, 10), (mode::DEATH, 10), (mode::NEUTRAL, 30)] {
+            let (mut area, merc) = travel_area(1);
+            configure(&mut area, "[config.owner_leash]\npettypes = [2]");
+            let owner = owner_pos(&area);
+            area.st.units[VICTIM as usize].pos = (owner.0 + 30, owner.1);
+            area.st.units[merc as usize].pos = (owner.0 + offset, owner.1);
+            area.st.units[merc as usize].mode = target_mode;
+            area.st.units[VICTIM as usize].target = Some(merc);
+            area.st.frame = 25;
+            area.leash_pets(&mut Game::default());
+            assert!(distance_sq(pet_pos(&area), owner) < 20 * 20, "mode {target_mode} offset {offset}");
+        }
+    }
+
+    #[test]
+    fn a_pet_beyond_the_hard_distance_is_warped_even_when_fighting() {
+        let (mut area, merc) = travel_area(1);
+        configure(&mut area, "[config.owner_leash]\npettypes = [2]\nhard_beyond = 29");
+        let owner = owner_pos(&area);
+        area.st.units[VICTIM as usize].pos = (owner.0 + 30, owner.1);
+        area.st.units[merc as usize].pos = (owner.0 + 10, owner.1);
+        area.st.units[VICTIM as usize].target = Some(merc);
+        area.st.frame = 25;
+        area.leash_pets(&mut Game::default());
+        assert!(distance_sq(pet_pos(&area), owner) < 20 * 20);
+    }
+
+    #[test]
+    fn mod_config_errors_surface_from_the_summon_rules() {
+        let (mut area, _) = travel_area(1);
+        let summon = &mut area.st.combat.rules.as_mut().unwrap().summon;
+        assert!(summon.apply_mod_config(&config("[config.owner_leash]\nwarp_beyond = 0")).is_err());
+        summon.apply_mod_config(&config("[config.pet_spread]\npettypes = [34]")).unwrap();
+        assert!(summon.pet_mechanics.spread.covers(34) && summon.pet_mechanics.leash.pet_types().is_empty());
+        summon.apply_mod_config(&config("")).unwrap();
+        assert_eq!(summon.pet_mechanics, Default::default());
     }
 }
