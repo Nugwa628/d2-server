@@ -1282,3 +1282,28 @@ pub(crate) fn conversion_scaled_life(hp: i32, max: i32, caster_level: i32, targe
     let final_hp = if floor < scaled_max { cur.max(1) } else { scaled_max };
     (final_hp, scaled_max)
 }
+
+#[cfg(test)]
+mod class_gate_tests {
+    use crate::RuntimeProfile;
+    use crate::monster::live_tests::kill_award_area;
+
+    #[test]
+    fn stock_paladin_melee_ids_stay_classic_under_classic_113c_rules() {
+        for (profile, classic) in [
+            (RuntimeProfile::d2r34_vanilla(), false),
+            (RuntimeProfile::d2r34_classic_113c(), true),
+            (RuntimeProfile::legacy_114d(), true),
+        ] {
+            let mut area = kill_award_area();
+            area.st.rules.runtime_profile = profile;
+            area.with_ctx(|ctx| {
+                for skill in [96, 97, 106, 107, 111, 116] {
+                    assert_eq!(ctx.classic_paladin_melee(skill), classic, "skill {skill}");
+                }
+                // Skills outside the stock list (and D2R-added ids) never take the classic strike path.
+                assert!([0, 101, 112, 357, 394].iter().all(|&skill| !ctx.classic_paladin_melee(skill)));
+            });
+        }
+    }
+}

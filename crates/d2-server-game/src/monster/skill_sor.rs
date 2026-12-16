@@ -649,7 +649,7 @@ impl Ctx<'_> {
         if row.aurastat[0] < -1 || row.aurastate < 0 {
             return false;
         }
-        let hex = self.st.rules.uses_d2r34_rules() && skill_hex::is_hex(skill_id);
+        let hex = self.st.rules.runs_d2r_added_content() && skill_hex::is_hex(skill_id);
         if hex {
             self.update_state_group(player, row.aurastate, false);
         }
@@ -1049,7 +1049,7 @@ impl Ctx<'_> {
     }
 
     fn colossal_storm(&self, caster: UnitId, skill: i32, row: &SkillRow) -> bool {
-        skill == COLOSSAL_THUNDER_STORM && self.uses_d2r34_skill(row) && self.u(caster).kind == UNIT_MONSTER
+        skill == COLOSSAL_THUNDER_STORM && self.st.rules.runs_d2r_added_content() && row.uses_d2r_schema() && self.u(caster).kind == UNIT_MONSTER
     }
 
     /// Each strike inherits the original cast even after the monster has selected another skill.
@@ -1296,11 +1296,11 @@ impl Ctx<'_> {
                 3 => self.apply_hit_damage(unit, other, event),
                 24 => self.sor_aura_mana_absorb(unit, other, damage.as_deref_mut(), event),
                 25 => self.cyclone_armor_absorb(unit, other, damage.as_deref_mut(), event),
-                33 | 34 if self.st.rules.uses_d2r34_rules() && event.skill == skill_sigil::DEATH => {
+                33 | 34 if self.st.rules.runs_d2r_added_content() && event.skill == skill_sigil::DEATH => {
                     self.sigil_event(unit, damage.as_deref_mut(), event)
                 }
-                36 | 37 | 39 | 40 if self.st.rules.uses_d2r34_rules() => self.hex_event(unit, other, damage.as_deref_mut(), event),
-                38 if self.st.rules.uses_d2r34_rules() && event.skill == skill_pet::HEALTH_LINK => {
+                36 | 37 | 39 | 40 if self.st.rules.runs_d2r_added_content() => self.hex_event(unit, other, damage.as_deref_mut(), event),
+                38 if self.st.rules.runs_d2r_added_content() && event.skill == skill_pet::HEALTH_LINK => {
                     self.health_link_event(unit, other, damage.as_deref_mut(), event)
                 }
                 4 | 5 | 22 | 23 | 26 | 27 => self.nec_event(unit, other, damage.as_deref_mut(), event).unwrap_or(0),
@@ -1704,5 +1704,30 @@ impl crate::monster::live::Area {
             ctx.st.combat.sorc.cast_sp1.insert(player);
             ctx.start_skill_hand(player, None, left, skill_id, &arms);
         });
+    }
+}
+
+#[cfg(test)]
+mod class_gate_tests {
+    use super::*;
+    use crate::RuntimeProfile;
+    use crate::monster::live_tests::kill_award_area;
+
+    #[test]
+    fn colossal_storm_follows_added_content_not_the_d2r34_mechanics() {
+        for (profile, added) in [
+            (RuntimeProfile::d2r34_vanilla(), true),
+            (RuntimeProfile::d2r34_classic_113c(), true),
+            (RuntimeProfile::legacy_114d(), false),
+        ] {
+            let mut area = kill_award_area();
+            area.st.rules.runtime_profile = profile;
+            let native = SkillRow { native: true, ..Default::default() };
+            area.with_ctx(|ctx| {
+                assert_eq!(ctx.colossal_storm(2, COLOSSAL_THUNDER_STORM, &native), added);
+                assert!(!ctx.colossal_storm(2, COLOSSAL_THUNDER_STORM, &SkillRow::default()));
+                assert!(!ctx.colossal_storm(0, COLOSSAL_THUNDER_STORM, &native));
+            });
+        }
     }
 }

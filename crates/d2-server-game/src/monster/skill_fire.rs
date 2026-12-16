@@ -48,7 +48,7 @@ impl Ctx<'_> {
     }
 
     pub(super) fn cast_fire_skill(&mut self, caster: UnitId, skill: i32, level: i32) -> bool {
-        if level <= 0 || !self.fire_caster(caster) {
+        if level <= 0 || !self.st.rules.runs_d2r_added_content() || !self.fire_caster(caster) {
             return false;
         }
         let row = self.skill_row(skill);
@@ -232,4 +232,38 @@ impl Ctx<'_> {
 #[test]
 fn ring_count_is_a_bounded_power_of_two() {
     assert_eq!([0, 1, 3, 16, 17, 63, 65].map(ring_count), [1, 1, 4, 16, 32, 64, 64]);
+}
+
+#[cfg(test)]
+mod class_gate_tests {
+    use super::*;
+    use crate::RuntimeProfile;
+    use crate::monster::live_tests::kill_award_area;
+
+    fn combat() -> CombatRules {
+        let constant = |v: i16| [vec![8u8], v.to_le_bytes().to_vec(), vec![0]].concat();
+        let blank = SkillRow { native: true, srvmissile: [-1; 4], calc: [-1; 10], delay: -1, global_delay: -1, ..Default::default() };
+        let mut skills = vec![blank; RING as usize + 1];
+        skills[RING as usize].srvdofunc = 154;
+        skills[RING as usize].srvmissile[1] = RING_SHOT as i32;
+        skills[RING as usize].calc[1] = 0;
+        let row = MissileRow { native: true, range: 20, vel: 24, size: 1, srv_hit_func: 1, srv_dmg_func: 17, ..Default::default() };
+        CombatRules { skills: skills.into(), skill_code: constant(16).into(), missiles: vec![row; RING_SHOT + 1], ..Default::default() }
+    }
+
+    fn ring_flights(profile: RuntimeProfile) -> usize {
+        let mut area = kill_award_area();
+        area.st.rules.runtime_profile = profile;
+        area.st.combat.rules = Some(combat());
+        area.st.combat.game_seed.set(Seed::from_initial(7));
+        area.with_ctx(|ctx| ctx.cast_fire_skill(0, RING, 1));
+        area.st.combat.flights.len()
+    }
+
+    #[test]
+    fn ring_of_fire_follows_added_content_not_the_d2r34_mechanics() {
+        assert_eq!(ring_flights(RuntimeProfile::d2r34_vanilla()), 16);
+        assert_eq!(ring_flights(RuntimeProfile::d2r34_classic_113c()), 16);
+        assert_eq!(ring_flights(RuntimeProfile::legacy_114d()), 0);
+    }
 }

@@ -535,7 +535,7 @@ impl Ctx<'_> {
             let summon_level = self.skill_calc_value(owner, calc, skill_id, level);
             if summon_level <= 0 {
                 // MonStats preloads all four attacks. The summon formulas unlock them one at a time.
-                if self.st.rules.uses_d2r34_rules() && skill_id == skill_demons::GOATMAN {
+                if self.st.rules.runs_d2r_added_content() && skill_id == skill_demons::GOATMAN {
                     if let Some(levels) = self.st.combat.skill_levels.get_mut(&pet) {
                         levels.remove(&summon_skill);
                     }
