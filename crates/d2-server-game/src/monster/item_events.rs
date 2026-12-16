@@ -172,6 +172,12 @@ pub(crate) fn register_stat_item_event(st: &mut State, unit: UnitId, stat_id: u3
     }
 }
 
+/// The row of an item-event skill; skill 0, an unknown skill and a row without `ItemEffect` cast nothing.
+pub(crate) fn event_skill_row(skills: &[SkillRow], skill: i32) -> Option<SkillRow> {
+    let index = usize::try_from(skill).ok().filter(|_| skill != skill::ATTACK)?;
+    skills.get(index).copied().filter(|row| row.item_effect != 0)
+}
+
 impl Ctx<'_> {
     /// Read either stat layout. Unit stats store the parameter in the high half, item stats the stat
     /// ID.
@@ -850,10 +856,7 @@ impl Ctx<'_> {
         xy: (i32, i32),
         param: i32,
     ) -> Option<(Option<(u8, u32)>, Option<(i32, i32)>)> {
-        let row = self.combat_rules()?.skills.get(skill as usize).copied()?;
-        if skill == skill::ATTACK || row.item_effect == 0 {
-            return None;
-        }
+        let row = event_skill_row(&self.combat_rules()?.skills, skill)?;
         let saved_target = self.u(unit).target;
         let saved_cursor = self.st.combat.sorc.cursor.get(&unit).copied();
         let saved_do_done = self.st.combat.do_done.contains(&unit);

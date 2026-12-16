@@ -353,7 +353,11 @@ pub(crate) struct SummonState {
 
 impl CombatState {
     /// Restore hard ranks in class order and keep a grant's place when it gains a hard point.
+    /// A level-0 grant to a unit without a skill list changes nothing.
     pub(crate) fn set_player_skill(&mut self, player: UnitId, skill: i32, level: i32) {
+        if level <= 0 && !self.skill_levels.contains_key(&player) {
+            return;
+        }
         self.skill_levels.entry(player).or_default().insert(skill, level);
         if self.rules.as_ref().and_then(|r| r.skills.get(skill as usize)).is_some_and(|r| r.pettype as i8 > 0) {
             let order = self.summon.skill_order.entry(player).or_default();
