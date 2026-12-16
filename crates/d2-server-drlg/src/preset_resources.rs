@@ -710,6 +710,25 @@ impl MemberDeclaration {
     }
 }
 
+/// The DS1 path a `lvlprest.bin` def declares in file slot `slot`, lower case with `/` separators.
+pub fn preset_ds1_name(archives: &mut DataSource, def: i32, slot: usize) -> io::Result<String> {
+    let table = read_table(archives, LEVEL_PRESETS_MEMBER)?;
+    let rows = compiled_rows::<LEVEL_PRESET_RECORD_SIZE>(&table.bytes, LEVEL_PRESETS_MEMBER)?;
+    let row = rows
+        .get(usize::try_from(def).map_err(|_| invalid_data("negative preset def"))?)
+        .ok_or_else(|| invalid_data(format!("{LEVEL_PRESETS_MEMBER} has no row {def}")))?;
+    if slot >= PRESET_FILE_SLOTS {
+        return Err(invalid_data(format!("preset file slot {slot} is out of range")));
+    }
+    let start = PRESET_FILE_OFFSET + slot * FILE_SLOT_SIZE;
+    let declaration = MemberDeclaration::from_slot(
+        &row[start..start + FILE_SLOT_SIZE],
+        DeclarationSource::TableSlot { table: LEVEL_PRESETS_MEMBER, archive: table.archive.clone(), ordinal: def, slot },
+        true,
+    )?;
+    Ok(declaration.name.to_ascii_lowercase().replace('\\', "/"))
+}
+
 pub fn read_table(archives: &mut DataSource, name: &str) -> io::Result<ArchiveMember> {
     archives
         .read_gameplay(name)

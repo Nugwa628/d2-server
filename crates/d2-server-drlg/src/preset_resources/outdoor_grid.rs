@@ -113,6 +113,16 @@ pub(crate) enum OutdoorRoomKind {
     },
 }
 
+impl OutdoorRoom {
+    /// The `lvlprest.bin` def and committed file slot of a preset room; `None` for a terrain room.
+    pub fn preset(&self) -> Option<(i32, u8)> {
+        match self.kind {
+            OutdoorRoomKind::Preset { def, committed_slot, .. } => Some((def, committed_slot)),
+            OutdoorRoomKind::Outdoor { .. } => None,
+        }
+    }
+}
+
 /// `level_seed` is the game-owned level stream after the caller has prepared the grid.
 /// Archive lookup, grid placement, Vis lookup, and room realization are separate operations.
 pub fn plan(grid: &OutdoorGrid<'_>, mut level_seed: Seed) -> io::Result<OutdoorRoomPlan> {

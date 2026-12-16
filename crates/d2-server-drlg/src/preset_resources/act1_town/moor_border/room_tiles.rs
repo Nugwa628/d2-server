@@ -308,6 +308,13 @@ impl MoorRoomTiles {
         &self.preset_units
     }
 
+    /// The room's level-warp position in act subtiles when it holds a warp: the centre of a
+    /// waypoint-flagged room or of a room that exits through a linked Vis slot.
+    pub fn warp_point(&self) -> Option<[i32; 2]> {
+        (self.flags & 0x30000 != 0 || super::room_population::vis_warp(self.flags, &self.level_warps))
+            .then(|| [(self.origin[0] + self.size[0] / 2) * 5, (self.origin[1] + self.size[1] / 2) * 5])
+    }
+
     /// Leaves the room's preset units to the first room of its map to get tile data.
     pub(crate) fn defer_preset_units(&mut self, deferred: DeferredPresetUnits) {
         self.deferred_units = Some(deferred);

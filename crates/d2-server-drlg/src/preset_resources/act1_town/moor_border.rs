@@ -168,7 +168,7 @@ impl PrimaryBorder {
         self.placement.orths.iter().map(|orth| [orth.level, i32::from(orth.direction)]).collect()
     }
     /// The generated level's world rectangle (origin, size).
-    pub(crate) fn level_rect(&self) -> ([i32; 2], [i32; 2]) {
+    pub fn level_rect(&self) -> ([i32; 2], [i32; 2]) {
         (self.placement.moor.origin, self.placement.moor.size)
     }
     pub fn vis(&self) -> &[i32; 8] {

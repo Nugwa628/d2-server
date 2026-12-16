@@ -148,6 +148,23 @@ pub struct MazeLevel {
     pub spawn_points: Vec<[i32; 3]>,
 }
 
+impl MazeLevel {
+    /// The level origin in world tiles.
+    pub fn origin(&self) -> [i32; 2] {
+        self.origin
+    }
+
+    /// The level size in tiles.
+    pub fn size(&self) -> [i32; 2] {
+        self.size
+    }
+
+    /// Each final room's `lvlprest.bin` def and file slot, in the order of the tile stage's rooms.
+    pub fn room_presets(&self) -> impl Iterator<Item = (i32, usize)> + '_ {
+        self.rooms.iter().map(|room| (room.preset_def, room.file_slot))
+    }
+}
+
 /// Node used for both template rooms and final rooms during generation.
 #[derive(Clone)]
 struct RoomNode {

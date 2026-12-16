@@ -5463,7 +5463,7 @@ fn collision_pattern(row: &MonsterRow, dead: bool) -> i32 {
 }
 
 /// A Vis bit whose level warp is set.
-fn vis_warp(flags: u32, level_warps: &[i32; 8]) -> bool {
+pub(super) fn vis_warp(flags: u32, level_warps: &[i32; 8]) -> bool {
     (0..8).any(|slot| flags & (0x10 << slot) != 0 && level_warps[slot] != -1)
 }
 
