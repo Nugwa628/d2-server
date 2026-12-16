@@ -651,7 +651,7 @@ impl Ctx<'_> {
         let Some(summon) = self.create_summon(cast) else { return false };
         self.set_summon_base_stats(caster, summon, 0, level);
         self.apply_summon_buffs(caster, summon, skill_id, level, 0);
-        if self.st.rules.uses_d2r34_rules() && matches!(skill_id, 373 | 376 | 377) {
+        if self.st.rules.runs_d2r_added_content() && matches!(skill_id, 373 | 376 | 377) {
             self.register_warlock_minion(summon, skill_id, level);
             self.demon_passives(caster, summon, skill_id, level);
         }

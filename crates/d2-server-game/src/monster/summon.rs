@@ -849,7 +849,7 @@ impl Ctx<'_> {
             .iter()
             .enumerate()
             .filter(|(_, r)| (r.pettype as i8 as i32) == pet_type)
-            .filter(|(id, _)| !self.st.rules.uses_d2r34_rules() || !skill_demons::requires_demon(*id as i32))
+            .filter(|(id, _)| !self.st.rules.runs_d2r_added_content() || !skill_demons::requires_demon(*id as i32))
             .filter_map(|(id, r)| {
                 let level = own_skill_level(self.st, self.u(owner), id as i32)?;
                 (level > 0).then_some((id as i32, r.petmax, level))
@@ -893,7 +893,7 @@ impl Ctx<'_> {
                 continue;
             }
             // Demon commands require pets but do not grant any slots.
-            if self.st.rules.uses_d2r34_rules() && skill_demons::requires_demon(skill) {
+            if self.st.rules.runs_d2r_added_content() && skill_demons::requires_demon(skill) {
                 continue;
             }
             let calc = if level > 0 { self.skill_calc_value(owner, row.petmax, skill, level).max(1) } else { 0 };

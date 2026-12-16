@@ -78,7 +78,7 @@ pub(crate) fn sync_player_item_events(st: &mut State, unit: UnitId) {
     let mut item_stats = st.units[unit as usize].item_stats.clone();
     // Siphon and equipment share a single callback for each after-kill stat.
     // The callback reads the combined value from the unit when the kill occurs.
-    if st.rules.uses_d2r34_rules() {
+    if st.rules.runs_d2r_added_content() {
         let states = &st.units[unit as usize].states;
         if let Some(index) = skill_hex::siphon_state(st).and_then(|state| states.by_state(state)) {
             for &(key, value) in &states.lists[index].stats {
@@ -90,7 +90,7 @@ pub(crate) fn sync_player_item_events(st: &mut State, unit: UnitId) {
     }
     // A consumed Goatman grants Crushing Blow even with no equipment. Merge
     // the packed keys so an equipped source still triggers only one roll.
-    if st.rules.uses_d2r34_rules() {
+    if st.rules.runs_d2r_added_content() {
         for list in &st.units[unit as usize].states.lists {
             if list.skill == skill_demons::CONSUME as u32 {
                 item_stats.extend(list.stats.iter().copied().filter(|&(_, value)| value != 0));
@@ -815,7 +815,7 @@ impl Ctx<'_> {
     /// Nested summit effects use the caster's point even during a moving
     /// skill. Publish the effect without replacing the attack or its path.
     pub(crate) fn colossal_cast(&mut self, unit: UnitId, skill: i32, level: i32) -> bool {
-        if !self.st.rules.uses_d2r34_rules() || self.u(unit).kind != UNIT_MONSTER {
+        if !self.st.rules.runs_d2r_added_content() || self.u(unit).kind != UNIT_MONSTER {
             return false;
         }
         let (x, y) = self.u(unit).pos;

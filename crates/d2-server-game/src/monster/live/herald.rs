@@ -114,7 +114,7 @@ impl Ctx<'_> {
         let Some((zone, _)) = &self.st.terror_zone else { return };
         let rules = self.st.class_rules(victim);
         let unit = self.u(victim);
-        if !rules.uses_d2r34_rules() || !rules.expansion || rules.difficulty != 2 || zone.herald_tiers.is_empty()
+        if !rules.runs_d2r_added_content() || !rules.expansion || rules.difficulty != 2 || zone.herald_tiers.is_empty()
             || unit.kind != UNIT_MONSTER || unit.summoner || unit.terror.is_some_and(|t| t.herald.is_some())
             || self.st.combat.summon.summoned.contains(&victim) || self.st.combat.summon.has_flag(victim, uflag::NOXP)
             || quest_hooks::alignment(self.st, victim) != 0

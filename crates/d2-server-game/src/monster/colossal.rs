@@ -24,7 +24,7 @@ pub(crate) struct Encounter {
 
 impl Ctx<'_> {
     pub(crate) fn colossal_index(&self, unit: UnitId) -> Option<usize> {
-        if !self.st.rules.uses_d2r34_rules() {
+        if !self.st.rules.runs_d2r_added_content() {
             return None;
         }
         let u = self.u(unit);
@@ -179,3 +179,7 @@ impl Ctx<'_> {
         true
     }
 }
+
+#[cfg(test)]
+#[path = "colossal_gate_tests.rs"]
+mod gate_tests;

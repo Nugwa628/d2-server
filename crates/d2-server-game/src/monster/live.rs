@@ -2019,7 +2019,7 @@ impl Area {
             }
             let monster = push_monster_with_region(&mut self.st, spawn, player_count, true, record);
             let id = monster.id;
-            if record.is_none() && self.st.rules.uses_d2r34_rules() {
+            if record.is_none() && self.st.rules.runs_d2r_added_content() {
                 self.st.register_herald_population(id, spawn);
             }
             attach_monster_path(&mut self.st, id as usize);
@@ -5003,7 +5003,7 @@ impl Ctx<'_> {
         use combat::{cstat, summon::montype};
         let Some(mut terror) = self.u(unit).terror else { return };
         let rules = self.st.class_rules(unit);
-        if terror.herald.is_some() || !rules.uses_d2r34_rules() || !rules.expansion || rules.difficulty != 2
+        if terror.herald.is_some() || !rules.runs_d2r_added_content() || !rules.expansion || rules.difficulty != 2
             || rules.class.cannot_herald || !self.check_monster_type(unit, montype::UNIQUE)
             || self.check_monster_type(unit, montype::CHAMPION | montype::SUPERUNIQUE | montype::MINION)
         {
@@ -5391,15 +5391,15 @@ impl Ctx<'_> {
                 if !self.default_expire(unit, list.state) {
                     return;
                 }
-                if self.st.rules.uses_d2r34_rules() && list.skill == combat::skill_hex::SIPHON as u32
+                if self.st.rules.runs_d2r_added_content() && list.skill == combat::skill_hex::SIPHON as u32
                     && Some(list.state) == combat::skill_hex::siphon_state(self.st)
                 {
                     combat::item_events::sync_player_item_events(self.st, unit);
                 }
-                if self.st.rules.uses_d2r34_rules() && list.skill == combat::skill_demons::CONSUME as u32 {
+                if self.st.rules.runs_d2r_added_content() && list.skill == combat::skill_demons::CONSUME as u32 {
                     self.consume_expired(unit);
                 }
-                if self.st.rules.uses_d2r34_rules() && list.skill == combat::skill_pet::HEALTH_LINK as u32 {
+                if self.st.rules.runs_d2r_added_content() && list.skill == combat::skill_pet::HEALTH_LINK as u32 {
                     self.expire_health_link(unit, list.state);
                 }
             }
@@ -7994,7 +7994,7 @@ impl DefenseHost for Ctx<'_> {
     }
     fn dispatch_unit_events(&mut self, kind: u32, defender: UnitId, attacker: UnitId, damage: &mut Damage) {
         if kind == defense::UNIT_EVENT_ABSORB_RESISTED_DAMAGE {
-            if self.st.rules.uses_d2r34_rules() && self.u(defender).kind == UNIT_PLAYER && damage.dmg_total > 0 {
+            if self.st.rules.runs_d2r_added_content() && self.u(defender).kind == UNIT_PLAYER && damage.dmg_total > 0 {
                 self.blood_oath_transfer(attacker, defender, damage);
             }
             return;

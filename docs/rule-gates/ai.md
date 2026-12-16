@@ -39,4 +39,4 @@ A: 2 (both switched). B: 7 (all kept). C: 15 (all kept). D: 1 (kept). Total 25.
 
 - Class A: `ai_special.rs` selects D2R-added AI table entries through `AiHost`. The lane added `AiHost::runs_d2r_added_content()` (default false, in `ai.rs`) and its live implementation in `live_ai.rs`, authorized by the wave lead. The two sites now call the new `added_ai_entry` helper, covered by `added_ai_entries_follow_the_data_profile` (Classic113cExtended and vanilla D2R data on, Legacy114d off).
 - Class C: none were edited. Most of the 15 rows are null handle checks that the id-compare scan matched; none sits at or above id 357.
-- No Class C row is `pending-D5`: stock 1.13c id-keyed behavior is kept as is.
+- No Class C row needs a D5 verdict: stock 1.13c id-keyed behavior is kept as is (D5 `fidelity-113c`).

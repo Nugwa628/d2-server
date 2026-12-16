@@ -402,7 +402,7 @@ impl Ctx<'_> {
             38 => Some(self.spawn_missile_star_pattern(&flight, &row)),
             45 => Some(self.spawn_fixed_missile_star(&flight, &row)),
             // The colossal axe keeps its direct hit in addition to the bolt star.
-            60 if self.st.rules.uses_d2r34_rules() && row.uses_d2r_schema() => {
+            60 if self.st.rules.runs_d2r_added_content() && row.uses_d2r_schema() => {
                 if self.missile_owner_present(flight.owner) {
                     self.spawn_missile_star_pattern(&flight, &row);
                 }

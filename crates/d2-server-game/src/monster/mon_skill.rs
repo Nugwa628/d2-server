@@ -969,8 +969,8 @@ impl Ctx<'_> {
             147 => self.return_to_owner(unit),
             148 => self.fire_missile_body_part(unit, skill, level, 10),
             149 => self.fire_missile_body_part(unit, skill, level, 11),
-            169 if self.st.rules.uses_d2r34_rules() && row.uses_d2r_schema() => self.ancients_heal(unit, skill, level, &row),
-            171 if self.st.rules.uses_d2r34_rules() && row.uses_d2r_schema() => self.charged_bolt_disk(unit, skill, level, &row),
+            169 if self.st.rules.runs_d2r_added_content() && row.uses_d2r_schema() => self.ancients_heal(unit, skill, level, &row),
+            171 if self.st.rules.runs_d2r_added_content() && row.uses_d2r_schema() => self.charged_bolt_disk(unit, skill, level, &row),
             _ => {
                 self.unported(unit, "unsupported monster skill action");
                 false
@@ -3064,7 +3064,7 @@ impl Ctx<'_> {
         let base = self.mon_base(unit);
         let pos = self.u(unit).pos;
         if pos != (x, y) {
-            let ancient = base == BASE_ANCIENT || (self.st.rules.uses_d2r34_rules() && base == BASE_COLOSSAL);
+            let ancient = base == BASE_ANCIENT || (self.st.rules.runs_d2r_added_content() && base == BASE_COLOSSAL);
             let frame = match base {
                 BASE_CHARGE_LEAP => 8,
                 _ if ancient && skill_sor::distance_to_xy(pos, (x, y)) < 2 => 12,

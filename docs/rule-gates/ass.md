@@ -19,11 +19,11 @@ Lines are the `INDEX.tsv` baseline lines; the lane's added import shifts every s
 
 ## Class counts
 
-A: 0. B: 8 existing plus 1 new. C: 0 (`skill_ass.rs` holds no hardcoded skill-id check `< 360`, so nothing is `pending-D5`). D: 1.
+A: 0. B: 8 existing plus 1 new. C: 0 (`skill_ass.rs` holds no hardcoded skill-id check `< 360`, so nothing needs a D5 verdict). D: 1.
 
 ## Notes
 
 - Class A: no site in this file gates D2R-added skills; none was edited.
-- Class C: none to log as `pending-D5`; `m2-21-residual` has nothing to apply here.
+- Class C: none; D5 (`fidelity-113c`) needs no verdict here.
 - Mind Blast chance and length draws keep their order: the chance roll on the caster's seed first, then one `draw_below(Param4)` only after a successful conversion.
 - The charge release dispatch (`ass_srv_do`) handles srvprgfunc 36-41 and 143 only; function 51 reached through a charge slot logs an unsupported release and does not convert. Unchanged by this lane.

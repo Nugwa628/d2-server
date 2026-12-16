@@ -2299,7 +2299,7 @@ impl LiveWorld {
             terror: live_world_terror::Rotation::new(
                 data_root,
                 expansion,
-                if profile.uses_d2r34_rules() { calendar } else { None },
+                if profile.uses_d2r_data() { calendar } else { None },
             )?,
             trade: live_trade::new_trade(),
             party: live_party::PartyControl::default(),
@@ -2978,7 +2978,7 @@ impl LiveWorld {
         self.notify_difficulty_scaling_on_join(index);
         // Only a new admission can reset a fight in progress. Returning to
         // the summit through a portal or joining a finished game preserves it.
-        if self.area.st.rules.uses_d2r34_rules() && !self.area.st.colossal.living.is_empty()
+        if self.area.st.rules.runs_d2r_added_content() && !self.area.st.colossal.living.is_empty()
             && let Some(act) = self.acts[4].as_mut()
             && self.area.with_ctx(|ctx| ctx.reset_colossal_fight())
         {

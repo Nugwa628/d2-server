@@ -247,7 +247,7 @@ impl Area {
             2 => save = true,
             _ => {}
         }
-        let participant = self.st.rules.uses_d2r34_rules() && self.st.colossal.contains_participant(id);
+        let participant = self.st.rules.runs_d2r_added_content() && self.st.colossal.contains_participant(id);
         let mut record = save.then(|| self.deactivate_monster(id, participant));
         if pet_record {
             if let Some(record) = record.as_mut() {
