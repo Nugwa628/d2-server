@@ -979,6 +979,8 @@ pub(crate) struct AreaUse {
     pub(crate) merc_regen: Option<u32>,
     /// Consuming a Token of Absolution resets skills and stats and plays sound 2.
     pub(crate) respec: bool,
+    /// A skill and level the item use casts through the area, or `None` for the vanilla use.
+    pub(crate) cast_skill: Option<(i32, i32)>,
 }
 
 /// Use a belt item in the area. Queue immediate replies, schedule potion expiration and return area
@@ -1222,6 +1224,7 @@ fn use_in_area_with(
         merc_state_event: outcome.merc_state_event,
         merc_regen: outcome.merc_regen,
         respec: outcome.respec,
+        cast_skill: None,
     })
 }
 

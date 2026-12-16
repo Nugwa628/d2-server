@@ -665,6 +665,17 @@ impl Rules {
     pub(crate) const fn uses_classic_rules(&self) -> bool {
         self.runtime_profile.game_rules.is_classic_mechanics()
     }
+
+    /// The classic 1.13c ruleset: the mechanics every `ruleset::classic_113c` lane gates on.
+    pub(crate) const fn uses_classic_113c_rules(&self) -> bool {
+        self.runtime_profile.uses_classic_113c_rules()
+    }
+
+    /// Gates content D2R added (skills 357-428, srvdo 153-171, srvst 64-70), not D2R's changes to
+    /// vanilla mechanics, which follow `uses_d2r34_rules`.
+    pub(crate) const fn runs_d2r_added_content(&self) -> bool {
+        self.uses_d2r_data()
+    }
 }
 
 /// One player of the area: the controlled unit of client `client`.
@@ -2571,8 +2582,19 @@ impl Area {
                 }
             }
         });
+        self.cast_area_use_skill(&used);
         self.sync_players_in(game);
         used.status
+    }
+
+    /// Cast the skill an item use asked for at the player's target, or at the player.
+    /// Return whether the cast started.
+    pub(crate) fn cast_area_use_skill(&mut self, used: &crate::item::belt_use::AreaUse) -> bool {
+        let Some((skill, level)) = used.cast_skill else { return false };
+        self.with_ctx(|ctx| {
+            let target = ctx.u(used.player).target.unwrap_or(used.player);
+            ctx.cast_on_target_unit(used.player, skill, level, target, 0)
+        })
     }
 
     /// Use a stored item (0x20) with the player's town status and the world's portal handler.
@@ -2621,6 +2643,7 @@ impl Area {
                 ctx.set_event_kind(used.player, EVENT_REMOVE_STATE, at, 0, 0);
             }
         });
+        self.cast_area_use_skill(&used);
         self.sync_players_in(game);
         Some((used.status, used.respec))
     }
@@ -8136,6 +8159,86 @@ impl DefenseHost for ObjectDamageHost<'_, '_> {
         100
     }
     fn dispatch_unit_events(&mut self, _kind: u32, _defender: UnitId, _attacker: UnitId, _damage: &mut Damage) {}
+}
+
+#[cfg(test)]
+mod area_use_cast_tests {
+    use super::*;
+    use crate::item::belt_use::AreaUse;
+    use crate::monster::unit_queue::QueuedMsg;
+
+    fn area_with_item_skill(item_effect: i16) -> Area {
+        let mut game = Game::default();
+        let vitals = crate::egress::vitals::PlayerVitals {
+            hitpoints: 4 << 8,
+            max_life: 4 << 8,
+            position: (100, 100),
+            ..Default::default()
+        };
+        game.clients.push(Client { guid: 10, room: Some(1), unit: Some(vitals), ..Default::default() });
+        let player = PlayerSpec {
+            client: 0, strength: 20, dexterity: 20, armor_class: 0, tohit: 0, tohit_factor: 5,
+            seed: (1, 2), vitality: 20, energy: 15, stats: &[],
+        };
+        let mut area = Area::new(crate::monster::live_tests::fixture_rules(), &game, &[player], &[]);
+        let mut skills = vec![combat::SkillRow::default(); 37];
+        skills[36] = combat::SkillRow { srvdofunc: 2, item_effect, ..Default::default() };
+        area.st.combat.rules = Some(combat::CombatRules { skills: skills.into(), ..Default::default() });
+        area
+    }
+
+    fn used(cast_skill: Option<(i32, i32)>) -> AreaUse {
+        AreaUse { status: None, player: 0, merc: None, state_event: None, merc_state_event: None, merc_regen: None, respec: false, cast_skill }
+    }
+
+    fn rules_with(profile: crate::RuntimeProfile) -> Rules {
+        let mut rules = crate::monster::live_tests::fixture_rules();
+        rules.runtime_profile = profile;
+        rules
+    }
+
+    #[test]
+    fn classic_113c_predicate_follows_the_game_rules() {
+        use crate::{DataProfile, GameRules, RuntimeProfile};
+        assert!(rules_with(RuntimeProfile::d2r34_classic_113c()).uses_classic_113c_rules());
+        assert!(!rules_with(RuntimeProfile::legacy_114d()).uses_classic_113c_rules());
+        assert!(!rules_with(RuntimeProfile::d2r34_vanilla()).uses_classic_113c_rules());
+        let mixed = RuntimeProfile::new(DataProfile::Legacy114d, GameRules::Classic113cExtended);
+        assert!(rules_with(mixed).uses_classic_113c_rules());
+    }
+
+    #[test]
+    fn d2r_added_content_follows_the_data_profile() {
+        use crate::RuntimeProfile;
+        assert!(rules_with(RuntimeProfile::d2r34_classic_113c()).runs_d2r_added_content());
+        assert!(rules_with(RuntimeProfile::d2r34_vanilla()).runs_d2r_added_content());
+        assert!(!rules_with(RuntimeProfile::legacy_114d()).runs_d2r_added_content());
+    }
+
+    #[test]
+    fn no_cast_skill_leaves_the_area_untouched() {
+        let mut area = area_with_item_skill(1);
+        assert!(!area.cast_area_use_skill(&used(None)));
+        assert!(area.st.units[0].queue.is_empty());
+    }
+
+    #[test]
+    fn cast_skill_dispatches_through_the_item_effect_path() {
+        let mut area = area_with_item_skill(1);
+        assert!(area.cast_area_use_skill(&used(Some((36, 3)))));
+        let guid = area.st.units[0].guid;
+        assert!(matches!(
+            area.st.units[0].queue.as_slice(),
+            [QueuedMsg::CastOnUnit { skill: 36, level: 3, target_guid, .. }] if *target_guid == guid
+        ));
+    }
+
+    #[test]
+    fn cast_skill_without_an_item_effect_is_refused() {
+        let mut area = area_with_item_skill(0);
+        assert!(!area.cast_area_use_skill(&used(Some((36, 3)))));
+        assert!(area.st.units[0].queue.is_empty());
+    }
 }
 
 #[cfg(test)]

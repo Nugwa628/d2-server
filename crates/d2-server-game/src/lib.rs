@@ -25,6 +25,7 @@ pub mod quest;
 pub mod room_object;
 pub mod room_visibility;
 pub mod rules;
+pub mod ruleset;
 pub mod save_transfer;
 pub mod serve;
 pub mod session;

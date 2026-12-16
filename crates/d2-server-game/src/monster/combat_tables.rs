@@ -322,7 +322,7 @@ pub(crate) fn combat_rules(
     let records = |code: &str| -> Vec<AnimRecord> {
         anim.roster.tokens().iter().map(|class| anim.record_or_default(&format!("{class}{code}"))).collect()
     };
-    Ok(CombatRules {
+    let rules = CombatRules {
         runtime_profile: crate::RuntimeProfile::default(),
         classes: class_levels(charstats, anim.roster)?,
         steal_divisor,
@@ -342,7 +342,9 @@ pub(crate) fn combat_rules(
         summon: Default::default(),
         monskill: Default::default(),
         overlay_count: None,
-    })
+    };
+    crate::ruleset::classic_113c::slot_contract::validate(&rules)?;
+    Ok(rules)
 }
 
 /// Apply the native column layout only after checking that the companion rows

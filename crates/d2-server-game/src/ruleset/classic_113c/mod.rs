@@ -1,0 +1,21 @@
+//! Classic 1.13c ruleset: one module per Phase 2 lane.
+
+pub mod golden;
+mod whirlwind;
+mod stun_len;
+mod charm_length;
+mod lob_aim;
+mod state_trails;
+mod dodge;
+mod block_rate;
+mod fire_enchanted;
+mod death_penalty;
+mod cube;
+mod merc_equip;
+mod runeword;
+mod carry1;
+mod apple_use;
+mod item_guards;
+mod skill_gates;
+mod uber_tests;
+pub(crate) mod slot_contract;
