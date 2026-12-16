@@ -547,7 +547,7 @@ fn native_impale_rolls_spear_wear_at_start_only_in_reach() {
             let (mut area, g) = loot_area(&[(b"spr ", |i| equipped(4)(i))]);
             let spear = g[0];
             set_stat(&mut area, spear, istat::DURABILITY, 20);
-            area.st.rules.native_d2r = true;
+            area.st.rules.runtime_profile = crate::RuntimeProfile::d2r34_vanilla();
             area.st.combat.rules = Some(rules.clone());
             area.st.combat.current_skill.insert(0, 19);
             area.st.units[0].pos = if near { (101, 100) } else { (80, 100) };

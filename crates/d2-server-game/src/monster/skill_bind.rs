@@ -122,9 +122,9 @@ impl Ctx<'_> {
     /// sides, die or leave the link while the player is still channeling.
     fn bind_attempt(&mut self, caster: UnitId, level: i32, row: &SkillRow, tick: Option<i32>) -> Option<(UnitId, i32, i32)> {
         let player = registered_actor(self.st, caster)?;
-        if !self.st.rules.native_d2r || player.kind != UNIT_PLAYER || player.room.is_none()
+        if !self.st.rules.uses_d2r34_rules() || player.kind != UNIT_PLAYER || player.room.is_none()
             || player.stat(stat::HITPOINTS) <= 0 || self.mode_zero_death(caster) || self.unit_in_town(caster) || level <= 0
-            || !row.native || row.srvstfunc != 64 || row.srvdofunc != 158 || self.summon_pet_type(BIND) <= 0
+            || !row.uses_d2r_schema() || row.srvstfunc != 64 || row.srvdofunc != 158 || self.summon_pet_type(BIND) <= 0
             || row.aurastate <= 0 || !self.st.rules.states.valid(row.aurastate as u32)
         {
             return None;
@@ -279,7 +279,7 @@ impl Ctx<'_> {
 
     pub(super) fn bind_tick(&mut self, caster: UnitId, level: i32) -> bool {
         let row = self.skill_row(BIND);
-        if !row.native || row.srvstfunc != 64 || row.srvdofunc != 158 {
+        if !self.uses_d2r34_skill(&row) || row.srvstfunc != 64 || row.srvdofunc != 158 {
             return false;
         }
         let Some([guid, tick, _]) = self.st.combat.skill_params.remove(&caster) else { return false };

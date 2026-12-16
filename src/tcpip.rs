@@ -32,6 +32,7 @@ use d2_gs::{
 #[cfg(test)]
 use crate::{character::CharacterAdmission, egress::flush::GameType};
 use crate::{
+    RuntimeProfile,
     character::{
         PreparedCharacterTables, native_load::NativeTables,
         live_world::{DebugCommand, DebugReply, LiveData, LiveSave, LiveWorld},
@@ -92,6 +93,7 @@ pub struct HostedGame {
 pub struct Config {
     /// `--data-dir` and `--data`: the installed data of the game's world and characters.
     pub data_root: DataRoot,
+    pub runtime_profile: RuntimeProfile,
     /// `-ip`: where the host listens.
     pub listen: SocketAddr,
     /// `--seats`: players in the game, at most eight.
@@ -252,6 +254,7 @@ impl std::fmt::Display for PreloadTimes {
 /// game's world reads the installed files from memory once another world read them.
 pub struct Preloaded {
     data_root: DataRoot,
+    runtime_profile: RuntimeProfile,
     data_build: Option<u32>,
     profile: Option<Profile>,
     tables: Tables,
@@ -263,10 +266,20 @@ pub struct Preloaded {
 
 impl Preloaded {
     pub fn load(data_root: &DataRoot) -> io::Result<Self> {
-        Self::load_with_stash(data_root, false)
+        Self::load_with_profile(data_root, RuntimeProfile::from_data_profile(data_root.data_profile()), false)
     }
 
     pub fn load_with_stash(data_root: &DataRoot, shared_stash: bool) -> io::Result<Self> {
+        Self::load_with_profile(data_root, RuntimeProfile::from_data_profile(data_root.data_profile()), shared_stash)
+    }
+
+    pub fn load_with_profile(
+        data_root: &DataRoot,
+        runtime_profile: RuntimeProfile,
+        shared_stash: bool,
+    ) -> io::Result<Self> {
+        let data_root = data_root.clone().with_data_profile(runtime_profile.data_profile);
+        let data_root = &data_root;
         if data_root.is_native_d2r() {
             let rotw_root = data_root.for_native_edition(3);
             let base_root = data_root.for_native_edition(1);
@@ -309,6 +322,7 @@ impl Preloaded {
                 let ((), base_cls_ms) = join_timed(base_world_cls)?;
                 Ok(Self {
                     data_root: rotw_root.clone(),
+                    runtime_profile,
                     data_build,
                     profile,
                     tables: Tables::Native {
@@ -347,6 +361,7 @@ impl Preloaded {
             let ((), world_tables) = join_timed(world)?;
             Ok(Self {
                 data_root: data_root.clone(),
+                runtime_profile,
                 data_build,
                 profile,
                 tables,
@@ -364,6 +379,10 @@ impl Preloaded {
 
     pub fn data_root(&self) -> &DataRoot {
         &self.data_root
+    }
+
+    pub const fn runtime_profile(&self) -> RuntimeProfile {
+        self.runtime_profile
     }
 
     /// The build the installed data names; `None` for the classic data, which names none.
@@ -389,9 +408,10 @@ impl Preloaded {
     /// fits it ([`PreparedWorld::fits`]) starts from it as from its own build.
     pub(crate) fn prepare_world(&self, settings: LiveGameSettings) -> io::Result<PreparedWorld> {
         let root = self.data_root.for_native_edition(settings.edition);
-        let world = LiveWorld::create_game(
+        let world = LiveWorld::create_game_with_profile(
             Some(self.live_for(settings.edition).clone()),
             &root,
+            self.runtime_profile,
             settings.expansion,
             settings.difficulty,
             settings.ladder,
@@ -654,18 +674,20 @@ fn serve_on_with_stash(
         hosted: config.hosted,
     };
     session.check()?;
+    let runtime_profile = config.runtime_profile;
+    let data_root = config.data_root.with_data_profile(runtime_profile.data_profile);
     // Data that cannot be opened fail the host before it listens. The opened store goes back
     // to the shared root, where the load takes it.
-    config.data_root.share_reads();
-    let mut source = config.data_root.open(PRELOADED_EXPANSION).map_err(io::Error::other)?;
+    data_root.share_reads();
+    let mut source = data_root.open(PRELOADED_EXPANSION).map_err(io::Error::other)?;
     // Select the wire profile before any greeting. The rest of the tables can
     // still load in parallel with a connection and its save upload.
-    let build = if config.data_root.is_native_d2r() {
+    let build = if data_root.is_native_d2r() {
         source.data_build().map_err(io::Error::other)?
     } else {
         None
     };
-    let profile = host_profile(&config.data_root, build, shared_stash)?;
+    let profile = host_profile(&data_root, build, shared_stash)?;
     drop(source);
     let loading = Loading::default();
     let ended = thread::scope(|scope| {
@@ -673,7 +695,7 @@ fn serve_on_with_stash(
             .name("d2-tcpip-preload".into())
             .spawn_scoped(scope, || {
                 let started = Instant::now();
-                let loaded = Preloaded::load_with_stash(&config.data_root, shared_stash);
+                let loaded = Preloaded::load_with_profile(&data_root, runtime_profile, shared_stash);
                 if let Ok(preloaded) = &loaded {
                     eprintln!(
                         "data read in {} ms: {}",
@@ -832,6 +854,7 @@ fn serve_profile(
                     preloaded.live.clone(),
                     preloaded.native_base_live.clone(),
                     &preloaded.data_root,
+                    preloaded.runtime_profile,
                     forced_seed,
                     prebuilt,
                     prepared,

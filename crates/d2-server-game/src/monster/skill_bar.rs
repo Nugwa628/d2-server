@@ -384,7 +384,7 @@ impl Ctx<'_> {
 
     /// Resolve a lethal hit deferred during the native movement skill.
     fn finish_skill_movement(&mut self, unit: UnitId, skill: i32) {
-        if self.st.rules.native_d2r && self.u(unit).kind == UNIT_MONSTER && self.u(unit).state(STATE_DEATH_DELAY)
+        if self.st.rules.uses_d2r34_rules() && self.u(unit).kind == UNIT_MONSTER && self.u(unit).state(STATE_DEATH_DELAY)
             && matches!(self.skill_row(skill).srvdofunc, 168 | 170)
         {
             self.set_uninterruptable_state(unit, false);
@@ -525,7 +525,7 @@ impl Ctx<'_> {
 
     /// Double Swing shares its native start slot with other weapon skills.
     pub(super) fn native_double_swing(&self, row: &SkillRow) -> bool {
-        self.st.rules.native_d2r && row.srvstfunc == 68 && row.srvdofunc == 70
+        self.uses_d2r34_skill(row) && row.srvstfunc == 68 && row.srvdofunc == 70
     }
 
     /// Sequence timing and the start handler share one temporary attack-rate list.
@@ -550,7 +550,7 @@ impl Ctx<'_> {
     /// Dispatch Barbarian skill starts.
     pub(super) fn bar_start(&mut self, player: UnitId, skill_id: i32, level: i32) -> bool {
         let row = self.skill_row(skill_id);
-        if matches!(row.srvdofunc, 168 | 170) && !(row.native && self.st.rules.native_d2r) {
+        if matches!(row.srvdofunc, 168 | 170) && !self.uses_d2r34_skill(&row) {
             return false;
         }
         let ok = match row.srvstfunc {
@@ -732,7 +732,7 @@ impl Ctx<'_> {
         self.set_passive_stats(player, index, skill_id, level, row);
         self.set_aura_events(player, skill_id, level, row);
         self.toggle_gfx(player, row.aurastate as u32);
-        if is_player && skill_id == 151 && self.st.rules.native_d2r && row.native {
+        if is_player && skill_id == 151 && self.uses_d2r34_skill(row) {
             for delay in [1, 2] {
                 self.set_event_kind(player, EVENT_MODE_CHANGE, self.now().wrapping_add(delay), 4, 0);
             }
@@ -742,7 +742,7 @@ impl Ctx<'_> {
 
     /// Losing the last equipment grant stops the active player-owned skill before removal.
     pub(crate) fn stop_granted_skill(&mut self, unit: UnitId, skill: i32) {
-        if !self.st.rules.native_d2r || self.skill_row(skill).srvstopfunc != 1 {
+        if !self.st.rules.uses_d2r34_rules() || self.skill_row(skill).srvstopfunc != 1 {
             return;
         }
         let spin = self.bskill(unit, skill);
@@ -754,7 +754,7 @@ impl Ctx<'_> {
     /// A monster can select its next skill before leaving the old mode. Find
     /// the running spin by its movement flag even if the selection changed.
     pub(super) fn stop_monster_whirlwind(&mut self, unit: UnitId) {
-        if !self.st.rules.native_d2r || !self.st.combat.barb.moving.contains(&unit) {
+        if !self.st.rules.uses_d2r34_rules() || !self.st.combat.barb.moving.contains(&unit) {
             return;
         }
         let spin = self.st.combat.barb.skills.range((unit, i32::MIN)..=(unit, i32::MAX))
@@ -973,7 +973,7 @@ impl Ctx<'_> {
             76 => self.whirlwind(player, skill_id, level, &row),
             77 => self.leap(player, skill_id, level, &row),
             78 => self.leap_attack(player, skill_id, level, &row),
-            168 if row.native && self.st.rules.native_d2r => {
+            168 if self.uses_d2r34_skill(&row) => {
                 // Every action consumes the chance draw, even before escalation.
                 let chance = self.skill_calc_value(player, row.calc[2], skill_id, level);
                 if (self.um(player).seed.draw_below(100) as i32) < chance {
@@ -987,7 +987,7 @@ impl Ctx<'_> {
                 }
                 ok
             }
-            170 if row.native && self.st.rules.native_d2r => {
+            170 if self.uses_d2r34_skill(&row) => {
                 // The follow-up also runs on flight checks and failed strikes.
                 let ok = self.leap_attack(player, skill_id, level, &row);
                 let effect = self.skill_calc_value(player, row.calc[4], skill_id, level);
@@ -1010,7 +1010,7 @@ impl Ctx<'_> {
         let row = self.skill_row(skill_id);
         // Impale's target slow follows the impact range check. Leaving reach
         // consumes the queued strike without applying its target effects.
-        if self.st.rules.native_d2r && row.native && row.srvstfunc == 7 {
+        if self.uses_d2r34_skill(&row) && row.srvstfunc == 7 {
             self.st.combat.do_done.insert(player);
             if let Some(t) = self.get_target_ex(player)
                 && self.resolve_combat_queue_entry(player, t)
@@ -1027,7 +1027,7 @@ impl Ctx<'_> {
         }
         // Bash queues its hit at startup. A target that left before the marker
         // cannot receive that hit, even if its slot still holds the same GUID.
-        let target = if skill_id == 126 && !self.st.rules.native_d2r && self.u(player).kind == UNIT_PLAYER {
+        let target = if skill_id == 126 && !self.st.rules.uses_d2r34_rules() && self.u(player).kind == UNIT_PLAYER {
             self.get_target_ex(player)
         } else {
             self.u(player).target
@@ -1181,7 +1181,7 @@ impl Ctx<'_> {
     /// the original target to remain registered, even if the first hit killed it.
     fn dual_swing_marker(&mut self, player: UnitId) -> Option<(UnitId, bool)> {
         let seq = self.st.combat.seq_data.get(&player).copied().unwrap_or(0);
-        if !self.st.rules.native_d2r && self.u(player).kind == UNIT_PLAYER {
+        if !self.st.rules.uses_d2r34_rules() && self.u(player).kind == UNIT_PLAYER {
             self.u(player).target?;
             Some((self.get_target_ex(player)?, seq & 1 != 0))
         } else {
@@ -1192,7 +1192,7 @@ impl Ctx<'_> {
     fn next_swing_target(&mut self, player: UnitId, target: UnitId) -> Option<UnitId> {
         let range = self.melee_range_plus_four(player);
         let after = self.u(target).guid;
-        if !self.st.rules.native_d2r && self.u(player).kind == UNIT_PLAYER {
+        if !self.st.rules.uses_d2r34_rules() && self.u(player).kind == UNIT_PLAYER {
             self.track_next_swing(player, range, 0x20003, after)
         } else {
             self.find_next_unit_in_area(player, (0, 0), range, after).0
@@ -1378,7 +1378,7 @@ impl Ctx<'_> {
 
     /// Frenzy applies the previous hit's stack before selecting a second victim.
     fn frenzy(&mut self, player: UnitId, skill_id: i32, level: i32, row: &SkillRow) -> bool {
-        if self.st.rules.native_d2r && native_frenzy(skill_id, row) {
+        if self.st.rules.uses_d2r34_rules() && native_frenzy(skill_id, row) {
             return self.native_frenzy_swing(player, skill_id, level, row);
         }
         let Some((target, second)) = self.dual_swing_marker(player) else { return false };
@@ -1490,7 +1490,7 @@ impl Ctx<'_> {
     fn double_throw(&mut self, player: UnitId, skill_id: i32, level: i32, row: &SkillRow) -> bool {
         let Some(arms) = self.st.combat.arms.get(&player) else { return false };
         // The missile and the ammunition must come from the same hand.
-        let selected = if !self.st.rules.native_d2r && self.u(player).kind == UNIT_PLAYER {
+        let selected = if !self.st.rules.uses_d2r34_rules() && self.u(player).kind == UNIT_PLAYER {
             let Some(guid) = self.active_weapon_guid(player) else { return false };
             arms.weapon.iter().chain(&arms.other).find(|weapon| weapon.guid == guid)
         } else {
@@ -1503,7 +1503,7 @@ impl Ctx<'_> {
         }
         const ITYPE_MISSILE_POTION: i32 = 38;
         let potion = weapon.profile.is_a(ITYPE_MISSILE_POTION);
-        let launched = if !self.st.rules.native_d2r && self.u(player).kind == UNIT_PLAYER {
+        let launched = if !self.st.rules.uses_d2r34_rules() && self.u(player).kind == UNIT_PLAYER {
             let aim = self.double_throw_aim(player);
             let launched = self.launch_aimed_missile(player, missile as usize, skill_id, level, true, aim);
             if potion && let Some(guid) = launched {
@@ -1528,7 +1528,7 @@ impl Ctx<'_> {
     /// Grim Ward places a totem near a revivable corpse. Choose its missile by monster size, then
     /// hide the corpse and prevent reuse.
     fn grim_ward(&mut self, player: UnitId, skill_id: i32, level: i32, row: &SkillRow) -> bool {
-        let target = if !self.st.rules.native_d2r && self.u(player).kind == UNIT_PLAYER {
+        let target = if !self.st.rules.uses_d2r34_rules() && self.u(player).kind == UNIT_PLAYER {
             self.get_target_ex(player)
         } else {
             self.u(player).target
@@ -1574,7 +1574,7 @@ impl Ctx<'_> {
         }
         // Native spins still resolve the final strike window, without restarting the animation.
         let ended = s.flags & 3 == 3;
-        if ended && !(self.st.rules.native_d2r && row.native) {
+        if ended && !self.uses_d2r34_skill(row) {
             self.whirlwind_deactivate(player, skill_id, at);
             return true;
         }
@@ -1587,7 +1587,7 @@ impl Ctx<'_> {
                 self.monster_sequence_restart(player);
             }
             i32::from(self.um(player).seed.draw() & 1 == 0)
-        } else if skill_id == 151 && self.st.rules.native_d2r && row.native && self.u(player).kind == UNIT_PLAYER {
+        } else if skill_id == 151 && self.uses_d2r34_skill(row) && self.u(player).kind == UNIT_PLAYER {
             let now = self.now() as i32;
             if !ended {
                 let end = self.timers.pending(TimerFamily::Player, player, EVENT_END_ANIM);
@@ -1839,7 +1839,7 @@ impl Ctx<'_> {
         }
         // Leap Attack now follows a point. Only the skill's saved type and
         // GUID carry the original victim across the flight and landing.
-        if skill_id == 143 && !self.st.rules.native_d2r && self.u(player).kind == UNIT_PLAYER {
+        if skill_id == 143 && !self.st.rules.uses_d2r34_rules() && self.u(player).kind == UNIT_PLAYER {
             self.um(player).target = None;
         }
         {

@@ -74,7 +74,8 @@ fn effective(area: &Area, claws: i32) {
 
 fn check_equipment(source: &mut DataSource, data: &Arc<LootData>, tables: &dyn SaveTables, edition: u8) {
     let mut area = kill_award_area();
-    area.st.rules.native_d2r = true;
+    area.st.rules.runtime_profile = crate::RuntimeProfile::d2r34_vanilla();
+    area.st.rules.runtime_profile = crate::RuntimeProfile::d2r34_vanilla();
     area.st.rules.expansion = true;
     let experience = source.read_gameplay(EXPERIENCE_MEMBER).unwrap().unwrap().bytes;
     area.st.rules.experience = ExperienceTable::parse_for(&experience, PlayerClasses::RotW).unwrap();

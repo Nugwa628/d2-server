@@ -19,14 +19,14 @@ pub(super) struct WarlockEvents {
 impl Ctx<'_> {
     /// Both a cast and restoration can create a bound demon. Only a cast has a success event.
     pub(crate) fn register_warlock_minion(&mut self, pet: UnitId, skill: i32, level: i32) {
-        if self.st.rules.native_d2r && matches!(skill, 373 | 376 | 377 | 382) && self.u(pet).kind == UNIT_MONSTER {
+        if self.st.rules.uses_d2r34_rules() && matches!(skill, 373 | 376 | 377 | 382) && self.u(pet).kind == UNIT_MONSTER {
             let guid = self.u(pet).guid;
             self.st.combat.warlock.summons.insert(guid, (pet, skill, level));
         }
     }
 
     pub(crate) fn warlock_success(&mut self, caster: UnitId, skill: i32, target: Option<UnitId>) {
-        if !self.st.rules.native_d2r || !matches!(skill, 379 | 380 | 381 | 382) || self.u(caster).kind != UNIT_PLAYER {
+        if !self.st.rules.uses_d2r34_rules() || !matches!(skill, 379 | 380 | 381 | 382) || self.u(caster).kind != UNIT_PLAYER {
             return;
         }
         let Some(serial) = self.st.combat.warlock.serial.checked_add(1) else {
@@ -64,7 +64,7 @@ impl Area {
     /// Follow the game-wide player and pet lists, in pet type and acquisition order.
     /// Act changes resynchronize the recipient even when every roster is unchanged.
     pub(crate) fn sync_warlock_states(&mut self, game: &mut Game, before: &[u32]) -> io::Result<()> {
-        if !self.st.rules.native_d2r {
+        if !self.st.rules.uses_d2r34_rules() {
             return Ok(());
         }
         let combat = &self.st.combat;
@@ -123,7 +123,7 @@ impl Area {
 
     pub(crate) fn clear_warlock_owner(&mut self, game: &mut Game, leaving: usize) {
         let owner_id = game.clients[leaving].guid;
-        if self.st.rules.native_d2r && self.st.combat.warlock.sent.remove(&owner_id).is_some() {
+        if self.st.rules.uses_d2r34_rules() && self.st.combat.warlock.sent.remove(&owner_id).is_some() {
             let event = NativeEvent::WarlockState(WarlockState { owner_id, minions: Vec::new() });
             let packet = event.encode().expect("empty Warlock roster");
             for (index, client) in game.clients.iter_mut().enumerate() {

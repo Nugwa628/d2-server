@@ -129,7 +129,7 @@ fn cube_drop_keeps_pending_container_moves_in_order_through_spill_and_pickup() {
     use d2_save::item_save::read_item_list;
 
     let data = loot_data();
-    let tables = data.item_save.as_ref().unwrap();
+    let tables = data.item_save.as_deref().unwrap();
     let mut writer = Loot::new(Arc::clone(&data), 21);
     // Nine caps and the cube fill the backpack. Only the cube's four cells can reopen.
     for slot in 0..10 {
@@ -428,7 +428,7 @@ fn save_restore_accepts_new_roots_and_fillers_without_hiding_other_changes() {
     items[0].socketed[0].flags |= flag::NEW;
     items[1].flags |= flag::NEW;
     let list = created.carried_item_list(0);
-    let tables = data.item_save.as_ref().unwrap();
+    let tables = data.item_save.as_deref().unwrap();
     let records = d2_save::item_save::read_item_list(&list, &mut 0, tables).unwrap();
     assert_eq!(records[0].flags & flag::NEW, 0);
     assert_ne!(records[0].socketed[0].flags & flag::NEW, 0);
@@ -458,7 +458,7 @@ fn equipped_save_rejoins_at_the_body_cell_and_preserves_the_list_guard() {
     use d2_save::item_save::read_item_list;
 
     let data = loot_data();
-    let tables = data.item_save.as_ref().unwrap();
+    let tables = data.item_save.as_deref().unwrap();
     let mut writer = Loot::new(Arc::clone(&data), 87);
     let mut sword = socketed_sword(vec![compact(b"gcr ", MODE_SOCKETED, 0, 0)], 0);
     sword.mode = MODE_EQUIP;
@@ -629,7 +629,7 @@ fn save_restore_places_records_of_the_other_pages_in_grids_of_their_own() {
     );
     assert_eq!(restored.iter().map(|r| r.record).collect::<Vec<_>>(), vec![0, 1, 2, 3, 4]);
     let list = loot.carried_item_list(0);
-    let written = d2_save::item_save::read_item_list(&list, &mut 0, data.item_save.as_ref().unwrap()).unwrap();
+    let written = d2_save::item_save::read_item_list(&list, &mut 0, data.item_save.as_deref().unwrap()).unwrap();
     assert_eq!(written.iter().map(|r| r.page).collect::<Vec<_>>(), vec![0, 6, 7, 1, 0], "each record saves its page field");
 
     // A loaded tome adds its quantity to the owner's item skill with its 0x22 as it is placed.
@@ -640,7 +640,7 @@ fn save_restore_places_records_of_the_other_pages_in_grids_of_their_own() {
     tome.mode = mode::CONTAINER;
     tome.page = PAGE_INVENTORY;
     let record = crate::item::serialize::serialize_item_save(&data.tables, &tome).unwrap();
-    let saved = d2_items::item_codec::read_item(&record, &mut 0, data.item_save.as_ref().unwrap()).unwrap();
+    let saved = d2_items::item_codec::read_item(&record, &mut 0, data.item_save.as_deref().unwrap()).unwrap();
     loot.restore_loaded(0, &[saved.clone()], 0, 7);
     let skills: Vec<&Vec<u8>> = loot.inventory(0).direct.iter().filter(|p| p[0] == 0x22).collect();
     assert_eq!(skills.len(), 1, "{:02x?}", loot.inventory(0).direct);

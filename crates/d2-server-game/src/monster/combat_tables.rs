@@ -323,6 +323,7 @@ pub(crate) fn combat_rules(
         anim.roster.tokens().iter().map(|class| anim.record_or_default(&format!("{class}{code}"))).collect()
     };
     Ok(CombatRules {
+        runtime_profile: crate::RuntimeProfile::default(),
         classes: class_levels(charstats, anim.roster)?,
         steal_divisor,
         death_exp_penalty,

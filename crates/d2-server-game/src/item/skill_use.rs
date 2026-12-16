@@ -481,7 +481,7 @@ pub(crate) fn item_stat_callback(
                         && crate::monster::live::combat::item_charges::current_item_owner(st, player, skill).is_none()
                     {
                         // The used entry survives until both equipment layers are gone.
-                        if st.rules.native_d2r && [stat::ITEM_NONCLASSSKILL, stat::ITEM_SINGLESKILL].into_iter()
+                        if st.rules.uses_d2r_data() && [stat::ITEM_NONCLASSSKILL, stat::ITEM_SINGLESKILL].into_iter()
                             .any(|stat| after.get(&((stat << 16) | layer)).is_some_and(|&value| value != 0))
                         {
                             continue;

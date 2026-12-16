@@ -9,7 +9,9 @@
 
 use std::collections::BTreeMap;
 
+use crate::DataProfile;
 use crate::egress::frame::{Client, Game, PlayerTimer, STATE_IN_GAME, STATE_JOINING};
+use crate::rules::{GameRules, RuntimeProfile};
 use crate::egress::vitals::{self, PlayerMode};
 use crate::item::walk::{InteractionMove, WalkAction, WalkRequest};
 use crate::terror_zone::ActiveZone;
@@ -623,8 +625,7 @@ const DISTANCE_GRID: [i8; 64] = [
 /// The installed (or fixture) tables one monster class of the area reads.
 #[derive(Clone)]
 pub(crate) struct Rules {
-    /// Native gameplay is independent of the legacy expansion switch.
-    pub(crate) native_d2r: bool,
+    pub(crate) runtime_profile: RuntimeProfile,
     pub(crate) difficulty: u8,
     pub(crate) expansion: bool,
     /// Select multiplayer scaling and difficulty-specific AI delays.
@@ -642,6 +643,28 @@ pub(crate) struct Rules {
     pub(crate) states: StateRules,
     /// `DifficultyLevels.txt` `MonsterColdDivisor` of the game's difficulty.
     pub(crate) cold_divisor: i32,
+}
+
+impl Rules {
+    pub(crate) const fn data_profile(&self) -> DataProfile {
+        self.runtime_profile.data_profile
+    }
+
+    pub(crate) const fn game_rules(&self) -> GameRules {
+        self.runtime_profile.game_rules
+    }
+
+    pub(crate) const fn uses_d2r_data(&self) -> bool {
+        self.runtime_profile.uses_d2r_data()
+    }
+
+    pub(crate) const fn uses_d2r34_rules(&self) -> bool {
+        self.runtime_profile.uses_d2r34_rules()
+    }
+
+    pub(crate) const fn uses_classic_rules(&self) -> bool {
+        self.runtime_profile.game_rules.is_classic_mechanics()
+    }
 }
 
 /// One player of the area: the controlled unit of client `client`.
@@ -1983,7 +2006,7 @@ impl Area {
             }
             let monster = push_monster_with_region(&mut self.st, spawn, player_count, true, record);
             let id = monster.id;
-            if record.is_none() && self.st.rules.native_d2r {
+            if record.is_none() && self.st.rules.uses_d2r34_rules() {
                 self.st.register_herald_population(id, spawn);
             }
             attach_monster_path(&mut self.st, id as usize);
@@ -2060,7 +2083,7 @@ impl Area {
         }
         // Legacy character loading already queued neutral. A blocked change to town idle
         // leaves that update pending for observers after player initialization.
-        if !self.st.rules.native_d2r || !holding_item {
+        if !self.st.rules.uses_d2r34_rules() || !holding_item {
             self.st.units[id as usize].do_update = true;
         }
         let unit = &mut self.st.units[id as usize];
@@ -2173,7 +2196,7 @@ impl Area {
     /// The client's visible rooms still change during the room visit.
     pub(crate) fn transfer_walker(&mut self, game: &mut Game, client: usize, room: Option<usize>) {
         game.clients[client].unit_room = room.map(|id| id as u32);
-        if room.is_some() && !self.st.rules.native_d2r
+        if room.is_some() && !self.st.rules.uses_d2r34_rules()
             && let Some(player) = self.st.units.iter_mut().find(|u| u.kind == UNIT_PLAYER && u.client == Some(client))
         {
             self.st.link_marks.insert(player.id as usize, crate::egress::frame::link_mark(game));
@@ -2196,7 +2219,6 @@ impl Area {
     }
 
     /// Move the player's position and collision to `(x, y)`.
-    #[allow(dead_code)]
     pub(crate) fn relocate_player(&mut self, client: usize, x: i32, y: i32) {
         self.relocate_player_to_room(client, x, y, None);
     }
@@ -2479,7 +2501,7 @@ impl Area {
     /// Ground placement changes the inventory before its bonuses reach the unit.
     fn sync_active_pickup(&mut self, game: &mut Game, client: usize, unit: UnitId, guid: u32) -> bool {
         use crate::item::{generate::mode, stats};
-        if self.st.rules.native_d2r {
+        if self.st.rules.uses_d2r34_rules() {
             return false;
         }
         let Some(loot) = self.st.loot.as_ref() else { return false };
@@ -2850,7 +2872,7 @@ impl Area {
             .expect("timer bucket");
         self.timers = timers;
         let queued_objects = self.st.combat.summon.object_operates.len() > before.0;
-        let queued_world_skills = !self.st.rules.native_d2r && self.st.combat.world_skill_uses.len() > before.1;
+        let queued_world_skills = !self.st.rules.uses_d2r34_rules() && self.st.combat.world_skill_uses.len() > before.1;
         if queued_objects || queued_world_skills {
             self.flush_player_objects(game, queued_world_skills, player_objects);
             self.import_players(game, false);
@@ -2865,16 +2887,16 @@ impl Area {
             });
             self.timers = timers;
             let queued_objects = self.st.combat.summon.object_operates.len() > before.0;
-            let queued_world_skills = !self.st.rules.native_d2r && self.st.combat.world_skill_uses.len() > before.1;
+            let queued_world_skills = !self.st.rules.uses_d2r34_rules() && self.st.combat.world_skill_uses.len() > before.1;
             if queued_objects || queued_world_skills {
                 self.flush_player_objects(game, queued_world_skills, player_objects);
                 self.import_players(game, false);
             }
         }
         if !self.st.combat.summon.object_operates.is_empty()
-            || (!self.st.rules.native_d2r && !self.st.combat.world_skill_uses.is_empty())
+            || (!self.st.rules.uses_d2r34_rules() && !self.st.combat.world_skill_uses.is_empty())
         {
-            let world_skills = !self.st.rules.native_d2r && !self.st.combat.world_skill_uses.is_empty();
+            let world_skills = !self.st.rules.uses_d2r34_rules() && !self.st.combat.world_skill_uses.is_empty();
             self.flush_player_objects(game, world_skills, player_objects);
         }
     }
@@ -3352,7 +3374,7 @@ impl Area {
                     continue;
                 }
                 if unit.followed_across_rooms {
-                    let returning = self.st.rules.native_d2r && unit.silent_membership.contains(&index);
+                    let returning = self.st.rules.uses_d2r34_rules() && unit.silent_membership.contains(&index);
                     unit.record_room_viewer(index, unit.room.is_some_and(|r| rooms.contains(&r)));
                     if returning && unit.known_in_room(index) {
                         // A rider can return to an earlier viewer without another assignment.
@@ -3600,15 +3622,17 @@ impl Area {
     }
 
     /// Further monster classes (a preset monster of a newly populated room outside the roster).
-    pub(crate) fn add_class(&mut self, rules: Rules) {
+    pub(crate) fn add_class(&mut self, mut rules: Rules) {
+        rules.runtime_profile = self.st.rules.runtime_profile;
         self.st.classes.push(rules);
     }
 
     /// Add `rules` only when neither `st.rules` nor `st.classes` already holds its `class.id`.
-    pub(crate) fn add_class_if_missing(&mut self, rules: Rules) {
+    pub(crate) fn add_class_if_missing(&mut self, mut rules: Rules) {
         if self.st.rules.class.id == rules.class.id || self.st.classes.iter().any(|r| r.class.id == rules.class.id) {
             return;
         }
+        rules.runtime_profile = self.st.rules.runtime_profile;
         self.st.classes.push(rules);
     }
 
@@ -3664,7 +3688,7 @@ impl MonsterOutput<'_> {
         if !unit.revealed.contains(&index) {
             unit.revealed.push(index);
         }
-        if !hidden && self.st.rules.native_d2r {
+        if !hidden && self.st.rules.uses_d2r34_rules() {
             self.st.monster_views.entry(index).or_default().assign(id, unit.guid);
         }
         packets
@@ -4564,7 +4588,7 @@ fn push_player(st: &mut State, game: &Game, spec: &PlayerSpec) -> UnitId {
     // A saved body can be placed before the first frame sync copies client names.
     st.combat.names.insert(id, client.char_name.clone());
     unit.client = Some(spec.client);
-    if st.rules.native_d2r {
+    if st.rules.uses_d2r34_rules() {
         // The spawn room's assignments can precede the player and its equipment.
         st.monster_views.entry(spec.client).or_default().player = Some(id);
     }
@@ -5073,7 +5097,7 @@ impl Ctx<'_> {
         use combat::{cstat, summon::montype};
         let Some(mut terror) = self.u(unit).terror else { return };
         let rules = self.st.class_rules(unit);
-        if terror.herald.is_some() || !rules.native_d2r || !rules.expansion || rules.difficulty != 2
+        if terror.herald.is_some() || !rules.uses_d2r34_rules() || !rules.expansion || rules.difficulty != 2
             || rules.class.cannot_herald || !self.check_monster_type(unit, montype::UNIQUE)
             || self.check_monster_type(unit, montype::CHAMPION | montype::SUPERUNIQUE | montype::MINION)
         {
@@ -5461,15 +5485,15 @@ impl Ctx<'_> {
                 if !self.default_expire(unit, list.state) {
                     return;
                 }
-                if self.st.rules.native_d2r && list.skill == combat::skill_hex::SIPHON as u32
+                if self.st.rules.uses_d2r34_rules() && list.skill == combat::skill_hex::SIPHON as u32
                     && Some(list.state) == combat::skill_hex::siphon_state(self.st)
                 {
                     combat::item_events::sync_player_item_events(self.st, unit);
                 }
-                if self.st.rules.native_d2r && list.skill == combat::skill_demons::CONSUME as u32 {
+                if self.st.rules.uses_d2r34_rules() && list.skill == combat::skill_demons::CONSUME as u32 {
                     self.consume_expired(unit);
                 }
-                if self.st.rules.native_d2r && list.skill == combat::skill_pet::HEALTH_LINK as u32 {
+                if self.st.rules.uses_d2r34_rules() && list.skill == combat::skill_pet::HEALTH_LINK as u32 {
                     self.expire_health_link(unit, list.state);
                 }
             }
@@ -7136,14 +7160,14 @@ impl Ctx<'_> {
         let basic = matches!(skill_id, combat::skill::ATTACK | combat::skill::LEFT_HAND_SWING);
         let range = if self.st.combat.rules.is_none() {
             i32::from(basic)
-        } else if !self.st.rules.native_d2r || basic || self.warlock_melee_skill(skill_id) {
+        } else if !self.st.rules.uses_d2r34_rules() || basic || self.warlock_melee_skill(skill_id) {
             self.skill_weapon_class(player, skill_id)
         } else {
             0
         };
         // Attack, Throw and Unsummon filter a registered target at startup, after the
         // command has chosen between closing the distance and starting in place.
-        let ordinary = if self.st.rules.native_d2r {
+        let ordinary = if self.st.rules.uses_d2r34_rules() {
             range == 1 && skill_id == combat::skill::ATTACK
         } else {
             matches!(skill_id, combat::skill::ATTACK | combat::skill::THROW | combat::skill::UNSUMMON)
@@ -7160,7 +7184,7 @@ impl Ctx<'_> {
             let approach = match range {
                 1 => !melee_reach(self, player, target, i32::from(HitHost::in_moving_mode(self, target))),
                 // Legacy loc skills approach even within melee reach.
-                4 => !self.st.rules.native_d2r,
+                4 => !self.st.rules.uses_d2r34_rules(),
                 _ => false,
             };
             if approach {
@@ -7634,7 +7658,7 @@ impl HitHost for Ctx<'_> {
         self.u(unit).mode
     }
     fn prevent_heal_exempt(&self, unit: UnitId) -> bool {
-        if self.st.rules.native_d2r {
+        if self.st.rules.uses_d2r_data() {
             self.st.class_rules(unit).class.no_prevent_monster_heal
         } else {
             hit::LEGACY_PREVENT_HEAL_EXEMPT.contains(&self.u(unit).class_id)
@@ -8010,7 +8034,7 @@ impl DamageHost for Ctx<'_> {
 
 impl DefenseHost for Ctx<'_> {
     fn native_states(&self, unit: UnitId) -> Option<(&StateRules, &UnitStates)> {
-        self.st.rules.native_d2r.then(|| (&self.st.rules.states, &self.u(unit).states))
+        self.st.rules.uses_d2r34_rules().then(|| (&self.st.rules.states, &self.u(unit).states))
     }
 
     fn current_stat(&self, unit: UnitId, stat: u32) -> i32 {
@@ -8061,7 +8085,7 @@ impl DefenseHost for Ctx<'_> {
     }
     fn dispatch_unit_events(&mut self, kind: u32, defender: UnitId, attacker: UnitId, damage: &mut Damage) {
         if kind == defense::UNIT_EVENT_ABSORB_RESISTED_DAMAGE {
-            if self.st.rules.native_d2r && self.u(defender).kind == UNIT_PLAYER && damage.dmg_total > 0 {
+            if self.st.rules.uses_d2r34_rules() && self.u(defender).kind == UNIT_PLAYER && damage.dmg_total > 0 {
                 self.blood_oath_transfer(attacker, defender, damage);
             }
             return;

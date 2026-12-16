@@ -724,7 +724,7 @@ impl Loot {
             }
             let mut entries = [Entry::default(); 3];
             let inventory = self.inventory(client);
-            if tables.is_native() && !inventory.rotw
+            if tables.uses_d2r34_rules() && !inventory.rotw
                 && recipe.outputs.iter().any(|out| out.kind == kind::RED_PORTAL)
             {
                 continue;
@@ -798,7 +798,7 @@ impl Loot {
         };
         // Check a forced unique against the inventory that would remain after
         // consumption. A refusal must not register the unique as spawned.
-        if tables.is_native() {
+        if tables.uses_d2r34_rules() {
             let inventory = self.inventory(client);
             for out in &recipe.outputs {
                 if out.flags & output_flag::NAMED == 0 || i32::from(out.quality) != quality::UNIQUE {
@@ -818,7 +818,7 @@ impl Loot {
                 kind::COW_PORTAL => Some(SpecialOutput::Cow),
                 kind::PANDEMONIUM_PORTAL => Some(SpecialOutput::Pandemonium),
                 kind::PANDEMONIUM_FINALE_PORTAL => Some(SpecialOutput::PandemoniumFinale),
-                kind::RED_PORTAL if tables.is_native() => {
+                kind::RED_PORTAL if tables.uses_d2r34_rules() => {
                     Some(SpecialOutput::RedPortal { recipe: index, level: out.lvl, limit: out.quantity })
                 }
                 _ => None,

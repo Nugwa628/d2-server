@@ -938,8 +938,8 @@ impl Ctx<'_> {
             147 => self.return_to_owner(unit),
             148 => self.fire_missile_body_part(unit, skill, level, 10),
             149 => self.fire_missile_body_part(unit, skill, level, 11),
-            169 if row.native && self.st.rules.native_d2r => self.ancients_heal(unit, skill, level, &row),
-            171 if row.native && self.st.rules.native_d2r => self.charged_bolt_disk(unit, skill, level, &row),
+            169 if self.st.rules.uses_d2r34_rules() && row.uses_d2r_schema() => self.ancients_heal(unit, skill, level, &row),
+            171 if self.st.rules.uses_d2r34_rules() && row.uses_d2r_schema() => self.charged_bolt_disk(unit, skill, level, &row),
             _ => {
                 self.unported(unit, "unsupported monster skill action");
                 false
@@ -1455,7 +1455,7 @@ impl Ctx<'_> {
         if count <= 0 {
             return false;
         }
-        if self.st.rules.native_d2r {
+        if self.st.rules.uses_d2r34_rules() {
             let at = self.target_or_cursor(unit);
             let at = if at == (0, 0) { self.u(unit).pos } else { at };
             for _ in 0..count {
@@ -1562,15 +1562,15 @@ impl Ctx<'_> {
             return false;
         }
         self.set_sk_srv_done(unit, true);
-        let native = self.st.rules.native_d2r;
-        let target = if native { self.u(unit).target } else { self.get_target_ex(unit) };
+        let d2r34 = self.st.rules.uses_d2r34_rules();
+        let target = if d2r34 { self.u(unit).target } else { self.get_target_ex(unit) };
         let Some(target) = target else { return false };
-        if !self.is_selectable_corpse(target) || (!native && !self.st.class_rules(target).class.flag2(SOFT)) {
+        if !self.is_selectable_corpse(target) || (!d2r34 && !self.st.class_rules(target).class.flag2(SOFT)) {
             return false;
         }
         self.set_state(target, STATE_CORPSE_NODRAW, true);
         let duration = self.skill_calc_value(unit, row.auralencalc, skill, level);
-        if !self.st.rules.native_d2r {
+        if !self.st.rules.uses_d2r34_rules() {
             // Rage carries the damage bonus on the wolf for the life of the aura.
             let end = (self.now() as i32).wrapping_add(duration);
             let index = self.timed_state_list(unit, row.aurastate as u32, end, Expire::Default);
@@ -3033,7 +3033,7 @@ impl Ctx<'_> {
         let base = self.mon_base(unit);
         let pos = self.u(unit).pos;
         if pos != (x, y) {
-            let ancient = base == BASE_ANCIENT || (self.st.rules.native_d2r && base == BASE_COLOSSAL);
+            let ancient = base == BASE_ANCIENT || (self.st.rules.uses_d2r34_rules() && base == BASE_COLOSSAL);
             let frame = match base {
                 BASE_CHARGE_LEAP => 8,
                 _ if ancient && skill_sor::distance_to_xy(pos, (x, y)) < 2 => 12,

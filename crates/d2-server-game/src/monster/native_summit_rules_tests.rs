@@ -11,7 +11,7 @@ fn prevent_heal_uses_class_ids_only_in_legacy_games() {
         rules.class.no_prevent_monster_heal = !exempt;
         let mut area = Area::new(rules, &Game::default(), &[], &[spawn]);
         assert_eq!(area.with_ctx(|ctx| ctx.prevent_heal_exempt(0)), exempt);
-        area.st.rules.native_d2r = true;
+        area.st.rules.runtime_profile = crate::RuntimeProfile::d2r34_vanilla();
         assert_eq!(area.with_ctx(|ctx| ctx.prevent_heal_exempt(0)), !exempt);
     }
 }
@@ -71,7 +71,7 @@ fn check_monsters(area: &Area) {
         let unit = (i + 1) as UnitId;
         let rules = area.st.class_rules(unit);
         let (class, ai) = (&rules.class, &rules.ai);
-        assert!(rules.native_d2r && class.cannot_herald);
+        assert!(rules.uses_d2r_data() && class.cannot_herald);
         assert_eq!(class.no_prevent_monster_heal, i < 3);
         assert_eq!((class.id, ai.ai), (745 + i as i32, 149 + i as i16));
         assert_eq!(class.skills, ai.skills);

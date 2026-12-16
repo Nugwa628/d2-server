@@ -62,6 +62,9 @@ impl ItemTables {
             groups.push(PropertyGroup { mode, choices });
         }
         self.native = Some(NativeItems { types, groups, stash_stackable: Vec::new() });
+        if !self.runtime_profile.uses_d2r_data() {
+            self.runtime_profile = crate::RuntimeProfile::d2r34_vanilla();
+        }
         Ok(())
     }
 
@@ -90,8 +93,30 @@ impl ItemTables {
         self.native.as_ref().and_then(|native| native.stash_stackable.get(class as usize)).copied().unwrap_or(false)
     }
 
-    pub(crate) fn is_native(&self) -> bool {
+    /// The D2R item table schema (`itemtypes_ext`, property groups, stash flags) is loaded.
+    pub(crate) fn uses_d2r_schema(&self) -> bool {
         self.native.is_some()
+    }
+
+    pub(crate) fn runtime_profile(&self) -> crate::RuntimeProfile {
+        self.runtime_profile
+    }
+
+    pub(crate) fn data_profile(&self) -> crate::DataProfile {
+        self.runtime_profile.data_profile
+    }
+
+    pub(crate) fn game_rules(&self) -> crate::GameRules {
+        self.runtime_profile.game_rules
+    }
+
+    /// The mechanics branch for rules that only the tables are at hand for.
+    pub(crate) fn uses_d2r34_rules(&self) -> bool {
+        self.runtime_profile.uses_d2r34_rules()
+    }
+
+    pub(crate) fn set_runtime_profile(&mut self, profile: crate::RuntimeProfile) {
+        self.runtime_profile = profile;
     }
 
     pub(crate) fn property_group(&self, code: i32) -> Option<&PropertyGroup> {
@@ -109,7 +134,7 @@ impl ItemTables {
     // Legacy rules use fixed ordinals. Missing native codes must never select
     // the unrelated type occupying a legacy slot, or the wildcard at index 0.
     fn rule_type(&self, code: &[u8; 4], legacy: i32) -> Option<i32> {
-        if self.is_native() {
+        if self.uses_d2r_schema() {
             self.type_from_code(code).filter(|&id| id > 0)
         } else {
             Some(legacy)
@@ -138,7 +163,7 @@ impl ItemTables {
 
     /// Only native item types use this column for socket restrictions.
     pub(crate) fn restricted_filler(&self, item_type: i32) -> bool {
-        self.is_native() && self.item_type_row(item_type).is_some_and(|row| row.0[0x20] != 0)
+        self.uses_d2r_schema() && self.item_type_row(item_type).is_some_and(|row| row.0[0x20] != 0)
     }
 
     pub(crate) fn is_charm(&self, class: i32) -> bool {

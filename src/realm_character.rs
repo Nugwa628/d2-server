@@ -9,6 +9,7 @@ use std::{
 
 use d2_gs::open_game::D2R_UPLOAD_LIMIT;
 use d2_server::{
+    RuntimeProfile,
     character::{native_load::NativeTables, native_starter},
     data_source::DataRoot,
     seed::streams::FORCED_SEED_SENTINEL,
@@ -54,8 +55,12 @@ fn confirmed_act(towns: &[u8]) -> Option<u8> {
     (act < 5 && marked.next().is_none()).then_some(act)
 }
 
-pub(super) fn run(args: impl Iterator<Item = OsString>, action: Action) -> Result<(), Box<dyn Error>> {
-    let root = options(args)?;
+pub(super) fn run(
+    args: impl Iterator<Item = OsString>,
+    action: Action,
+    runtime_profile: RuntimeProfile,
+) -> Result<(), Box<dyn Error>> {
+    let root = options(args)?.with_data_profile(runtime_profile.data_profile);
     let limit = match action {
         Action::Create => 4097,
         Action::Inspect => u64::from(D2R_UPLOAD_LIMIT),

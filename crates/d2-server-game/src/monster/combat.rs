@@ -321,9 +321,9 @@ pub(crate) struct ClassLevel {
 }
 
 /// Missile data decoded from one Missiles.txt row.
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct MissileRow {
+    /// True when the row was decoded from the D2R 3.4 table schema.
     pub(crate) native: bool,
     pub(crate) flags: u32,
     pub(crate) srv_do_func: i32,
@@ -405,11 +405,16 @@ pub(crate) struct MissileRow {
     pub(crate) prog_overlay: i32,
 }
 
+impl MissileRow {
+    pub(crate) const fn uses_d2r_schema(&self) -> bool {
+        self.native
+    }
+}
+
 /// Skills.txt columns used in combat.
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct SkillRow {
-    /// The formula vocabulary follows the bank that supplied this row.
+    /// True when the row was decoded from the D2R 3.4 table schema.
     pub(crate) native: bool,
     pub(crate) always_hit: bool,
     pub(crate) flags: u32,
@@ -536,6 +541,9 @@ pub(crate) struct SkillRow {
 }
 
 impl SkillRow {
+    pub(crate) const fn uses_d2r_schema(&self) -> bool {
+        self.native
+    }
     /// `decquant` (flag bit 0).
     pub(crate) fn decquant(&self) -> bool {
         self.flags & 1 != 0
@@ -598,6 +606,7 @@ impl SkillRow {
 /// The installed rows of the player combat.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct CombatRules {
+    pub(crate) runtime_profile: crate::RuntimeProfile,
     /// `CharStats.txt` per player class.
     pub(crate) classes: Vec<ClassLevel>,
     /// `DifficultyLevels.txt` `LifeStealDivisor`, `ManaStealDivisor` of the game's difficulty.
@@ -632,7 +641,6 @@ pub(crate) struct CombatRules {
 }
 
 /// Items.txt columns of an equipped class.
-#[allow(dead_code)]
 #[derive(Clone, Debug, Default)]
 pub(crate) struct WeaponProfile {
     pub(crate) class: i32,
@@ -869,10 +877,10 @@ impl Flight {
     }
 
     /// Moving paths and these ground effects occupy their width before their first timer.
-    fn has_path_footprint(&self, row: &MissileRow, native_d2r: bool) -> bool {
+    fn has_path_footprint(&self, row: &MissileRow, d2r34_rules: bool) -> bool {
         row.collision && (self.velocity != 0
             || matches!(self.missile, missile::FISSURE_CRACK | missile::VOLCANO)
-            || native_d2r && row.native && self.missile == missile::ICE_CRACK)
+            || d2r34_rules && row.uses_d2r_schema() && self.missile == missile::ICE_CRACK)
     }
 
     /// Cold Fissure, Fire Twisters and Colossal Volcano can overlap on one
@@ -1497,11 +1505,11 @@ impl MissileRow {
 }
 
 /// Apply elemental mastery as a percentage of each bound.
-fn mastery_stat(etype: i32, native: bool) -> Option<u32> {
+fn mastery_stat(etype: i32, d2r_schema: bool) -> Option<u32> {
     match etype {
         1 => Some(cstat::PASSIVE_FIRE_MASTERY),
         2 => Some(cstat::PASSIVE_LTNG_MASTERY),
-        3 if native => Some(cstat::PASSIVE_MAG_MASTERY),
+        3 if d2r_schema => Some(cstat::PASSIVE_MAG_MASTERY),
         4 | 12 => Some(cstat::PASSIVE_COLD_MASTERY),
         5 => Some(cstat::PASSIVE_POIS_MASTERY),
         _ => None,
@@ -1538,7 +1546,7 @@ pub(crate) fn evaluate_missile_formula_with<'d>(
         (calc_min, calc_max) = skill_cast::missile_physical_damage(code, row, level, Some(seed), skill_eval.as_deref_mut());
         let (mut lo, mut hi, len) = skill_cast::missile_elemental_damage(code, row, level, Some(seed), skill_eval);
         if row.flags & 0x100 != 0
-            && let Some(id) = mastery_stat(row.etype, row.native)
+            && let Some(id) = mastery_stat(row.etype, row.uses_d2r_schema())
         {
             let m = stat(id);
             lo = lo.wrapping_add(apply_percent(lo, m, 100));
@@ -2220,7 +2228,7 @@ pub(super) fn flush_direct(st: &mut State, game: &mut Game) {
             c.changed_stats.extend(stats);
         }
     }
-    if st.rules.native_d2r {
+    if st.rules.uses_d2r34_rules() {
         st.combat.warlock.flush_successes(game);
     }
 }
@@ -2244,7 +2252,7 @@ fn clear_inventory_sound(st: &mut State, client: usize) {
 
 /// Send this sound only to the owner during the player's room update.
 pub(super) fn attach_player_sound(st: &mut State, unit: UnitId, sound: u16) {
-    if !st.rules.native_d2r && let Some(client) = st.units[unit as usize].client {
+    if !st.rules.uses_d2r34_rules() && let Some(client) = st.units[unit as usize].client {
         clear_inventory_sound(st, client);
     }
     st.combat.visits.entry(unit).or_default().sound = Some(sound);
@@ -2255,7 +2263,7 @@ impl super::Area {
         if game.clients[client].event_sound.is_some() {
             return true;
         }
-        !self.st.rules.native_d2r && (inventory_sound_pending(&self.st, client)
+        !self.st.rules.uses_d2r34_rules() && (inventory_sound_pending(&self.st, client)
             || self.st.combat.visits.iter().any(|(&id, visit)| {
                 visit.sound.is_some() && self.st.units[id as usize].client == Some(client)
             }))
@@ -2263,7 +2271,7 @@ impl super::Area {
 
     /// Replace the previous sound and listener, keeping the player's first room link.
     pub(crate) fn attach_player_event_sound(&mut self, game: &mut Game, client: usize, sound: u16, only_self: bool) {
-        if !self.st.rules.native_d2r {
+        if !self.st.rules.uses_d2r34_rules() {
             clear_inventory_sound(&mut self.st, client);
             if let Some(player) = self.st.units.iter().find(|u| u.kind == UNIT_PLAYER && u.client == Some(client))
                 && let Some(visit) = self.st.combat.visits.get_mut(&player.id)
@@ -2280,7 +2288,7 @@ impl super::Area {
 /// A still pending inventory sound followed the last combat or world sound.
 /// Likewise a remaining combat sound followed the last world sound.
 pub(super) fn resolve_player_sound(st: &mut State, game: &mut Game, unit: UnitId, client: usize) {
-    if st.rules.native_d2r {
+    if st.rules.uses_d2r34_rules() {
         return;
     }
     let inventory = inventory_sound_pending(st, client);
@@ -2654,7 +2662,7 @@ pub(super) fn end_frame(st: &mut State) {
     st.combat.sorc.notified_teleports.clear();
     st.combat.visits.clear();
     st.combat.overlays.clear();
-    if st.rules.native_d2r {
+    if st.rules.uses_d2r34_rules() {
         let frame = st.frame;
         st.combat.native_next_hit.retain(|_, until| (until.wrapping_sub(frame) as i32) > 0);
     }
@@ -2830,7 +2838,7 @@ impl Ctx<'_> {
         self.remove_kind(player, EVENT_MODE_CHANGE);
         self.remove_kind(player, EVENT_END_ANIM);
         self.setup_anim_events(player, bonus);
-        if !self.st.rules.native_d2r && self.u(target).kind == UNIT_MONSTER {
+        if !self.st.rules.uses_d2r34_rules() && self.u(target).kind == UNIT_MONSTER {
             self.filter_skill_target(player, target, false);
             if self.u(player).target.is_none() {
                 // A unit click leaves SP1 intact. Aim at that point even if a
@@ -3301,7 +3309,7 @@ impl Ctx<'_> {
         if velocity != 0 {
             flight.record_direct_path(&self.st.map);
         }
-        if flight.has_path_footprint(&row, self.st.rules.native_d2r) {
+        if flight.has_path_footprint(&row, self.st.rules.uses_d2r34_rules()) {
             self.st.map.add_width(Some(room), origin.0, origin.1, row.size, COLLIDE_MISSILE);
         }
         self.st.combat.flights.insert(guid, flight);
@@ -3310,7 +3318,7 @@ impl Ctx<'_> {
             self.umod_dispatch_missile(player, guid);
         }
         if !self.native_area_missile(id, args.skill, row.srv_do_func)
-            && !(self.st.rules.native_d2r && (skill_bind::channel_missile(args.skill, id, row.srv_do_func)
+            && !(self.st.rules.uses_d2r34_rules() && (skill_bind::channel_missile(args.skill, id, row.srv_do_func)
                 || skill_warlock_weapon::echo_missile(args.skill, &row)
                 || skill_fire::wave_handler(args.skill, id, row.srv_do_func)))
         {
@@ -3323,7 +3331,7 @@ impl Ctx<'_> {
     }
 
     fn native_area_missile(&self, id: usize, skill: i32, func: i32) -> bool {
-        self.st.rules.native_d2r && (skill_miasma::handles(id, func) || skill_sigil::handles(skill, func))
+        self.st.rules.uses_d2r34_rules() && (skill_miasma::handles(id, func) || skill_sigil::handles(skill, func))
     }
 
     /// Count all missile variants of a skill together. Keep the newest
@@ -3444,11 +3452,12 @@ impl Ctx<'_> {
             .and_then(|g| self.st.combat.flights.get(&g))
             .map(|f| (f.stats.clone(), f.seed.clone()));
         let mut fallback_seed = seed.clone();
+        let d2r34_rules = self.st.rules.uses_d2r34_rules();
         let (damage, unported) = {
             let mut view = skill_cast::UnitView::new(self.st, player);
             // Stat reads and synergy calculations take turns using the same unit view.
             // This includes combat, passive and item lists once at launch.
-            let calc = std::cell::RefCell::new(skills::SkillCalc::new(&rows, &skill_code, &mut view));
+            let calc = std::cell::RefCell::new(skills::SkillCalc::new(&rows, &skill_code, &mut view).with_d2r34_rules(d2r34_rules));
             let read = |id| calc.borrow().unit.stat(id);
             let owner = Owner { stat: &read, class, weapon: weapon.as_ref(), other: other.as_ref(), bonus, skill, merc };
             let mut skill_eval = |skill, code| calc.borrow_mut().missile_skill_param(row.skill, level, skill, code);
@@ -3494,7 +3503,7 @@ impl Ctx<'_> {
         // A path can retire without a hit. Its last position can also be past the hit cell.
         if let Some(flight) = self.st.combat.flights.remove(&guid)
             && let Some(row) = self.st.combat.rules.as_ref().and_then(|r| r.missiles.get(flight.missile))
-            && (flight.has_path_footprint(row, self.st.rules.native_d2r) || (why == Retire::Town && row.collision))
+            && (flight.has_path_footprint(row, self.st.rules.uses_d2r34_rules()) || (why == Retire::Town && row.collision))
         {
             let (x, y) = cell(flight.fixed);
             self.st.map.remove_width(flight.room, x, y, row.size, COLLIDE_MISSILE);
@@ -3558,16 +3567,16 @@ impl Ctx<'_> {
         if row.srv_do_func == 2 {
             self.poison_trail(guid, &flight, &row);
         }
-        let miasma = self.st.rules.native_d2r && skill_miasma::handles(flight.missile, row.srv_do_func);
-        if self.st.rules.native_d2r && skill_bind::channel_missile(flight.skill, flight.missile, row.srv_do_func) {
+        let miasma = self.st.rules.uses_d2r34_rules() && skill_miasma::handles(flight.missile, row.srv_do_func);
+        if self.st.rules.uses_d2r34_rules() && skill_bind::channel_missile(flight.skill, flight.missile, row.srv_do_func) {
             self.bind_missile_step(guid, flight, &row);
             self.st.combat.source_missile = prev_src;
             return;
         } else if miasma {
             self.miasma_step(guid, &mut flight, &row);
-        } else if self.st.rules.native_d2r && skill_sigil::handles(flight.skill, row.srv_do_func) {
+        } else if self.st.rules.uses_d2r34_rules() && skill_sigil::handles(flight.skill, row.srv_do_func) {
             self.sigil_step(guid, &mut flight, &row);
-        } else if self.st.rules.native_d2r && skill_fire::wave_handler(flight.skill, flight.missile, row.srv_do_func) {
+        } else if self.st.rules.uses_d2r34_rules() && skill_fire::wave_handler(flight.skill, flight.missile, row.srv_do_func) {
             if self.wave_step(guid, &flight, &row) {
                 self.st.combat.source_missile = prev_src;
                 return;
@@ -3755,7 +3764,7 @@ impl Ctx<'_> {
         // Native area missiles handle units at the center in their pulse.
         if (matches!(row.srv_do_func, 8 | 10 | 17 | 18 | 25 | 36) && row.collide_type == 0)
             || self.native_area_missile(flight.missile, flight.skill, row.srv_do_func)
-            || (self.st.rules.native_d2r && skill_fire::apocalypse_timer(&flight, row))
+            || (self.st.rules.uses_d2r34_rules() && skill_fire::apocalypse_timer(&flight, row))
         {
             self.st.combat.flights.insert(guid, flight);
             return;
@@ -3941,7 +3950,7 @@ impl Ctx<'_> {
             {
                 // A delayed Summit hit may arrive in the middle of a different attack.
                 // Damage callbacks see the missile's skill without reselecting the aura.
-                let auxiliary = self.st.rules.native_d2r && row.native
+                let auxiliary = self.st.rules.uses_d2r34_rules() && row.uses_d2r_schema()
                     && matches!(flight.skill, 406 | 412 | 413 | 414)
                     && missile_owner(self.st, owner).is_some_and(|u| u.kind == UNIT_MONSTER);
                 let previous = auxiliary.then(|| self.st.combat.current_skill.insert(owner, flight.skill));
@@ -3987,7 +3996,7 @@ impl Ctx<'_> {
     }
 
     fn next_hit_blocked(&self, flight: &Flight, target: &Unit) -> bool {
-        if self.st.rules.native_d2r && flight.uses_native_next_hit() {
+        if self.st.rules.uses_d2r34_rules() && flight.uses_native_next_hit() {
             return self.native_hit_pending(flight.skill, target.id);
         }
         flight.recent_contact(target)
@@ -4008,7 +4017,7 @@ impl Ctx<'_> {
     }
 
     fn mark_missile_hit(&mut self, flight: &Flight, row: &MissileRow, target: Option<UnitId>) {
-        if self.st.rules.native_d2r && flight.uses_native_next_hit() {
+        if self.st.rules.uses_d2r34_rules() && flight.uses_native_next_hit() {
             // Ring's area handler marks every eligible victim, including the direct contact.
             if row.next_hit && flight.skill != skill_fire::RING && let Some(t) = target {
                 self.mark_native_hit(flight.skill, t, row.next_delay);
@@ -4170,7 +4179,7 @@ impl Ctx<'_> {
         }
         damage.pierce_pct = flight.stat(cstat::DAMAGE_FRAMERATE);
         if damage.result_flags & 1 != 0 {
-            if self.st.rules.native_d2r && flight.weapon_copy.is_some() {
+            if self.st.rules.uses_d2r34_rules() && flight.weapon_copy.is_some() {
                 self.weapon_copy_hit(flight, target, damage);
             }
             self.apply_damage_to_unit(owner, target, damage, true);
@@ -4562,7 +4571,7 @@ impl Ctx<'_> {
             // In classic play a second cast goes through cancellation even
             // when the same skill and aim are requested before its marker.
             let repeat_cast = mode == pmode::CAST && next == pmode::CAST;
-            if matches!(next, pmode::CAST | pmode::SEQUENCE) && !(repeat_cast && self.st.rules.native_d2r) {
+            if matches!(next, pmode::CAST | pmode::SEQUENCE) && !(repeat_cast && self.st.rules.uses_d2r34_rules()) {
                 return self.try_interrupt_mode(player, next);
             }
         }
@@ -4854,7 +4863,7 @@ impl Ctx<'_> {
             default_mode
         };
         let frame = self.now();
-        if !self.st.rules.native_d2r {
+        if !self.st.rules.uses_d2r34_rules() {
             // Startup can return to idle after the action markers were scheduled.
             self.remove_kind(player, EVENT_MODE_CHANGE);
         }

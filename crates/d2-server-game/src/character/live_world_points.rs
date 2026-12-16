@@ -224,7 +224,7 @@ impl LiveWorld {
     pub(super) fn apply_obelisk_effect(&mut self, index: usize, class_id: i32) -> bool {
         let Some(loot) = self.area.st.loot.as_ref() else { return false };
         let tables = &loot.data.tables;
-        if tables.is_native() {
+        if tables.uses_d2r_schema() {
             // Native item tables keep their existing acceptance without a legacy bonus.
             return true;
         }

@@ -117,7 +117,7 @@ impl View {
 
 impl Area {
     pub(crate) fn sync_monster_statuses(&mut self, game: &mut Game) -> io::Result<()> {
-        if !self.st.rules.native_d2r {
+        if !self.st.rules.uses_d2r34_rules() {
             return Ok(());
         }
         let mut views = std::mem::take(&mut self.st.monster_views);

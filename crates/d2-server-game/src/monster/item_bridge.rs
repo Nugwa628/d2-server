@@ -592,7 +592,7 @@ impl Area {
             let inventory = loot.inventory(client);
             (std::mem::take(&mut inventory.validate_skills), inventory.hands.pending_switch.is_some())
         });
-        let validate_first = validate && self.st.rules.native_d2r;
+        let validate_first = validate && self.st.rules.uses_d2r34_rules();
         if validate_first {
             crate::item::skill_use::validate_weapon_skills(&mut self.st, unit, &mut packets);
         }
@@ -618,7 +618,7 @@ impl Area {
         let direct = std::mem::take(&mut loot.inventory(client).direct);
         // The switch confirmation and saved hands follow the grants and
         // deselections caused by removing and attaching the two sets.
-        let (first, second) = if switching && !self.st.rules.native_d2r {
+        let (first, second) = if switching && !self.st.rules.uses_d2r34_rules() {
             (&packets, &direct)
         } else {
             (&direct, &packets)
@@ -755,7 +755,7 @@ impl Area {
         }
         let (unit, mut before, before_charges) = self.begin_item_op(game, client)?;
         let old_max = EquipmentMaxima::capture(&self.st.units[unit as usize]);
-        let native = self.st.rules.native_d2r;
+        let native = self.st.rules.uses_d2r34_rules();
         let current = wearer(&self.st, unit);
         let guid = self.st.units[unit as usize].guid;
         let pos = self.st.units[unit as usize].pos;
@@ -1204,7 +1204,7 @@ impl Area {
         let mut loot = self.st.loot.take()?;
         // A portal quest can replace an earlier sound while the inventory is
         // detached. Keep its listener on the player until the recipe resolves.
-        if !self.st.rules.native_d2r {
+        if !self.st.rules.uses_d2r34_rules() {
             let inventory = loot.inventory(client);
             if let Some(sound) = inventory.sound.take() {
                 let public = std::mem::take(&mut inventory.sound_to_room);
@@ -1222,7 +1222,7 @@ impl Area {
         {
             super::attach_player_sound(&mut self.st, unit, sound);
             crate::egress::frame::link_unit(game, client);
-        } else if !self.st.rules.native_d2r && result.steps.iter().any(|s| matches!(s, crate::item::cube::CubeStep::Sound { .. })) {
+        } else if !self.st.rules.uses_d2r34_rules() && result.steps.iter().any(|s| matches!(s, crate::item::cube::CubeStep::Sound { .. })) {
             crate::egress::frame::link_unit(game, client);
         }
         self.st.loot = Some(loot);

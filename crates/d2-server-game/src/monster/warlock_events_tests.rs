@@ -6,7 +6,7 @@ const ACTIVE: [u32; 2] = [STATE_IN_GAME; 2];
 
 fn fixture() -> (Area, Game) {
     let mut area = kill_award_area();
-    area.st.rules.native_d2r = true;
+    area.st.rules.runtime_profile = crate::RuntimeProfile::d2r34_vanilla();
     let mut game = Game::default();
     for (index, player) in area.st.units[..2].iter_mut().enumerate() {
         let class = if index == 0 { 7 } else { 4 };
@@ -134,7 +134,7 @@ fn successes_share_serial_and_use_original_target_even_after_free() {
 #[test]
 fn classic_emits_neither_rosters_nor_successes() {
     let (mut area, mut game) = fixture();
-    area.st.rules.native_d2r = false;
+    area.st.rules.runtime_profile = crate::RuntimeProfile::legacy_114d();
     list_pet(&mut area, 3, 744, 377, 1);
     area.with_ctx(|ctx| ctx.warlock_success(0, 379, Some(2)));
     flush_direct(&mut area.st, &mut game);

@@ -621,7 +621,7 @@ fn another_players_init_carries_its_equipped_items() {
         loot.inventory(0).items.push(item);
     }
     let list = loot.carried_item_list(0);
-    let records = read_item_list(&list, &mut 0, loot.data.item_save.as_ref().unwrap()).unwrap();
+    let records = read_item_list(&list, &mut 0, loot.data.item_save.as_deref().unwrap()).unwrap();
     player.created = false;
     player.items = Some((records, list));
     drop(original);
@@ -1163,7 +1163,7 @@ fn a_join_whose_load_frees_records_keeps_the_rest_live_and_saves_without_them() 
     for record in &records {
         list.extend(serialize::serialize_item_save(&loot_data.tables, record).unwrap());
     }
-    let saved = d2_save::item_save::read_item_list(&list, &mut 0, loot_data.item_save.as_ref().unwrap()).unwrap();
+    let saved = d2_save::item_save::read_item_list(&list, &mut 0, loot_data.item_save.as_deref().unwrap()).unwrap();
     assert_eq!(saved.len(), records.len());
     player.items = Some((saved, list.clone()));
 
@@ -1216,7 +1216,7 @@ fn a_join_whose_load_frees_records_keeps_the_rest_live_and_saves_without_them() 
 
     // The next save writes the live items: the freed key and the replaced hand key are gone.
     let (saved_list, _) = world.save_state(peer).carried.expect("the items are live");
-    let written = d2_save::item_save::read_item_list(&saved_list, &mut 0, loot_data.item_save.as_ref().unwrap()).unwrap();
+    let written = d2_save::item_save::read_item_list(&saved_list, &mut 0, loot_data.item_save.as_deref().unwrap()).unwrap();
     let written: Vec<([u8; 4], u32)> = written.iter().map(|r| (r.code, r.mode)).collect();
     assert_eq!(written, vec![(*b"buc ", 0), (*b"key ", 0), (*b"key ", 0), (*b"hp1 ", 2), (*b"tsc ", 4)]);
     assert_ne!(saved_list, list);
@@ -1251,7 +1251,7 @@ fn a_join_loads_the_saved_dead_body_and_saves_the_most_valuable_body() {
         for record in records {
             list.extend(serialize::serialize_item_save(&loot_data.tables, record).unwrap());
         }
-        let saved = d2_save::item_save::read_item_list(&list, &mut 0, loot_data.item_save.as_ref().unwrap()).unwrap();
+        let saved = d2_save::item_save::read_item_list(&list, &mut 0, loot_data.item_save.as_deref().unwrap()).unwrap();
         (saved, list)
     };
     player.items = Some(list_of(&[carried(&mut probe, *b"key ", mode::CONTAINER, PAGE_INVENTORY, (0, 0))]));

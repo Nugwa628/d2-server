@@ -8,7 +8,7 @@ const SPAWN: SpawnSpec = SpawnSpec {
 
 fn fixture(native: bool) -> (Area, Game) {
     let mut rules = fixture_rules();
-    rules.native_d2r = native;
+    rules.runtime_profile = crate::RuntimeProfile::from_native_flag(native);
     rules.class.flags[flag::L_UNDEAD >> 3] |= 1 << (flag::L_UNDEAD & 7);
     let mut game = Game::default();
     let mut area = Area::new(rules, &game, &[], &[SPAWN]);

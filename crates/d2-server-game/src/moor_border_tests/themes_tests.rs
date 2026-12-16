@@ -328,7 +328,7 @@ fn minimal_rules(expansion: bool) -> crate::monster::live::Rules {
         monster_anims: Vec::new(),
         player_attack: Vec::new(),
         states: StateRules::default(),
-        native_d2r: false,
+        runtime_profile: crate::RuntimeProfile::legacy_114d(),
         cold_divisor: 1,
     }
 }

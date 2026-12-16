@@ -363,7 +363,7 @@ impl Ctx<'_> {
                 let monster = UnitRef { kind: unit_type::MONSTER, guid: unit.guid, class_id: class };
                 let (stats, flats) =
                     crate::item::stats::monster_item_stats_and_flats(&loot.data.tables, items, monster, unit.base_stats());
-                if !self.st.rules.native_d2r {
+                if !self.st.rules.uses_d2r34_rules() {
                     super::item_events::sync_item_events(self.st, merc, &stats);
                 }
                 let merc_unit = self.um(merc);

@@ -261,7 +261,7 @@ mod tests {
 
             let list = loot.carried_item_list(0);
             let mut pos = 0;
-            let records = d2_save::item_save::read_item_list(&list, &mut pos, data.item_save.as_ref().unwrap()).unwrap();
+            let records = d2_save::item_save::read_item_list(&list, &mut pos, data.item_save.as_deref().unwrap()).unwrap();
             assert_eq!(pos, list.len());
             let [record] = records.as_slice() else { panic!("expected one saved quiver") };
             assert_eq!(record.ext.as_ref().unwrap().quantity.map(|n| n as i32), Some(quantity));

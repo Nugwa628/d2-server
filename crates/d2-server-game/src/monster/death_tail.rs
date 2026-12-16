@@ -411,7 +411,7 @@ impl Ctx<'_> {
     // Bodies have player GUIDs but no slot in the live unit array. Tag their
     // callbacks on the owner so pickup can cancel one body and departure all.
     fn arm_body_poll(&mut self, owner: UnitId, guid: u32) {
-        if !self.st.rules.native_d2r {
+        if !self.st.rules.uses_d2r34_rules() {
             debug_assert_ne!(guid, 0);
             let at = self.now().wrapping_add(summon::ALLY_INFO_FIRST);
             self.set_event_kind(owner, summon::EVENT_ALLY_INFO, at, guid as i32, 0);

@@ -13,6 +13,7 @@ use std::{
 };
 
 use crate::{
+    RuntimeProfile,
     data_source::DataRoot,
     host::StopHandle,
     multi_peer::{
@@ -79,6 +80,7 @@ const LIFECYCLE_EVENTS_PER_SEAT: usize = 6;
 pub struct Config {
     /// `--data-dir` and `--data`: the installed data every world of this host loads.
     pub data_root: DataRoot,
+    pub runtime_profile: RuntimeProfile,
     pub store_addr: SocketAddr,
     pub listen: SocketAddr,
     pub advertised: Option<SocketAddrV4>,
@@ -518,10 +520,12 @@ fn builder_ended() -> io::Error {
 ///
 /// Only the seed, settings and installed data affect the build. The seed is
 /// forced or drawn from the clock, and no player sees the world before JoinAct.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn spawn_live_world_builder<'scope>(
     scope: &'scope thread::Scope<'scope, '_>,
     data: crate::character::live_world::LiveData,
     data_root: DataRoot,
+    runtime_profile: RuntimeProfile,
     forced_seed: u32,
     published: SyncSender<()>,
     created: Receiver<LiveGameSettings>,
@@ -534,7 +538,7 @@ pub(crate) fn spawn_live_world_builder<'scope>(
         edition: PRELOADED_EDITION,
     };
     spawn_world_builder_for(
-        scope, data, data_root, forced_seed, preloaded, published, created, built,
+        scope, data, data_root, runtime_profile, forced_seed, preloaded, published, created, built,
     )
 }
 
@@ -546,6 +550,7 @@ pub(crate) fn spawn_world_builder_for<'scope>(
     scope: &'scope thread::Scope<'scope, '_>,
     data: crate::character::live_world::LiveData,
     data_root: DataRoot,
+    runtime_profile: RuntimeProfile,
     forced_seed: u32,
     prebuilt: LiveGameSettings,
     published: SyncSender<()>,
@@ -560,6 +565,7 @@ pub(crate) fn spawn_world_builder_for<'scope>(
                 data,
                 None,
                 &data_root,
+                runtime_profile,
                 forced_seed,
                 prebuilt,
                 None,
@@ -582,6 +588,7 @@ pub(crate) fn build_world_for(
     data: crate::character::live_world::LiveData,
     base_data: Option<crate::character::live_world::LiveData>,
     data_root: &DataRoot,
+    runtime_profile: RuntimeProfile,
     forced_seed: u32,
     prebuilt: LiveGameSettings,
     prepared: Option<LiveWorld>,
@@ -598,14 +605,18 @@ pub(crate) fn build_world_for(
             Some(data.clone())
         }
     };
-    let prepared = prepared.filter(|world| world.built_for(&prebuilt_root, prebuilt.expansion, prebuilt.difficulty));
+    let prepared = prepared.filter(|world| {
+        world.built_for(&prebuilt_root, prebuilt.expansion, prebuilt.difficulty)
+            && world.runtime_profile() == runtime_profile
+    });
     let world = match prepared {
         Some(world) => Ok(world),
         None => {
             let started = std::time::Instant::now();
-            let world = LiveWorld::create_game(
+            let world = LiveWorld::create_game_with_profile(
                 live_for(prebuilt.edition),
                 &prebuilt_root,
+                runtime_profile,
                 prebuilt.expansion,
                 prebuilt.difficulty,
                 prebuilt.ladder,
@@ -629,9 +640,10 @@ pub(crate) fn build_world_for(
     } else {
         drop(prebuilt);
         let target_root = data_root.for_native_edition(settings.edition);
-        LiveWorld::create_game(
+        LiveWorld::create_game_with_profile(
             live_for(settings.edition),
             &target_root,
+            runtime_profile,
             settings.expansion,
             settings.difficulty,
             settings.ladder,
@@ -684,8 +696,8 @@ struct Control {
     /// Realm events held back on the exit path, written with the final heartbeat in one
     /// round trip (each sequential store reply waits on the realm store).
     exit_events: Option<Vec<Vec<u8>>>,
-    /// The installed data of a `--live-world` host and its forced game seed.
-    live_world: Option<(DataRoot, u32)>,
+    /// The installed data of a `--live-world` host, its runtime profile, and its forced game seed.
+    live_world: Option<(DataRoot, RuntimeProfile, u32)>,
     /// The current live-world game's builder, which the create request starts.
     live_create: Option<SyncSender<LiveGameSettings>>,
 }
@@ -708,7 +720,9 @@ pub fn serve(config: Config) -> io::Result<()> {
 
 /// Serve an explicitly negotiated 3.4 private realm with paired account storage.
 pub fn serve_with_stash(config: Config, shared_stash: bool) -> io::Result<()> {
-    if shared_stash && (!config.data_root.is_native_d2r() || !config.live_world || !config.write_saves) {
+    let runtime_profile = config.runtime_profile;
+    let data_root = config.data_root.with_data_profile(runtime_profile.data_profile);
+    if shared_stash && (!data_root.is_native_d2r() || !config.live_world || !config.write_saves) {
         return Err(invalid_input("shared stash requires a writable native realm"));
     }
     if config.soj_threshold.is_some() {
@@ -736,14 +750,14 @@ pub fn serve_with_stash(config: Config, shared_stash: bool) -> io::Result<()> {
             "realm mode needs one or two live game slots"
         }));
     }
-    let mut archives = config.data_root.open(true).map_err(io::Error::other)?;
-    let (tables, profile) = if config.data_root.is_native_d2r() {
+    let mut archives = data_root.open(true).map_err(io::Error::other)?;
+    let (tables, profile) = if data_root.is_native_d2r() {
         if !config.live_world {
             return Err(invalid_input("native realm requires a live world"));
         }
         let profile = crate::tcpip::native_profile_with_stash(archives.data_build().map_err(io::Error::other)?, shared_stash)?;
         let rotw = Arc::new(NativeTables::read(&mut archives)?);
-        let mut base_archives = config.data_root.for_native_edition(1).open(true).map_err(io::Error::other)?;
+        let mut base_archives = data_root.for_native_edition(1).open(true).map_err(io::Error::other)?;
         let base = Arc::new(NativeTables::read(&mut base_archives)?);
         (Tables::Native { rotw, base }, Some(profile))
     } else {
@@ -789,7 +803,8 @@ pub fn serve_with_stash(config: Config, shared_stash: bool) -> io::Result<()> {
         live_create: None,
         live_world: config.live_world.then(|| {
             (
-                config.data_root.clone(),
+                data_root.clone(),
+                runtime_profile,
                 config
                     .game_seed
                     .unwrap_or(crate::seed::streams::FORCED_SEED_SENTINEL),
@@ -915,7 +930,7 @@ fn serve_game(
             thread::Builder::new()
                 .name("d2r-realm-data".into())
                 .spawn_scoped(scope, move || {
-                    if let Some((data_root, forced_seed)) = &live_world {
+                    if let Some((data_root, runtime_profile, forced_seed)) = &live_world {
                         let data = crate::character::live_world::LiveData::load(
                             data_root,
                             PRELOADED_EXPANSION,
@@ -925,6 +940,7 @@ fn serve_game(
                             scope,
                             data,
                             data_root.clone(),
+                            *runtime_profile,
                             *forced_seed,
                             live_loaded,
                             live_created,
@@ -1397,7 +1413,7 @@ impl Control {
     }
 
     fn decode_request(&mut self, packet: &[u8]) -> io::Result<Option<Request>> {
-        let decoded = if self.live_world.as_ref().is_some_and(|(root, _)| root.is_native_d2r()) {
+        let decoded = if self.live_world.as_ref().is_some_and(|(root, _, _)| root.is_native_d2r()) {
             wire::decode_native_request(packet)
         } else {
             wire::decode_request(packet)
@@ -5003,7 +5019,7 @@ mod tests {
         let (create, created) = sync_channel(1);
         let (built, building) = sync_channel(1);
         create.send(settings).unwrap();
-        build_world_for(data, None, &root, 1, settings, Some(prepared), false, published, created, built);
+        build_world_for(data, None, &root, RuntimeProfile::from_data_profile(root.data_profile()), 1, settings, Some(prepared), false, published, created, built);
         let world = building.recv().unwrap().unwrap();
         assert!(world.built_for(&root, true, 0));
         assert!(!world.built_for(&other, true, 0));
@@ -5034,7 +5050,7 @@ mod tests {
             let (create, created) = sync_channel(1);
             let (built, building) = sync_channel(1);
             thread::scope(|scope| {
-                spawn_live_world_builder(scope, data, data_root.clone(), seed, published, created, built)
+                spawn_live_world_builder(scope, data, data_root.clone(), RuntimeProfile::from_data_profile(data_root.data_profile()), seed, published, created, built)
                     .unwrap();
                 // The sender drops after the preloaded build; nothing is ever sent on it.
                 assert!(publish.recv().is_err());

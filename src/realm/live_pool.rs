@@ -49,6 +49,7 @@ struct LivePool<'scope, 'env> {
     capacity: usize,
     compression: Compression,
     data_root: crate::data_source::DataRoot,
+    runtime_profile: RuntimeProfile,
     forced_seed: u32,
     soj: Option<soj::Relay>,
     /// The next game's world, built ahead for the preloaded settings.
@@ -77,7 +78,7 @@ pub(super) fn serve(
     ids: RangeInclusive<u16>,
     soj_threshold: Option<NonZeroU32>,
 ) -> io::Result<()> {
-    let (data_root, forced_seed) = control
+    let (data_root, runtime_profile, forced_seed) = control
         .live_world
         .clone()
         .ok_or_else(|| io::Error::other("the live game pool needs the installed data"))?;
@@ -96,6 +97,7 @@ pub(super) fn serve(
             capacity,
             compression,
             data_root,
+            runtime_profile,
             forced_seed,
             soj: soj_threshold.map(soj::Relay::new),
             spare: None,
@@ -344,6 +346,7 @@ impl<'scope, 'env> LivePool<'scope, 'env> {
         let took_spare = spare.is_some();
         let (built, building) = sync_channel(1);
         let data_root = self.data_root.for_native_edition(settings.edition);
+        let runtime_profile = self.runtime_profile;
         let forced_seed = self.forced_seed;
         let participating = self.soj.is_some();
         thread::Builder::new()
@@ -358,9 +361,10 @@ impl<'scope, 'env> LivePool<'scope, 'env> {
                             world.set_ladder(settings.ladder);
                             world
                         }),
-                    None => LiveWorld::create_game(
+                    None => LiveWorld::create_game_with_profile(
                         None,
                         &data_root,
+                        runtime_profile,
                         settings.expansion,
                         settings.difficulty,
                         settings.ladder,
@@ -389,13 +393,15 @@ impl<'scope, 'env> LivePool<'scope, 'env> {
     fn start_spare(&mut self) -> io::Result<()> {
         let (built, building) = sync_channel(1);
         let data_root = self.data_root.clone();
+        let runtime_profile = self.runtime_profile;
         let forced_seed = self.forced_seed;
         thread::Builder::new()
             .name("d2r-realm-world".into())
             .spawn_scoped(self.scope, move || {
-                let world = LiveWorld::create_game(
+                let world = LiveWorld::create_game_with_profile(
                     None,
                     &data_root,
+                    runtime_profile,
                     PRELOADED_EXPANSION,
                     PRELOADED_DIFFICULTY,
                     false,

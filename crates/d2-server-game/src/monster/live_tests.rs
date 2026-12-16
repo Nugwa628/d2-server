@@ -1146,7 +1146,7 @@ pub(super) fn fixture_rules() -> Rules {
         monster_anims,
         player_attack: vec![record(14, Some(7)); 7],
         states: fixture_states(),
-        native_d2r: false,
+        runtime_profile: crate::RuntimeProfile::legacy_114d(),
         cold_divisor: 2,
     }
 }
@@ -1673,7 +1673,7 @@ fn installed_rules() -> Rules {
         monster_anims,
         player_attack,
         states,
-        native_d2r: false,
+        runtime_profile: crate::RuntimeProfile::legacy_114d(),
         cold_divisor,
     }
 }

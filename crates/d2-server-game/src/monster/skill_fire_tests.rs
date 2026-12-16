@@ -37,9 +37,9 @@ fn eligibility(combat: &CombatRules) {
     for (skill, func) in [(RING, 154), (WAVE, 156), (APOCALYPSE, 123)] {
         assert_eq!(area.with_ctx(|ctx| ctx.can_use_skill(0, skill)), can_use::CANUSE_NO_LEVEL);
         assert!(!area.with_ctx(|ctx| ctx.dispatch_srvdofunc(0, skill, 0, func)));
-        area.st.rules.native_d2r = false;
+        area.st.rules.runtime_profile = crate::RuntimeProfile::legacy_114d();
         assert!(!area.with_ctx(|ctx| ctx.dispatch_srvdofunc(0, skill, 1, func)));
-        area.st.rules.native_d2r = true;
+        area.st.rules.runtime_profile = crate::RuntimeProfile::d2r34_vanilla();
         area.st.units[0].mode = pmode::DEAD;
         assert!(!area.with_ctx(|ctx| ctx.dispatch_srvdofunc(0, skill, 1, func)));
         area.st.units[0].mode = pmode::NEUTRAL;

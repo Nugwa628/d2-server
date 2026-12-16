@@ -402,7 +402,7 @@ fn swing_area_with_rules(skill: i32, combat: CombatRules, native: bool) -> Area 
     let mut rules = monster_rules(0, [500; 3]);
     rules.states = pal_tests::installed_states().clone();
     let mut area = Area::new(rules, &game, &[archer_spec()], &spawns);
-    area.st.rules.native_d2r = native;
+    area.st.rules.runtime_profile = crate::RuntimeProfile::from_native_flag(native);
     area.st.combat.rules = Some(combat);
     area.st.combat.set_player_skill(0, skill, 1);
     area.st.units[0].set(cstat::MANA, 100 << 8);
@@ -539,7 +539,7 @@ fn native_double_swing_applies_the_rate_once_before_the_first_marker() {
     const SWING: i32 = 133;
     let check = |rules: CombatRules, native: bool| {
         let mut area = area_with_zombie();
-        area.st.rules.native_d2r = native;
+        area.st.rules.runtime_profile = crate::RuntimeProfile::from_native_flag(native);
         area.st.combat.rules = Some(rules);
         area.st.combat.set_player_skill(0, SWING, 1);
         area.st.units[0].set(cstat::MANA, 100 << 8);

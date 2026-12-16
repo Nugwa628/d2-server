@@ -199,6 +199,7 @@ impl Drop for WriterFinished<'_> {
 }
 
 pub(super) struct PeerIo<'scope> {
+    // Negotiated D2R wire and save-framing transport flag, independent of gameplay rules.
     pub(super) native_d2r: bool,
     pub(super) shared_stash: bool,
     pub(super) mod_protocol: bool,

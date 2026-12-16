@@ -19,7 +19,7 @@ pub(super) fn field(combat: &CombatRules, positions: &[(i32, i32)]) -> Area {
     map.add_room(RoomGrid::new(80, 80, 80, 60, false));
     map.adjacent = vec![vec![0]];
     let mut rules = monster_rules(1, [200; 3]);
-    rules.native_d2r = true;
+    rules.runtime_profile = crate::RuntimeProfile::d2r34_vanilla();
     rules.class.flags2 |= 1 << crate::monster::tables::flag::IS_ATT;
     rules.states.flags.resize(232, 0);
     let mut area = Area::with_map(rules, vec![], &game, &[archer_spec()], &zombies, Default::default(), map);
@@ -126,9 +126,9 @@ fn chains(combat: &CombatRules) {
 
 fn limits(combat: &CombatRules) {
     let mut area = field(combat, &[AIM]);
-    area.st.rules.native_d2r = false;
+    area.st.rules.runtime_profile = crate::RuntimeProfile::legacy_114d();
     assert!(!area.with_ctx(|ctx| ctx.dispatch_srvdofunc(0, CHAINS, 1, 167)));
-    area.st.rules.native_d2r = true;
+    area.st.rules.runtime_profile = crate::RuntimeProfile::d2r34_vanilla();
     area.st.combat.sorc.cursor.insert(0, (141, 100));
     assert!(!area.with_ctx(|ctx| ctx.dispatch_srvdofunc(0, CHAINS, 1, 167)));
     assert!(area.st.combat.flights.is_empty());

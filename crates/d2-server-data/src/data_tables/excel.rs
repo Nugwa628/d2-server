@@ -142,14 +142,14 @@ impl Sheet {
             return Err(ctx.error(ErrorKind::NoHeaderEnd, Some(1), None, None));
         };
         let header = &txt[..header_end];
-        if ctx.is_native() {
+        if ctx.uses_d2r_schema() {
             check_native_map(ctx, 1 + header.iter().filter(|&&b| b == b'\t').count())?;
         }
         let columns: Vec<Vec<u8>> = header.split(|&b| b == b'\t').map(<[u8]>::to_vec).collect();
         if pos >= txt.len() {
             return Err(ctx.error(ErrorKind::NoRows, None, None, None));
         }
-        if !ctx.is_native() && columns.len() > MAX_COLUMNS {
+        if !ctx.uses_d2r_schema() && columns.len() > MAX_COLUMNS {
             return Err(ctx.error(ErrorKind::TooManyColumns { count: columns.len() }, Some(1), None, None));
         }
 
@@ -341,11 +341,11 @@ pub(super) fn compile_fields(
     stride: usize,
     extension: Option<&[Field]>,
 ) -> Result<Vec<u8>, CompileError> {
-    if ctx.is_native() {
+    if ctx.uses_d2r_schema() {
         check_native_map(ctx, fields.len())?;
     }
     let map = map_columns(&sheet.columns, fields);
-    if ctx.is_native() {
+    if ctx.uses_d2r_schema() {
         check_native_map(ctx, map.len())?;
     } else if map.len() > MAX_MAPPED {
         return Err(ctx.error(ErrorKind::TooManyFields { count: map.len() }, Some(1), None, None));
@@ -456,15 +456,14 @@ pub(super) fn compile_fields(
                         }
                     }
                     FieldType::NameIWord | FieldType::NameIInt => {
-                        let native = ctx.is_native();
-                        let name = if native { cell } else { &cell[..cell.len().min(NAME_LEN)] };
+                        let d2r_schema = ctx.uses_d2r_schema();
+                        let name = if d2r_schema { cell } else { &cell[..cell.len().min(NAME_LEN)] };
                         let id = field.table().expect("name fields name their lookup");
                         let Some(link) = ctx.links.get_mut(id) else {
                             return Err(missing_lookup(ctx, id, line, sheet.column_name(column)));
                         };
-                        // Frames of one sequence share an id. Indexed native tables instead
-                        // advance for every row, including blank keys and duplicate names.
-                        let result = if native && id != LinkId::MonSeq {
+                        // Sequence frames share an id; other D2R schema tables advance per row.
+                        let result = if d2r_schema && id != LinkId::MonSeq {
                             link.add_name(name)
                         } else {
                             link.find_or_add_name(name)
@@ -546,7 +545,7 @@ pub(super) fn compile_fields(
                     }
                 }
                 FieldType::NameInt | FieldType::NameShort | FieldType::NameChar => {
-                    let name = if ctx.is_native() { cell } else { &cell[..cell.len().min(NAME_LEN)] };
+                    let name = if ctx.uses_d2r_schema() { cell } else { &cell[..cell.len().min(NAME_LEN)] };
                     let id = field.table().expect("name fields name their lookup");
                     let index = match ctx.links.get(id) {
                         Some(link) => match link.find_name(name) {
@@ -579,9 +578,9 @@ pub(super) fn compile_fields(
                 | FieldType::Byte
                 | FieldType::UInt
                 | FieldType::Bit => {
-                    let digits = if ctx.is_native() { cell.trim_ascii() } else { cell };
+                    let digits = if ctx.uses_d2r_schema() { cell.trim_ascii() } else { cell };
                     let exact = exact_number(digits);
-                    let value = if ctx.is_native() {
+                    let value = if ctx.uses_d2r_schema() {
                         match exact {
                             Some(value) => value as i32,
                             None if digits.is_empty() => 0,
@@ -626,9 +625,9 @@ pub(super) fn compile_fields(
                 }
                 FieldType::KeyWord => {
                     if field.link == Link::StringId {
-                        let key = if ctx.is_native() { cell } else { &cell[..cell.len().min(LONG_CELL)] };
+                        let key = if ctx.uses_d2r_schema() { cell } else { &cell[..cell.len().min(LONG_CELL)] };
                         let id = match (ctx.strings)(key) {
-                            0 if !ctx.is_native() => 0x1506,
+                            0 if !ctx.uses_d2r_schema() => 0x1506,
                             id => id,
                         };
                         put(&mut records, at, &id.to_le_bytes());
@@ -636,7 +635,7 @@ pub(super) fn compile_fields(
                 }
                 FieldType::LinkerBit | FieldType::LinkerUnk | FieldType::LinkerInt => {
                     if let Link::Linker(linker) = field.link {
-                        let text = if ctx.is_native() { cell } else { &cell[..cell.len().min(LONG_CELL)] };
+                        let text = if ctx.uses_d2r_schema() { cell } else { &cell[..cell.len().min(LONG_CELL)] };
                         let at_line = super::CellAt { line, column: Some(sheet.column_name(column)) };
                         linker.call(ctx, Some(text), &mut records[base..], field.offset, field.size, &at_line)?;
                     }
@@ -682,7 +681,7 @@ pub(super) fn compile_fields(
 }
 
 fn out_of_range(ctx: &mut Ctx<'_>, bytes: u8, line: Option<u32>, column: String, cell: &[u8]) -> Result<(), CompileError> {
-    if ctx.is_native() {
+    if ctx.uses_d2r_schema() {
         return Err(ctx.error(ErrorKind::ValueOutOfRange { bytes }, line, Some(column), Some(cell)));
     }
     ctx.note(Note::ValueOutOfRange { bytes }, line, Some(column), Some(cell));

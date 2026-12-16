@@ -6,7 +6,7 @@ use crate::monster::states::flag;
 
 fn native_area() -> Area {
     let mut area = hell_leech_area();
-    area.st.rules.native_d2r = true;
+    area.st.rules.runtime_profile = crate::RuntimeProfile::d2r34_vanilla();
     for state in [9, 56, 60] {
         area.st.rules.states.flags[state] = 1 << flag::SUNDER_FULL;
     }
@@ -53,7 +53,7 @@ fn all_six_resistances_are_sundered_per_attacker_before_pierce() {
     assert_eq!([d.phys, d.fire, d.ltng, d.cold, d.mag, d.pois], [6, 7, 8, 9, 10, 11]);
     assert_eq!((d.cold_len, d.frz_len, d.dmg_total), (9, 9, 51));
     assert_eq!(hit(&mut area, 1).dmg_total, 0);
-    area.st.rules.native_d2r = false;
+    area.st.rules.runtime_profile = crate::RuntimeProfile::legacy_114d();
     assert_eq!(hit(&mut area, 0).dmg_total, 0);
 }
 

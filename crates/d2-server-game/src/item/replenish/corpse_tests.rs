@@ -56,7 +56,7 @@ fn armor_repairs_on_fresh_and_loaded_bodies_and_keeps_its_deadline_on_pickup() {
     check_repair(&mut loot, guid, 751, 13);
 
     let saved = loot.corpse_item_list(BODY).unwrap();
-    let records = read_item_list(&saved, &mut 0, data.item_save.as_ref().unwrap()).unwrap();
+    let records = read_item_list(&saved, &mut 0, data.item_save.as_deref().unwrap()).unwrap();
     assert_eq!(records[0].ext.as_ref().unwrap().cur_dur, Some(13));
 
     let picker = Picker {

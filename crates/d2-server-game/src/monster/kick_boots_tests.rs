@@ -68,7 +68,7 @@ fn kick_bounds_follow_ground_pickup_and_inventory_restore() {
     loot.end_frame();
     let list = loot.carried_item_list(0);
     let data = loot_data();
-    let records = d2_save::item_save::read_item_list(&list, &mut 0, data.item_save.as_ref().unwrap()).unwrap();
+    let records = d2_save::item_save::read_item_list(&list, &mut 0, data.item_save.as_deref().unwrap()).unwrap();
     let mut restored = Loot::new(data, 42);
     restored.inventory(0).class_id = Some(6);
     restored.inventory(0).expansion = true;

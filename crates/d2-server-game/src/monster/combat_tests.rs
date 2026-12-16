@@ -715,7 +715,7 @@ fn monster_rules(ac: i16, hp: [i16; 3]) -> Rules {
         },
         player_attack: vec![shared().anim.record_or_default("AMA1HTH"); 7],
         states: StateRules { flags: vec![0; 120], stats },
-        native_d2r: false,
+        runtime_profile: crate::RuntimeProfile::legacy_114d(),
         cold_divisor: 2,
     }
 }
@@ -2412,7 +2412,7 @@ fn javelin_setup(area: &mut Area) {
 fn native_impale_plans_the_boosted_swing_and_slows_only_on_impact() {
     let check = |rules: CombatRules, native: bool, leave: bool| {
         let mut area = area_with_zombie();
-        area.st.rules.native_d2r = native;
+        area.st.rules.runtime_profile = crate::RuntimeProfile::from_native_flag(native);
         let row = rules.skills[19];
         area.st.combat.rules = Some(rules);
         area.st.combat.set_player_skill(0, 19, 1);
@@ -2797,6 +2797,8 @@ mod native_bolts;
 mod druid;
 #[path = "barb_tests.rs"]
 mod barb;
+#[path = "rules_decoupling_tests.rs"]
+mod rules_decoupling_tests;
 #[path = "find_corpse_tests.rs"]
 mod find_corpse;
 #[path = "melee_speed_tests.rs"]

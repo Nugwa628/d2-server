@@ -440,8 +440,10 @@ impl LiveWorld {
         let multiplayer = !self.area.st.closed_non_ladder();
         next.set_multiplayer(multiplayer);
         rules.multiplayer = multiplayer;
+        rules.runtime_profile = self.runtime_profile;
         for class in &mut classes {
             class.multiplayer = multiplayer;
+            class.runtime_profile = self.runtime_profile;
         }
         // All acts use the same map seed.
         next.population.set_init_seed_low(self.rng.map_seed());

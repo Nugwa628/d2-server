@@ -282,7 +282,7 @@ struct ObjectGroup {
 
 /// The installed tables population reads.
 pub struct PopulationTables {
-    native_d2r: bool,
+    data_profile: d2_server_data::DataProfile,
     /// Every levels.bin row, by level id.
     levels: Vec<LevelRow>,
     monsters: Vec<MonsterRow>,
@@ -483,7 +483,7 @@ impl PopulationTables {
             })
             .collect();
         Ok(Self {
-            native_d2r: archives.is_native_d2r(),
+            data_profile: archives.data_profile(),
             levels,
             monsters,
             equipment: MonEquip::read(archives)?,
@@ -680,9 +680,13 @@ impl PopulationTables {
         0
     }
 
+    pub const fn data_profile(&self) -> d2_server_data::DataProfile {
+        self.data_profile
+    }
+
     /// Native altar and statue rows follow the nine random-object placeholders.
     fn summit_object(&self, class: i32) -> bool {
-        self.native_d2r && (583..=586).contains(&class)
+        self.data_profile.is_d2r_schema() && (583..=586).contains(&class)
     }
 
     pub(crate) fn object(&self, class: i32) -> io::Result<&ObjectRow> {

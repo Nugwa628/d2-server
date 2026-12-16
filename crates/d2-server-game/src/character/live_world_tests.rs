@@ -979,7 +979,7 @@ fn saved_iron_golem_assignment_follows_each_clients_room_update_order() {
     let mut sword = carried(&mut loot, *b"ssd ", mode::EQUIPMENT, PAGE_NONE, (4, 0));
     sword.body_loc = 4;
     let list = loot.golem_item_list(&sword);
-    let mut records = d2_save::item_save::read_item_list(&list, &mut 0, loot.data.item_save.as_ref().unwrap()).unwrap();
+    let mut records = d2_save::item_save::read_item_list(&list, &mut 0, loot.data.item_save.as_deref().unwrap()).unwrap();
     keeper.golem = Some(records.pop().expect("saved golem sword"));
     keeper.skills.push((SKILL_IRON_GOLEM, 4));
     world.admit(entrant, second, &keeper, &[], None, &|_, _, _| Ok(())).unwrap();

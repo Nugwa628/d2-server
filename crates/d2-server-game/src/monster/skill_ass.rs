@@ -238,7 +238,7 @@ impl Ctx<'_> {
     /// Charge builders and finishers that use a skill animation, including
     /// the offhand swing selected by a dual-wielding player's basic Attack.
     pub(in crate::monster::live) fn classic_charge_attack(&self, id: i32) -> bool {
-        !self.st.rules.native_d2r
+        !self.st.rules.uses_d2r34_rules()
             && (id == skill::LEFT_HAND_SWING || matches!(self.skill_row(id).srvdofunc, 34 | 35 | 42 | 46 | 50 | 52))
     }
 
@@ -308,7 +308,7 @@ impl Ctx<'_> {
 
     /// Only the Dragon finishers bypass the attack rating roll while charged.
     fn dragon_hit_check(&mut self, unit: UnitId, target: UnitId, skill: i32, level: i32) -> u16 {
-        let charged = self.st.rules.native_d2r && self.skill_row(skill).native && self.has_charge_state(unit);
+        let charged = self.uses_d2r34_skill(&self.skill_row(skill)) && self.has_charge_state(unit);
         let tohit = (!charged).then(|| self.ass_to_hit(unit, skill, level).wrapping_add(self.u(unit).stat(STAT_PROGRESSIVE_TOHIT)));
         let expansion = i32::from(self.st.rules.expansion);
         hit::melee_hit_check(self, unit, target, tohit, 0, expansion)
@@ -321,7 +321,7 @@ impl Ctx<'_> {
     /// A target can leave between strikes. Death alone keeps the unit registered,
     /// so a queued hit can still release its charges while the target is in reach.
     fn martial_target(&mut self, unit: UnitId) -> Option<UnitId> {
-        if !self.st.rules.native_d2r && self.u(unit).kind == UNIT_PLAYER {
+        if !self.st.rules.uses_d2r34_rules() && self.u(unit).kind == UNIT_PLAYER {
             self.get_target_ex(unit)
         } else {
             self.u(unit).target
@@ -560,8 +560,8 @@ impl Ctx<'_> {
             return;
         }
         self.st.combat.do_done.insert(unit);
-        let cost = self.st.rules.native_d2r.then(|| self.skill_row(finisher))
-            .filter(|row| row.native).map(|row| row.prgchargesconsumed);
+        let cost = self.st.rules.uses_d2r34_rules().then(|| self.skill_row(finisher))
+            .filter(|row| row.uses_d2r_schema()).map(|row| row.prgchargesconsumed);
         let mut preserve = None;
         for state in self.charge_states() {
             if !self.u(unit).state(state) {
@@ -685,7 +685,7 @@ impl Ctx<'_> {
         let row = self.skill_row(skill_id);
         let ok = match row.srvstfunc {
             22 => self.psychic_hammer_start(player),
-            23 | 25 if self.st.rules.native_d2r && row.native => {
+            23 | 25 if self.uses_d2r34_skill(&row) => {
                 self.ass_set_param(player, skill_id, 0);
                 true
             }
@@ -722,7 +722,7 @@ impl Ctx<'_> {
             return false;
         }
         let count = self.skill_calc_value(player, row.calc[0], skill_id, level);
-        if self.st.rules.native_d2r && row.native {
+        if self.uses_d2r34_skill(row) {
             self.ass_set_param(player, skill_id, count);
             return true;
         }
@@ -815,7 +815,7 @@ impl Ctx<'_> {
         let row = self.skill_row(skill_id);
         // Native claws alternate by attack entry, independent of animation frame.
         // Weapon selection and the second-strike gate read the same index.
-        if self.st.rules.native_d2r && row.native && matches!(row.srvdofunc, 34 | 35 | 46) {
+        if self.uses_d2r34_skill(&row) && matches!(row.srvdofunc, 34 | 35 | 46) {
             let strike = self.ass_param(player, skill_id);
             self.st.combat.seq_data.insert(player, strike);
             self.ass_set_param(player, skill_id, strike.wrapping_add(1));
@@ -1188,7 +1188,7 @@ impl Ctx<'_> {
     /// only the hit queued at start. Only the last kick rolls for knockback.
     fn dragon_talon(&mut self, player: UnitId, skill_id: i32, level: i32, row: &SkillRow) -> bool {
         let Some(target) = self.martial_target(player) else { return false };
-        let native = self.st.rules.native_d2r && row.native;
+        let native = self.uses_d2r34_skill(row);
         if !native {
             let entry = self.ass_combat_entry(player, target);
             self.release_charge_up_attack(player, skill_id, entry.as_ref());

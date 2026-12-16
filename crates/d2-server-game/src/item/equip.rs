@@ -66,16 +66,16 @@ fn affix_level_req(tables: &ItemTables, id: u16, wearer: &Wearer) -> Option<i32>
 /// Legacy checks the first 64 distinct layers of each skill stat in the item's active,
 /// key-ordered stats. Native items keep their full list of skill modifiers.
 fn skill_layers(tables: &ItemTables, item: &Item, stat: u32) -> Vec<u32> {
-    let native = tables.is_native();
+    let d2r34 = tables.uses_d2r34_rules();
     let mut layers: Vec<_> = item
         .mods
         .iter()
-        .filter(|list| native || list.flags & super::statlist::lflag::INACTIVE == 0)
+        .filter(|list| d2r34 || list.flags & super::statlist::lflag::INACTIVE == 0)
         .flat_map(|list| &list.stats)
         .filter(|(key, _)| key >> 16 == stat)
         .map(|(key, _)| key & 0xFFFF)
         .collect();
-    if !native && layers.len() > 1 {
+    if !d2r34 && layers.len() > 1 {
         layers.sort_unstable();
         layers.dedup();
         layers.truncate(64);
@@ -173,7 +173,7 @@ pub(crate) fn check_equip_requirements(tables: &ItemTables, item: &Item, childre
     let (mut str_adjust, mut dex_adjust) = (0, 0);
     let mut percent = current(item, STAT_REQ_PERCENT);
     // Combine percentages before truncating the adjustment for each attribute.
-    if wearer.weapon_req_percent != 0 && tables.is_native()
+    if wearer.weapon_req_percent != 0 && tables.uses_d2r34_rules()
         && tables.type_from_code(b"weap").is_some_and(|ty| ty > 0 && tables.is_a(item.class_id, ty))
     {
         percent = percent.wrapping_add(wearer.weapon_req_percent);
@@ -501,7 +501,7 @@ mod tests {
             let mut source = Loot::new(data.clone(), 1);
             source.inventory(0).items.push(item);
             let bytes = source.carried_item_list(0);
-            let records = d2_save::item_save::read_item_list(&bytes, &mut 0, data.item_save.as_ref().unwrap()).unwrap();
+            let records = d2_save::item_save::read_item_list(&bytes, &mut 0, data.item_save.as_deref().unwrap()).unwrap();
             let mut loot = Loot::new(data.clone(), 2);
             loot.inventory(0).class_id = Some(1);
             let mut placed = loot.restore_loaded(0, &records, 0, 1);

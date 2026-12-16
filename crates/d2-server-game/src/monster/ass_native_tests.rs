@@ -213,7 +213,7 @@ fn native_assassin_finishers() {
         ).unwrap();
         let fixture = || {
             let (mut area, _) = ass_area(&[(TIGER, 1), (COBRA, 1)]);
-            area.st.rules.native_d2r = true;
+            area.st.rules.runtime_profile = crate::RuntimeProfile::d2r34_vanilla();
             area.st.rules.states = states.clone();
             area.st.combat.rules = Some(rules.clone());
             area.st.units[0].class = 6;
@@ -223,7 +223,7 @@ fn native_assassin_finishers() {
         equipment_rolls(fixture(), data);
         stacked_effects(fixture());
         let mut unnegotiated = fixture();
-        unnegotiated.st.rules.native_d2r = false;
+        unnegotiated.st.rules.runtime_profile = crate::RuntimeProfile::legacy_114d();
         classic_release(unnegotiated);
         let mut converted = crate::data_source::DataSource::open_d2r(&path).unwrap();
         let (converted_rules, _) = crate::world::generated::installed_combat_rules(&mut converted, 0).unwrap();

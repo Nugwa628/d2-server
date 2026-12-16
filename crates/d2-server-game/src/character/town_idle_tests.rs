@@ -25,7 +25,7 @@ fn town_placement_selects_idle_before_the_first_frame_unless_the_cursor_is_occup
     let key = carried(&mut loot, *b"key ", mode::CURSOR, PAGE_NONE, (0, 0));
     loot.inventory(0).items.push(key);
     let list = loot.carried_item_list(0);
-    let records = d2_save::item_save::read_item_list(&list, &mut 0, loot.data.item_save.as_ref().unwrap()).unwrap();
+    let records = d2_save::item_save::read_item_list(&list, &mut 0, loot.data.item_save.as_deref().unwrap()).unwrap();
     second.items = Some((records, list));
 
     let [observer, owner] = [1, 2].map(|id| Peer { identity: PeerIdentity(id), connection: ConnectionId(u64::from(id)) });

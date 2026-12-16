@@ -1,6 +1,7 @@
 //! The load order: which tables compile, with which columns and record size, and which lookups
 //! exist when each one compiles.
 
+use crate::DataProfile;
 use super::excel::{Field, FieldType, Sheet, compile_fields, compile_sheet};
 use super::fields::*;
 use super::link::{LinkId, NAME_LEN};
@@ -223,10 +224,19 @@ pub fn source_files() -> impl Iterator<Item = String> {
     })
 }
 
+/// Compiles every table for `data_profile`.
+pub fn compile_for_profile(
+    data_profile: DataProfile,
+    source: &mut dyn FnMut(&str) -> Option<Vec<u8>>,
+    strings: &dyn Fn(&[u8]) -> u16,
+) -> CompiledTables {
+    compile(Ctx::for_profile(data_profile, strings), source)
+}
+
 /// Compiles every table. `source` returns the bytes of a file such as `weapons.txt`, or `None`
 /// when it has none; `strings` returns the string id of a key, or 0 when the key is unknown.
 pub fn compile_all(source: &mut dyn FnMut(&str) -> Option<Vec<u8>>, strings: &dyn Fn(&[u8]) -> u16) -> CompiledTables {
-    compile(Ctx::new(strings), source)
+    compile_for_profile(DataProfile::Legacy114d, source, strings)
 }
 
 /// Legacy text overrides must pass the loader's record count checks before later tables can use them.
@@ -251,7 +261,7 @@ fn legacy_row_limit(name: &str) -> Option<usize> {
 /// Compile the native D2R bank. Only top-level text files are requested. Output names
 /// ending in `_ext.bin` hold additional fields indexed by the same row as the main record.
 pub fn compile_native(source: &mut dyn FnMut(&str) -> Option<Vec<u8>>, strings: &dyn Fn(&[u8]) -> u16) -> CompiledTables {
-    compile(Ctx::native(strings), source)
+    compile_for_profile(DataProfile::D2r34Vanilla, source, strings)
 }
 
 fn compile(mut ctx: Ctx<'_>, source: &mut dyn FnMut(&str) -> Option<Vec<u8>>) -> CompiledTables {
@@ -273,12 +283,11 @@ fn run(ctx: &mut Ctx<'_>, source: &mut dyn FnMut(&str) -> Option<Vec<u8>>) -> Re
             Step::Create(ids) => ids.iter().for_each(|&id| ctx.links.create(id)),
             Step::Remove(ids) => ids.iter().for_each(|&id| ctx.links.remove(id)),
             &Step::Table { name, source: file, fields, stride, staging } => {
-                if native_only(name) && !ctx.is_native() {
+                if native_only(name) && !ctx.uses_d2r_schema() {
                     continue;
                 }
-                // Native hirelings carry a string key directly. The other retired tables
-                // have no native records and remain absent even for a raw binary install.
-                if ctx.is_native() && matches!(name, "hiredesc" | "arena" | "chartemplate" | "uniquetitle" | "monitempercent") {
+                // Retired tables have no D2R schema records and remain absent.
+                if ctx.uses_d2r_schema() && matches!(name, "hiredesc" | "arena" | "chartemplate" | "uniquetitle" | "monitempercent") {
                     continue;
                 }
                 ctx.file = format!("{file}.txt");
@@ -293,14 +302,14 @@ fn run(ctx: &mut Ctx<'_>, source: &mut dyn FnMut(&str) -> Option<Vec<u8>>) -> Re
                 let count = u32::try_from(sheet.rows()).map_err(|_| {
                     ctx.error(ErrorKind::TableCapacity { rows: sheet.rows(), stride }, None, None, None)
                 })?;
-                let extension = if ctx.is_native() && !staging { native_fields::extension(name, stride) } else { None };
-                let (fields, stride) = if ctx.is_native() {
+                let extension = if ctx.uses_d2r_schema() && !staging { native_fields::extension(name, stride) } else { None };
+                let (fields, stride) = if ctx.uses_d2r_schema() {
                     native_fields::layout(name, fields, stride)
                 } else {
                     (fields, stride)
                 };
                 let records = match extension {
-                    None if staging && ctx.is_native() => compile_fields(ctx, &sheet, fields, stride, None)?,
+                    None if staging && ctx.uses_d2r_schema() => compile_fields(ctx, &sheet, fields, stride, None)?,
                     Some((_, extra, _)) => compile_fields(ctx, &sheet, fields, stride, Some(extra))?,
                     None => compile_sheet(ctx, &sheet, fields, stride)?,
                 };
@@ -319,7 +328,7 @@ fn run(ctx: &mut Ctx<'_>, source: &mut dyn FnMut(&str) -> Option<Vec<u8>>) -> Re
                     let records = compile_fields(ctx, &sheet, extra, stride, None)?;
                     store_records(ctx, extra_name, count, records);
                 }
-                if ctx.is_native() {
+                if ctx.uses_d2r_schema() {
                     // Fixed-width display names can share a prefix. Link the original keys.
                     let (id, column) = match name {
                         "treasureclassex" => (K::TreasureClasses, "Treasure Class"),
@@ -352,7 +361,7 @@ fn run(ctx: &mut Ctx<'_>, source: &mut dyn FnMut(&str) -> Option<Vec<u8>>) -> Re
                     link.add_code(u32::from_le_bytes(*code)).expect("a fresh code lookup");
                 }
             }
-            Step::Names { .. } | Step::TreasureClassNames | Step::Refuse(_) if ctx.is_native() => continue,
+            Step::Names { .. } | Step::TreasureClassNames | Step::Refuse(_) if ctx.uses_d2r_schema() => continue,
             &Step::Names { link, table, stride, at } => {
                 let names: Vec<Vec<u8>> = rows(ctx, table, stride).map(|row| c_string(&row[at.min(row.len())..])).collect();
                 let link = ctx.links.get_mut(link).expect("created above");

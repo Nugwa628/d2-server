@@ -9,7 +9,7 @@ const ACTOR: UnitId = 2;
 
 fn fixture(row: i16, gap: i32) -> (Area, AiMonster) {
     let mut rules = fixture_rules();
-    rules.native_d2r = true;
+    rules.runtime_profile = crate::RuntimeProfile::d2r34_vanilla();
     let game = Game { clients: vec![client(0, (100 + gap, 100)), client(1, (100, 110))], ..Default::default() };
     let spawn = SpawnSpec { guid: 32, x: 100, y: 100, seed: (17, 666), room: ROOM, class: None, creation_level: None };
     let mut area = Area::new(rules, &game, &[player_spec(0), player_spec(1)], &[spawn]);
@@ -52,9 +52,9 @@ fn six_rows_are_native_only_and_keep_special_overrides() {
     ].into_iter().enumerate() {
         m.stats.ai = 149 + i as i16;
         with_view(&mut area, ACTOR, |h| {
-            h.ctx.st.rules.native_d2r = false;
+            h.ctx.st.rules.runtime_profile = crate::RuntimeProfile::legacy_114d();
             assert_eq!(ai_function_from_table(h, &m, 0).main, "ThinkNone");
-            h.ctx.st.rules.native_d2r = true;
+            h.ctx.st.rules.runtime_profile = crate::RuntimeProfile::d2r34_vanilla();
             let row = ai_function_from_table(h, &m, 0);
             assert_eq!((row.kind, row.main, row.secondary), (TargetKind::Advanced, name, ""));
             assert!(is_ported(row.main));

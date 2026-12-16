@@ -208,7 +208,7 @@ impl Loot {
         }
         // Classic saves encode a body slot on every carried root. Only the
         // equipment mode occupies that slot or applies its equipment bonuses.
-        if item.mode == mode::EQUIPMENT || !self.inventory(client).native {
+        if item.mode == mode::EQUIPMENT || !self.inventory(client).uses_d2r_data() {
             item.body_loc = record.body_loc as u8;
         }
         self.restore_root(client, item, apply)
@@ -233,7 +233,7 @@ impl Loot {
             mode::CONTAINER => {
                 // Check the saved coordinates against the page grid.
                 let grid = inventory.class_id.and_then(|class| inventory.page_grid(tables, class, page));
-                if grid.is_none() && (tables.inventory_grids.is_native() || inventory.class_id.is_some_and(|class| class >= 7)) {
+                if grid.is_none() && (tables.inventory_grids.uses_d2r_layout() || inventory.class_id.is_some_and(|class| class >= 7)) {
                     return false;
                 }
                 if grid.is_some_and(|(w, h)| x < 0 || y < 0 || x > i32::from(w) - size.0 || y > i32::from(h) - size.1) {
@@ -381,7 +381,7 @@ impl Loot {
     fn check_restored_items(&mut self, client: usize, restored: &[RestoredRecord], records: &[SavedItem], saved_list: &[u8], check: RestoreCheck) -> bool {
         let data = std::sync::Arc::clone(&self.data);
         let stream = record_stream(records);
-        let saved = if let Some(tables) = data.item_save.as_ref() {
+        let saved = if let Some(tables) = data.item_save.as_deref() {
             let Some(spans) = record_spans(saved_list, list_count(&stream), tables) else { return false };
             if spans.len() < stream.len() {
                 return false;

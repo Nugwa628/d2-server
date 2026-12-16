@@ -547,7 +547,7 @@ impl Area {
             .and_then(|r| r.summon.pet_types.get(PETTYPE_HIREABLE))
             .map_or(0, |row| i32::from(row.basemax));
         let mut plan = plan_load(tables, self.st.rules.expansion, self.st.rules.difficulty, player_act, max_level, hireable_max, saved)?;
-        if self.st.rules.native_d2r {
+        if self.st.rules.uses_d2r34_rules() {
             plan.pet_name_id = plan.name_id;
         }
         Some(plan)
@@ -725,7 +725,7 @@ impl Area {
             self.with_game_ctx(Some(game), |ctx| {
                 ctx.sync_item_auras(merc_unit, &before);
                 // Equip changes the speed of a walk already in progress without restarting it.
-                if !ctx.st.rules.native_d2r {
+                if !ctx.st.rules.uses_d2r34_rules() {
                     ctx.update_anim_speed(merc_unit);
                 }
             });
@@ -751,7 +751,7 @@ impl Area {
 /// A hireling's equipment changes independently of its owner's. Keep one
 /// callback per event and stat layer while the combined bonus is active.
 fn sync_hireling_item_events(st: &mut State, unit: UnitId, stats: &BTreeMap<u32, i32>) {
-    if !st.rules.native_d2r {
+    if !st.rules.uses_d2r34_rules() {
         return item_events::sync_item_events(st, unit, stats);
     }
 

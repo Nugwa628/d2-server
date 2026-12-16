@@ -86,7 +86,7 @@ fn fixture_rules() -> Rules {
         monster_anims: vec![rec.clone(); 16],
         player_attack: vec![rec; 7],
         states: StateRules { flags: vec![0; 120], stats: vec![StatSend::default(); 360] },
-        native_d2r: false,
+        runtime_profile: crate::RuntimeProfile::legacy_114d(),
         cold_divisor: 2,
     }
 }

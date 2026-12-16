@@ -433,14 +433,17 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    if let Err(error) = apply_runtime_profile(overrides, mods_dir.as_deref(), active_mods.as_ref(), &mut remaining) {
-        eprintln!("{error}");
-        return if is_control { ExitCode::from(2) } else { ExitCode::FAILURE };
-    }
+    let runtime_profile = match apply_runtime_profile(overrides, mods_dir.as_deref(), active_mods.as_ref(), &mut remaining) {
+        Ok(profile) => profile,
+        Err(error) => {
+            eprintln!("{error}");
+            return if is_control { ExitCode::from(2) } else { ExitCode::FAILURE };
+        }
+    };
     if remaining.first().is_some_and(|mode| mode == "serve-control") {
-        return serve_control(remaining.into_iter().skip(1));
+        return serve_control(remaining.into_iter().skip(1), runtime_profile);
     }
-    match run(remaining.into_iter()) {
+    match run(remaining.into_iter(), runtime_profile) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("{error}");
@@ -449,7 +452,7 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(mut args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Error>> {
+fn run(mut args: impl Iterator<Item = OsString>, runtime_profile: RuntimeProfile) -> Result<(), Box<dyn Error>> {
     let mode = args.next();
     if mode
         .as_deref()
@@ -846,10 +849,10 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Error>> {
             print!("{}", report.to_text());
         }
         Some(mode @ ("serve-counter" | "serve-character")) => serve_application(mode, args)?,
-        Some("create-realm-character") => realm_character::run(args, realm_character::Action::Create)?,
-        Some("inspect-realm-character") => realm_character::run(args, realm_character::Action::Inspect)?,
-        Some("serve-realm") => serve_realm(args)?,
-        Some("serve-tcpip") => serve_tcpip(args)?,
+        Some("create-realm-character") => realm_character::run(args, realm_character::Action::Create, runtime_profile)?,
+        Some("inspect-realm-character") => realm_character::run(args, realm_character::Action::Inspect, runtime_profile)?,
+        Some("serve-realm") => serve_realm(args, runtime_profile)?,
+        Some("serve-tcpip") => serve_tcpip(args, runtime_profile)?,
         Some("-h" | "--help") => println!("{USAGE}"),
         _ => return Err(USAGE.into()),
     }
@@ -1230,8 +1233,21 @@ mod stop_signals {
     }
 }
 
-fn serve_tcpip(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Error>> {
+fn apply_tcpip_runtime_profile(mut config: tcpip::Config, runtime_profile: RuntimeProfile) -> tcpip::Config {
+    config.runtime_profile = runtime_profile;
+    config.data_root = config.data_root.with_data_profile(runtime_profile.data_profile);
+    config
+}
+
+fn apply_realm_runtime_profile(mut config: realm::Config, runtime_profile: RuntimeProfile) -> realm::Config {
+    config.runtime_profile = runtime_profile;
+    config.data_root = config.data_root.with_data_profile(runtime_profile.data_profile);
+    config
+}
+
+fn serve_tcpip(args: impl Iterator<Item = OsString>, runtime_profile: RuntimeProfile) -> Result<(), Box<dyn Error>> {
     let (config, exit_on_input_end, shared_stash) = parse_tcpip_config(args)?;
+    let config = apply_tcpip_runtime_profile(config, runtime_profile);
     let stop = d2_server::host::StopHandle::default();
     install_stop_handlers(&stop)?;
     if exit_on_input_end {
@@ -1247,7 +1263,7 @@ fn serve_tcpip(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Error
     Ok(())
 }
 
-fn serve_control(args: impl Iterator<Item = OsString>) -> ExitCode {
+fn serve_control(args: impl Iterator<Item = OsString>, runtime_profile: RuntimeProfile) -> ExitCode {
     use d2_server::control;
     let (data_root, debug_commands, shared_stash) = match parse_control_config(args) {
         Ok(config) => config,
@@ -1256,6 +1272,7 @@ fn serve_control(args: impl Iterator<Item = OsString>) -> ExitCode {
             return ExitCode::from(control::EXIT_USAGE);
         }
     };
+    let data_root = data_root.with_data_profile(runtime_profile.data_profile);
     d2_server::frame_pacing::raise_priority();
     let started = (|| -> Result<_, Box<dyn Error>> {
         let interrupt = d2_server::host::StopHandle::default();
@@ -1271,6 +1288,7 @@ fn serve_control(args: impl Iterator<Item = OsString>) -> ExitCode {
     };
     let control = control::Control {
         data_root,
+        runtime_profile,
         server: env!("D2_SERVER_REVISION").to_owned(),
         debug_commands,
     };
@@ -1588,8 +1606,11 @@ fn parse_tcpip_config(
         None => None,
     };
     let shared_stash = data.shared_stash;
+    let data_root = data.resolve(false)?;
+    let runtime_profile = RuntimeProfile::from_data_profile(data_root.data_profile());
     let config = tcpip::Config {
-        data_root: data.resolve(false)?,
+        data_root,
+        runtime_profile,
         listen: listen.ok_or("serve-tcpip requires -ip ADDR[:PORT]")?,
         seats,
         game_seed,
@@ -1598,8 +1619,9 @@ fn parse_tcpip_config(
     Ok((config, exit_on_input_end, shared_stash))
 }
 
-fn serve_realm(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Error>> {
+fn serve_realm(args: impl Iterator<Item = OsString>, runtime_profile: RuntimeProfile) -> Result<(), Box<dyn Error>> {
     let (config, shared_stash) = parse_realm_options(args)?;
+    let config = apply_realm_runtime_profile(config, runtime_profile);
     if shared_stash {
         realm::serve_with_stash(config, true)?;
     } else {
@@ -1771,8 +1793,10 @@ fn parse_realm_options(
         }
         DataRoot::legacy(data_dir?).with_mod_dir(mod_dir)
     };
+    let runtime_profile = RuntimeProfile::from_data_profile(data_root.data_profile());
     let config = realm::Config {
         data_root,
+        runtime_profile,
         store_addr: store_addr.ok_or("serve-realm requires --store ADDR")?,
         listen,
         advertised,
@@ -2494,7 +2518,7 @@ mod tests {
             .into_iter()
             .map(OsString::from);
         assert_eq!(
-            super::serve_realm(args).unwrap_err().to_string(),
+            super::serve_realm(args, super::RuntimeProfile::legacy_114d()).unwrap_err().to_string(),
             r#"invalid serve-realm option "--prepared-event-accounts""#,
         );
 
@@ -2799,7 +2823,7 @@ mod tests {
         );
         let args = [flag, "template.d2s"].into_iter().map(OsString::from);
         assert_eq!(
-            super::serve_realm(args).unwrap_err().to_string(),
+            super::serve_realm(args, super::RuntimeProfile::legacy_114d()).unwrap_err().to_string(),
             r#"invalid serve-realm option "--initialize-fresh""#,
         );
 
@@ -3095,7 +3119,7 @@ mod tests {
             .into_iter()
             .map(OsString::from);
         assert_eq!(
-            super::serve_realm(args).unwrap_err().to_string(),
+            super::serve_realm(args, super::RuntimeProfile::legacy_114d()).unwrap_err().to_string(),
             r#"invalid serve-realm option "--prepared-act-transition""#,
         );
 
@@ -3187,7 +3211,7 @@ mod tests {
         );
         let args = [flag, "1"].into_iter().map(OsString::from);
         assert_eq!(
-            super::serve_realm(args).unwrap_err().to_string(),
+            super::serve_realm(args, super::RuntimeProfile::legacy_114d()).unwrap_err().to_string(),
             r#"invalid serve-realm option "--prepared-resident-interaction""#,
         );
 
@@ -3258,7 +3282,7 @@ mod tests {
         );
         let args = [flag, "3", "2"].into_iter().map(OsString::from);
         assert_eq!(
-            super::serve_realm(args).unwrap_err().to_string(),
+            super::serve_realm(args, super::RuntimeProfile::legacy_114d()).unwrap_err().to_string(),
             r#"invalid serve-realm option "--prepared-resident-prompt""#,
         );
 
@@ -3370,7 +3394,7 @@ mod tests {
             .into_iter()
             .map(OsString::from);
         assert_eq!(
-            super::serve_realm(args).unwrap_err().to_string(),
+            super::serve_realm(args, super::RuntimeProfile::legacy_114d()).unwrap_err().to_string(),
             r#"invalid serve-realm option "--prepared-waypoint""#,
         );
 
@@ -3463,7 +3487,7 @@ mod tests {
         );
         let args = [flag, "--store"].into_iter().map(OsString::from);
         assert_eq!(
-            super::serve_realm(args).unwrap_err().to_string(),
+            super::serve_realm(args, super::RuntimeProfile::legacy_114d()).unwrap_err().to_string(),
             r#"invalid serve-realm option "--prepared-owner-life-from-save""#,
         );
         assert_error(mode, &[flag, "true"], r#"missing value for "true""#);
@@ -3627,7 +3651,7 @@ mod tests {
         // These calls fail before loading archives or binding a listener.
         let reject = |options: &[&str], expected: &str| {
             assert_eq!(
-                super::serve_realm(realm_args(options))
+                super::serve_realm(realm_args(options), super::RuntimeProfile::legacy_114d())
                     .unwrap_err()
                     .to_string(),
                 expected,

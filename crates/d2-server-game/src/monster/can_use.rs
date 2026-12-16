@@ -74,7 +74,7 @@ impl Ctx<'_> {
             return CANUSE_PASSIVE;
         }
         if self.weapon_check(unit, skill_id) == Some(false)
-            || self.st.rules.native_d2r && skill_warlock_weapon::handles(skill_id, row.srvdofunc)
+            || self.st.rules.uses_d2r34_rules() && skill_warlock_weapon::handles(skill_id, row.srvdofunc)
                 && !self.has_warlock_weapon(unit, skill_id, &row)
         {
             return CANUSE_WEAPON;
@@ -146,10 +146,11 @@ impl Ctx<'_> {
         if self.u(unit).kind != UNIT_PLAYER {
             return true;
         }
-        if row.native && self.u(unit).stat(layer(skill_id, STAT_SKILL_COOLDOWN)) > 0 {
+        let per_skill_cooldown = self.st.rules.uses_d2r34_rules() && row.uses_d2r_schema();
+        if per_skill_cooldown && self.u(unit).stat(layer(skill_id, STAT_SKILL_COOLDOWN)) > 0 {
             return false;
         }
-        let offset = if row.native { row.global_delay } else { row.delay };
+        let offset = if per_skill_cooldown { row.global_delay } else { row.delay };
         !self.u(unit).state(STATE_SKILLDELAY) || offset == -1 || self.skill_calc_value(unit, offset, skill_id, level) <= 0
     }
 

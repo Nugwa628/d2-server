@@ -100,7 +100,8 @@ fn rework_armor(quest: u8, destination: u8, rate: i32) -> LiveWorld {
 fn native_larzuk_and_anya_leave_unidentified_armor_on_cursor_until_identified() {
     for (quest, effect) in [(real::SIEGE, flag::SOCKETED), (real::BETRAYAL, flag::PLAYERNAME)] {
         let (mut world, peer, npc_id, item_id) = armor_on_cursor(quest, mode::CONTAINER, 20);
-        world.area.st.rules.native_d2r = true;
+        world.area.st.rules.runtime_profile = crate::RuntimeProfile::d2r34_vanilla();
+        world.area.st.rules.runtime_profile = crate::RuntimeProfile::d2r34_vanilla();
         let request = ClientMessage::NpcTrade(c2s::NpcTrade { action: 0, npc_id, item_id }).encode();
         let inventory = world.area.st.loot.as_mut().unwrap().inventory(0);
         let hand = inventory.hand_item().unwrap();

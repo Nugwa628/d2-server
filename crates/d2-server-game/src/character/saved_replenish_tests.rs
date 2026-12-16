@@ -38,7 +38,7 @@ fn player_and_body_stacks_start_at_admission_before_the_first_tick() {
     item.place_on_body(body::RIGHT_ARM);
     saved.inventory(0).items.push(item);
     let list = saved.carried_item_list(0);
-    let records = d2_save::item_save::read_item_list(&list, &mut 0, saved.data.item_save.as_ref().unwrap()).unwrap();
+    let records = d2_save::item_save::read_item_list(&list, &mut 0, saved.data.item_save.as_deref().unwrap()).unwrap();
     hero.items = Some((records, list));
     hero.corpse = Some(hero.items.clone());
 
@@ -75,7 +75,7 @@ fn saved_hireling_and_iron_golem_repair_silently_before_leave() {
     hero.hireling = Some(SavedHireling { seed: 0x1234, name_index: 3, hireling_id: 1, experience: 100_000, dead: false });
     let mut world = LiveWorld::create(&crate::data_source::DataRoot::legacy(&data), &hero, 1).unwrap();
     let tables = world.area.st.loot.as_ref().unwrap().data.clone();
-    let read = |list: &[u8]| read_item_list(list, &mut 0, tables.item_save.as_ref().unwrap()).unwrap();
+    let read = |list: &[u8]| read_item_list(list, &mut 0, tables.item_save.as_deref().unwrap()).unwrap();
     let mut saved = Loot::new(tables.clone(), 1);
     let mut gear = |code, loc, durability| {
         let mut item = carried(&mut saved, code, mode::CONTAINER, PAGE_INVENTORY, (0, 0));

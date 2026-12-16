@@ -421,7 +421,7 @@ impl LiveWorld {
         let Some(item) = hand.filter(|item| item.guid == item_guid) else { return true };
         // Native socketing and personalization silently ignore unidentified items.
         // The usual refusal path would drop the cursor item.
-        if self.area.st.rules.native_d2r && matches!(npc.class, CLASS_LARZUK | CLASS_ANYA) && item.flags & flag::IDENTIFIED == 0 {
+        if self.area.st.rules.uses_d2r34_rules() && matches!(npc.class, CLASS_LARZUK | CLASS_ANYA) && item.flags & flag::IDENTIFIED == 0 {
             return true;
         }
         let Some(who) = self.npc_who(index) else { return true };

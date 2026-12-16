@@ -81,7 +81,7 @@ fn nova_item_effect_override_centers_the_ring_on_the_struck_target() {
             assert_eq!((row.srvdofunc, row.item_effect), (22, 36));
             for from_target in [false, true] {
                 let (mut area, target) = caster_area(&[]);
-                area.st.rules.native_d2r = native;
+                area.st.rules.runtime_profile = crate::RuntimeProfile::from_native_flag(native);
                 area.st.combat.rules = Some(rules.clone());
                 let caster = area.st.units[0].pos;
                 let struck = area.st.units[target as usize].pos;

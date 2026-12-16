@@ -129,7 +129,7 @@ pub(crate) struct Item {
     pub(crate) unported: Vec<&'static str>,
     /// Socket fillers in insertion order.
     pub(crate) socketed: Vec<Item>,
-    /// The saved native record and its live projection follow this unit through copies and transfers.
+    /// The D2R save-format origin (a `DataProfile` property) follows this unit through copies and transfers.
     pub(crate) native: Option<std::sync::Arc<super::native::Origin>>,
     /// Name, ear level and realm data.
     pub(crate) named: Named,

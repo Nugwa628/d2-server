@@ -14,7 +14,7 @@ const ENEMY: UnitId = 1;
 fn fixture(combat: &CombatRules) -> Area {
     let game = LiveGame { difficulty: 0, expansion: true, multiplayer: true };
     let rules = combat.summon.classes.as_ref().unwrap().rules(5, game).unwrap();
-    assert!(rules.native_d2r);
+    assert!(rules.uses_d2r_data());
     let mut client = placed_archer();
     client.class = 7;
     client.level = 40;
@@ -122,7 +122,7 @@ fn generic_pet_orders(combat: &CombatRules) {
         assert!(ctx.st.teleported.contains(&pet));
         assert!(skill_sor::distance_to_xy(ctx.u(pet).pos, ctx.u(OWNER).pos) < 10);
         // Reattach against the classic table, which still ends at ordinal 147.
-        ctx.st.rules.native_d2r = false;
+        ctx.st.rules.runtime_profile = crate::RuntimeProfile::legacy_114d();
         ctx.attach_ai(pet, 0);
         assert_eq!(ctx.u(pet).ai.as_ref().unwrap().ai.function, Some("ThinkNone"));
     });
@@ -259,10 +259,10 @@ fn defiler_links(mut area: Area) {
         assert_eq!((ctx.u(pet).mode, ctx.st.combat.current_skill[&pet]), (mode::SKILL1, 405));
         assert!(ctx.u(pet).state(213));
         assert!(!ctx.u(ENEMY).state(210));
-        ctx.st.rules.native_d2r = false;
+        ctx.st.rules.runtime_profile = crate::RuntimeProfile::legacy_114d();
         assert!(!ctx.srv_start_skill(pet, 405));
         assert!(!ctx.dispatch_srvdofunc(pet, 405, 1, 162));
-        ctx.st.rules.native_d2r = true;
+        ctx.st.rules.runtime_profile = crate::RuntimeProfile::d2r34_vanilla();
         ctx.mon_process_skill_cast(pet);
         assert!(ctx.u(pet).state(213));
         assert_eq!([ENEMY, second, third, OWNER].map(|id| ctx.u(id).state(210)), [true, true, false, false]);
@@ -414,10 +414,10 @@ fn consume_refresh(mut area: Area) {
         let mut previous = None;
         for (skill, expected) in [(373, [(25, 21), (136, 6)]), (376, [(329, 10), (333, 5)]), (377, [(357, 10), (358, 5)])] {
             let pet = summon(ctx, skill, 103);
-            ctx.st.rules.native_d2r = false;
+            ctx.st.rules.runtime_profile = crate::RuntimeProfile::legacy_114d();
             ctx.um(OWNER).target = Some(pet);
             assert!(!ctx.dispatch_srvdofunc(OWNER, 381, 1, 159));
-            ctx.st.rules.native_d2r = true;
+            ctx.st.rules.runtime_profile = crate::RuntimeProfile::d2r34_vanilla();
             targets.push(ctx.u(pet).guid);
             assert!(cast(ctx, 381, Some(pet)));
             assert!(ctx.mode_zero_death(pet));

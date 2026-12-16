@@ -207,11 +207,11 @@ fn installed_warlock_sigils_and_abyss() {
             area.st.units[0].set(cstat::MANA, 0);
             assert!(!area.with_ctx(|ctx| ctx.srv_start_skill(0, skill)));
             area.st.units[0].set(cstat::MANA, 100 << 8);
-            area.st.rules.native_d2r = false;
+            area.st.rules.runtime_profile = crate::RuntimeProfile::legacy_114d();
             area.with_ctx(|ctx| ctx.spawn_missile_function(0, skill));
             assert!(area.st.combat.flights.is_empty());
             assert_eq!(area.st.units[0].stat(cstat::MANA), 100 << 8);
-            area.st.rules.native_d2r = true;
+            area.st.rules.runtime_profile = crate::RuntimeProfile::d2r34_vanilla();
         }
         variants(&combat);
         pulses(&combat);

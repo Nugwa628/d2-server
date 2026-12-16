@@ -21,6 +21,7 @@ use crate::seed::streams::{GameRng, HostClock};
 mod native_treasure_tests;
 
 /// The immutable tables of the loot path, shared between games.
+#[derive(Clone)]
 pub(crate) struct LootData {
     pub(crate) tables: ItemTables,
     pub(crate) tcs: TreasureClasses,
@@ -39,7 +40,7 @@ pub(crate) struct LootData {
     /// Optional `expfield.d2` path data for drop searches.
     pub(crate) field: Option<ExpField>,
     /// Save decoder used to reconstruct trade copies.
-    pub(crate) item_save: Option<d2_save::item_save::ItemSaveTables>,
+    pub(crate) item_save: Option<Arc<d2_save::item_save::ItemSaveTables>>,
 }
 
 impl LootData {
@@ -50,6 +51,12 @@ impl LootData {
 
     fn with_treasure_classes(tables: ItemTables, tcs: TreasureClasses) -> Self {
         Self { tables, tcs, items_code: Vec::new(), states_count: 0, charstats: Vec::new(), state_groups: Vec::new(), skill_rules: Vec::new(), cube_recipes: Vec::new(), field: None, item_save: None }
+    }
+
+    /// The tables run with `profile`'s mechanics; the host resolves it once before sharing the data.
+    pub(crate) fn with_runtime_profile(mut self, profile: crate::RuntimeProfile) -> Self {
+        self.tables.set_runtime_profile(profile);
+        self
     }
 
     /// The movement columns of class `class_id` (`crate::item::walk::ClassMovement`).
@@ -67,6 +74,7 @@ impl LootData {
 
     pub(crate) fn load_with_strings(archives: &mut DataSource, strings: &StringIds) -> std::io::Result<Self> {
         let native = archives.is_native_d2r();
+        let data_profile = archives.data_profile();
         let roster = crate::player_classes::PlayerClasses::for_source(archives);
         let mut read = |member: &str| -> std::io::Result<Vec<u8>> {
             archives
@@ -121,6 +129,7 @@ impl LootData {
             skills: &skills,
         }, roster)?;
         let mut tables = tables;
+        tables.set_runtime_profile(crate::RuntimeProfile::from_data_profile(data_profile));
         tables.runes = super::runeword::parse_runes(&read(super::runeword::RUNES_MEMBER)?, strings)?;
         if native {
             tables.load_native_items(&read(crate::properties::PROPERTY_GROUPS_MEMBER)?)?;
@@ -154,7 +163,7 @@ impl LootData {
             Some(member) => Some(ExpField::parse(&member.bytes)?),
             None => None,
         };
-        data.item_save = Some(crate::character::read_item_save_tables(archives)?);
+        data.item_save = Some(Arc::new(crate::character::read_item_save_tables(archives)?));
         Ok(data)
     }
 }
@@ -250,6 +259,8 @@ pub(crate) struct Loot {
     pub(crate) linked: Vec<u32>,
     /// First room update link of each fresh drop this frame, keyed by item GUID.
     treasure_links: std::collections::BTreeMap<u32, TreasureLink>,
+    /// Explicit profile of the game's players; `None` derives each inventory's rules from its `native` flag.
+    pub(crate) runtime_profile: Option<crate::RuntimeProfile>,
 }
 
 /// The link stamp orders drops with other area units. An explicit mark places a drop
@@ -358,6 +369,7 @@ impl Loot {
             stamps: Vec::new(),
             linked: Vec::new(),
             treasure_links: Default::default(),
+            runtime_profile: None,
         }
     }
 

@@ -329,7 +329,7 @@ impl Ctx<'_> {
 
     /// Start the skill delay.
     fn apply_skill_delay(&mut self, unit: UnitId, skill_id: i32, level: i32, row: &SkillRow) {
-        if row.native {
+        if self.uses_d2r34_skill(row) {
             return self.start_native_delays(unit, skill_id, level, row);
         }
         let delay = self.skill_calc_value(unit, row.delay, skill_id, level);
@@ -483,7 +483,7 @@ impl Ctx<'_> {
         self.st.combat.do_done.insert(player);
         // A unit cast retains the path point. If the target leaves during the
         // animation, use that point even when the last ground cast aimed elsewhere.
-        let aim = if self.st.rules.native_d2r || self.u(player).kind != UNIT_PLAYER || self.u(player).target.is_none() {
+        let aim = if self.st.rules.uses_d2r34_rules() || self.u(player).kind != UNIT_PLAYER || self.u(player).target.is_none() {
             self.target_or_cursor(player)
         } else if let Some(target) = self.get_target_ex(player) {
             self.u(target).pos
@@ -535,7 +535,7 @@ impl Ctx<'_> {
             let summon_level = self.skill_calc_value(owner, calc, skill_id, level);
             if summon_level <= 0 {
                 // MonStats preloads all four attacks. The summon formulas unlock them one at a time.
-                if self.st.rules.native_d2r && skill_id == skill_demons::GOATMAN {
+                if self.st.rules.uses_d2r34_rules() && skill_id == skill_demons::GOATMAN {
                     if let Some(levels) = self.st.combat.skill_levels.get_mut(&pet) {
                         levels.remove(&summon_skill);
                     }

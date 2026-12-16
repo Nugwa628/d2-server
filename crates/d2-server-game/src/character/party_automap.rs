@@ -686,7 +686,7 @@ mod tests {
             list.extend(serialize_item_save(&data.tables, item).unwrap());
         }
         list.extend_from_slice(b"JM\0\0");
-        let saved = read_validated_player_items(&list, 0, data.item_save.as_ref().unwrap()).unwrap();
+        let saved = read_validated_player_items(&list, 0, data.item_save.as_deref().unwrap()).unwrap();
         if life_source(&saved) != LifeSource::Equipment {
             return None;
         }

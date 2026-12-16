@@ -19,7 +19,7 @@ const NEST_MASK: u16 = COLLIDE_MONSTER | COLLIDE_UNIT_RELATED;
 fn field(combat: &CombatRules, class: i32) -> Area {
     let game = LiveGame { difficulty: 2, expansion: true, multiplayer: true };
     let rules = combat.summon.classes.as_ref().unwrap().rules(class, game).unwrap();
-    assert!(rules.native_d2r);
+    assert!(rules.uses_d2r_data());
     let mut client = placed_archer();
     client.room = Some(0);
     let game = Game { clients: vec![client], ..Default::default() };
@@ -250,7 +250,7 @@ fn colossal_dispatch_requires_native_rules_and_rows() {
         }
         let combat = CombatRules { skills: rows.into(), ..Default::default() };
         let mut area = miasma::field(&combat, &[]);
-        area.st.rules.native_d2r = native_d2r;
+        area.st.rules.runtime_profile = crate::RuntimeProfile::from_native_flag(native_d2r);
         area.with_ctx(|ctx| {
             let seed = ctx.u(0).seed.clone();
             for (skill, func) in (6..=9).zip(168..=171) {

@@ -192,11 +192,11 @@ impl Ctx<'_> {
     /// These attacks validate the selected unit when the mode starts. Charge
     /// and Zeal then keep their own target identities across movement or hits.
     pub(in crate::monster::live) fn classic_paladin_melee(&self, skill: i32) -> bool {
-        !self.st.rules.native_d2r && matches!(skill, 96 | 97 | 106 | 107 | 111 | 116)
+        !self.st.rules.uses_d2r34_rules() && matches!(skill, 96 | 97 | 106 | 107 | 111 | 116)
     }
 
     fn pal_release_target(&mut self, unit: UnitId) -> Option<UnitId> {
-        if !self.st.rules.native_d2r && self.u(unit).kind == UNIT_PLAYER {
+        if !self.st.rules.uses_d2r34_rules() && self.u(unit).kind == UNIT_PLAYER {
             self.get_target_ex(unit)
         } else {
             self.u(unit).target
@@ -428,7 +428,7 @@ impl Ctx<'_> {
         }
         // Drop a vanished path target before a replan. The stored identity
         // still determines where the replacement search starts at path end.
-        if !self.st.rules.native_d2r {
+        if !self.st.rules.uses_d2r34_rules() {
             let _ = self.get_target_ex(player);
         }
         let moving = with_dynamic_path(self.st, player, |path, env| path.advance_unit_along_path(env, 0x400));
@@ -1073,7 +1073,7 @@ impl Ctx<'_> {
         let Some(target) = target else { return 1 };
         let owner = flight.owner;
         let (skill_id, level) = (flight.skill, flight.level);
-        let native = self.st.rules.native_d2r && row.native;
+        let native = self.st.rules.uses_d2r34_rules() && row.uses_d2r_schema();
         if row.hit_par1 != 0 && (!native || registered_actor(self.st, owner).is_some())
             && (self.skill_target_alignment(owner, target, skill_id) || self.can_use_skill_on_target(owner, target, skill_id))
         {
@@ -1174,7 +1174,7 @@ impl Ctx<'_> {
     /// Native targeting follows the direct AI owner of a pet, including a
     /// non-hireling summon. A removed player's retained slot is not a party member.
     fn healing_pet_owner(&self, unit: UnitId) -> Option<UnitId> {
-        if self.st.rules.native_d2r {
+        if self.st.rules.uses_d2r34_rules() {
             let owner = self.ai_owner(unit)?;
             return registered_actor(self.st, owner).filter(|u| u.kind == UNIT_PLAYER).map(|u| u.id);
         }
@@ -1242,7 +1242,7 @@ impl Ctx<'_> {
     /// Classic hammers reroll their selected component even against ordinary targets.
     /// Both creature bonuses use that same roll.
     pub(super) fn elemental_bonus_vs_undead_demon(&mut self, flight: &mut Flight, row: &MissileRow, target: UnitId, damage: &mut Damage) {
-        if !self.st.rules.native_d2r && !row.native {
+        if !self.st.rules.uses_d2r34_rules() {
             self.roll_missile_component(flight, row, Some(target), damage);
         }
         let value = element_value(damage, row.etype);

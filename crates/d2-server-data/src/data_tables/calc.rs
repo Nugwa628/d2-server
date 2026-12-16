@@ -232,9 +232,8 @@ impl Compiler<'_> {
                 after += 1;
             }
             if self.byte(after) == b'(' {
-                // Native missile formulas can explicitly request the source's
-                // skill. The missile VM's skill callback already uses its owner.
-                if self.kind == CalcKind::Missiles && self.links.is_native() && name.eq_ignore_ascii_case(b"sksrc") {
+                // D2R schema missile formulas can call sksrc; the VM callback uses its owner.
+                if self.kind == CalcKind::Missiles && self.links.uses_d2r_schema() && name.eq_ignore_ascii_case(b"sksrc") {
                     return Some((Token::Function(3), after + 1));
                 }
                 let function = self.kind.function(&name);

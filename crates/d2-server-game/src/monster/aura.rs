@@ -275,7 +275,7 @@ impl Ctx<'_> {
                 None => {
                     let mut list = StatList::new(0, 0, kind, guid);
                     // The initial placeholder has no effect to unwind.
-                    if !self.st.rules.native_d2r {
+                    if !self.st.rules.uses_d2r34_rules() {
                         list.expire = Expire::NoCallback;
                     }
                     list
@@ -302,7 +302,7 @@ impl Ctx<'_> {
             if row.aura() && row.aurastate >= 0 {
                 let state = row.aurastate as u32;
                 if let Some(index) = self.u(unit).states.by_state(state) {
-                    if self.st.rules.native_d2r {
+                    if self.st.rules.uses_d2r34_rules() {
                         self.um(unit).states.lists.remove(index);
                         self.reconcile_state_vitals(unit);
                     } else {
@@ -402,7 +402,7 @@ impl Ctx<'_> {
     pub(crate) fn clamp_resist_penalty(&self, unit: UnitId, stat: i32, value: i32) -> i32 {
         let u = self.u(unit);
         if RESISTS.contains(&stat) && value <= 0 && u.kind != UNIT_PLAYER && !self.is_hireling(unit) {
-            let resist = if self.st.rules.native_d2r {
+            let resist = if self.st.rules.uses_d2r34_rules() {
                 // Refreshes and overlapping curses use the same immunity threshold.
                 u.states.resistance_before_penalties(stat as u32, u.stat(stat as u32))
             } else {
@@ -670,7 +670,7 @@ impl Ctx<'_> {
         if flags & 0x20000 != 0 && !HitHost::in_melee_range(self, unit, target, 0) {
             return false;
         }
-        if self.st.rules.native_d2r && flags & 0x100000 != 0 {
+        if self.st.rules.uses_d2r34_rules() && flags & 0x100000 != 0 {
             let extra = if self.u(unit).kind == UNIT_MONSTER { 3 } else { 1 };
             if !HitHost::in_melee_range(self, unit, target, extra) {
                 return false;

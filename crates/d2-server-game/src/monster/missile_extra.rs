@@ -230,7 +230,7 @@ impl Ctx<'_> {
         if func <= 0 {
             return;
         }
-        if func == 163 && self.st.rules.native_d2r && flight.skill == skill_fire::APOCALYPSE {
+        if func == 163 && self.st.rules.uses_d2r34_rules() && flight.skill == skill_fire::APOCALYPSE {
             self.apocalypse_impact(flight);
             return;
         }

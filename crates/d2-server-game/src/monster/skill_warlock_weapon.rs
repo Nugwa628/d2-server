@@ -88,7 +88,7 @@ fn scale_hit(hit: &mut Damage, percent: i32) {
 
 impl Ctx<'_> {
     pub(in crate::monster::live) fn warlock_melee_skill(&self, skill: i32) -> bool {
-        self.st.rules.native_d2r && matches!(skill, CLEAVE | MIRROR) && sequence(skill, &self.skill_row(skill))
+        self.st.rules.uses_d2r34_rules() && matches!(skill, CLEAVE | MIRROR) && sequence(skill, &self.skill_row(skill))
     }
 
     pub(super) fn has_warlock_weapon(&self, player: UnitId, skill: i32, row: &SkillRow) -> bool {

@@ -23,7 +23,7 @@ enum Attack {
 impl Ctx<'_> {
     fn active_demon(&self, pet: UnitId, class: i32) -> bool {
         let u = self.u(pet);
-        if !self.st.rules.native_d2r || u.kind != UNIT_MONSTER || u.class_id != class || u.room.is_none()
+        if !self.st.rules.uses_d2r34_rules() || u.kind != UNIT_MONSTER || u.class_id != class || u.room.is_none()
             || u.stat(stat::HITPOINTS) <= 0 || self.mode_zero_death(pet) || self.unit_in_town(pet)
         {
             return false;
@@ -47,7 +47,7 @@ impl Ctx<'_> {
     /// Recheck ownership, rank and enemies at the marker. Death, dismissal and
     /// changes of allegiance can all happen after the AI has selected a skill.
     fn pet_action(&mut self, pet: UnitId, target: UnitId, skill: i32, level: i32, row: &SkillRow) -> Option<Attack> {
-        if !row.native || level <= 0 || !self.pet_enemy(target) {
+        if !self.uses_d2r34_skill(row) || level <= 0 || !self.pet_enemy(target) {
             return None;
         }
         match (skill, row.srvstfunc, row.srvdofunc) {
@@ -138,7 +138,7 @@ impl Ctx<'_> {
     /// the Defiler was dismissed before their own timers ran.
     pub(in crate::monster::live) fn expire_health_link(&mut self, pet: UnitId, state: u32) {
         let row = self.skill_row(HEALTH_LINK);
-        if !row.native || state != row.aurastate as u32 || self.u(pet).kind != UNIT_MONSTER {
+        if !self.uses_d2r34_skill(&row) || state != row.aurastate as u32 || self.u(pet).kind != UNIT_MONSTER {
             return;
         }
         for id in self.owned_links(pet, &row) {

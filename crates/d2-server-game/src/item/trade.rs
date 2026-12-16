@@ -242,7 +242,7 @@ impl Loot {
     /// Save carried items for trade rollback.
     pub(crate) fn backup_trade_items(&mut self, client: usize) {
         let inventory = self.inventory(client);
-        if inventory.native {
+        if inventory.uses_d2r_data() {
             inventory.trade.native_backup = Some(super::native::ordered(&inventory.items, inventory.primary_weapon));
             return;
         }
@@ -292,7 +292,7 @@ impl Loot {
     fn restore_classic_trade_items(&mut self, client: usize, owner: u32) {
         let Some(buffer) = self.inventory(client).trade.backup.clone() else { return };
         let data = std::sync::Arc::clone(&self.data);
-        let Some(save_tables) = data.item_save.as_ref() else {
+        let Some(save_tables) = data.item_save.as_deref() else {
             self.unported.push((0, "TradeRestoreInventoryFromBackup without the save-form item tables"));
             return;
         };
@@ -342,7 +342,7 @@ impl Loot {
         let item = owner.items[index].clone();
         // The mirror uses the pre-clone flags. The owner's pending placement sees
         // the marker, which survives withdrawal. Native transfers retain their save flags.
-        if !owner.native {
+        if !owner.uses_d2r_data() {
             owner.items[index].flags |= FLAG_MAGICAL;
         }
         let mut clone = self.clone_item(&item);
@@ -422,8 +422,8 @@ impl Loot {
     /// placement runs out of space. Reset outgoing book and scroll skills before removing both
     /// trade grids with direct 0x9D action 5 messages.
     pub(crate) fn move_trade_offer(&mut self, src: usize, dst: usize, player_guid: u32, receiver_guid: u32) -> bool {
-        let native = self.inventory(src).native;
-        if native != self.inventory(dst).native {
+        let d2r_data = self.inventory(src).uses_d2r_data();
+        if d2r_data != self.inventory(dst).uses_d2r_data() {
             return false;
         }
         let data = std::sync::Arc::clone(&self.data);

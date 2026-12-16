@@ -101,7 +101,7 @@ pub(crate) fn hand_off(population: &MoorPopulation<'_>, archives: &mut DataSourc
 
 /// The installed tables the live rules read.
 pub(crate) struct ClassTables {
-    native_d2r: bool,
+    data_profile: crate::DataProfile,
     monstats: Vec<u8>,
     native_flags: Option<Vec<NativeMonFlags>>,
     monstats2: Vec<u8>,
@@ -119,6 +119,7 @@ pub(crate) struct ClassTables {
 impl ClassTables {
     pub(crate) fn read(archives: &mut DataSource) -> io::Result<Self> {
         let native_d2r = archives.is_native_d2r();
+        let data_profile = archives.data_profile();
         let monprops = MonProps::read(archives)?;
         let equipment = MonEquip::read(archives)?;
         let compcode = read_table(archives, r"data\global\excel\compcode.bin")?;
@@ -134,7 +135,7 @@ impl ClassTables {
         };
         let mut bytes = |name: &str| read_table(archives, name).map(|member| member.bytes);
         Ok(Self {
-            native_d2r,
+            data_profile,
             monstats,
             native_flags,
             monstats2: bytes(MONSTATS2_MEMBER)?,
@@ -153,6 +154,15 @@ impl ClassTables {
     /// Resolve class animations with a per-mode default fallback and use hand-to-hand `A1`
     /// records for players.
     pub(crate) fn rules(&self, class_id: i32, game: LiveGame) -> io::Result<Rules> {
+        self.rules_with_profile(class_id, game, crate::RuntimeProfile::from_data_profile(self.data_profile))
+    }
+
+    pub(crate) fn rules_with_profile(
+        &self,
+        class_id: i32,
+        game: LiveGame,
+        runtime_profile: crate::RuntimeProfile,
+    ) -> io::Result<Rules> {
         let missing = || io::Error::new(io::ErrorKind::InvalidData, format!("monster class {class_id} missing from MonStats"));
         let classes = MonClassTable::parse_with_props(&self.monstats, &self.monstats2, &self.anim, &self.monprops, &self.shield_codes)?;
         let mut class = classes.class(class_id).ok_or_else(missing)?.clone();
@@ -173,7 +183,7 @@ impl ClassTables {
         let monster_anims = self.anim.monster_records(&class);
         let player_attack = self.anim.roster.tokens().iter().map(|class| self.anim.record_or_default(&format!("{class}A1HTH"))).collect();
         Ok(Rules {
-            native_d2r: self.native_d2r,
+            runtime_profile,
             difficulty: game.difficulty,
             expansion: game.expansion,
             multiplayer: game.multiplayer,

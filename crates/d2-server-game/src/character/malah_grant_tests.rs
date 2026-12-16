@@ -40,7 +40,7 @@ fn malah_grants_reach_the_same_frame_leave_save() {
     for (peer, expected) in [(first, *b"ice "), (second, *b"tr2 ")] {
         let save = world.save_state(peer);
         let data = &world.area.st.loot.as_ref().unwrap().data;
-        let items = read_item_list(&save.carried.as_ref().unwrap().0, &mut 0, data.item_save.as_ref().unwrap()).unwrap();
+        let items = read_item_list(&save.carried.as_ref().unwrap().0, &mut 0, data.item_save.as_deref().unwrap()).unwrap();
         assert_eq!(items.iter().map(|item| item.code).collect::<Vec<_>>(), [expected]);
         if peer == second {
             let record = &save.quests.unwrap().1;

@@ -228,7 +228,7 @@ impl Loot {
         item.pos = (x as i32, y as i32);
         item.mode = mode::CONTAINER;
         // Direct cube insertion preserves the same fields as ordinary storage.
-        if inv.native {
+        if inv.uses_d2r_data() {
             item.body_loc = 0;
         }
         if has_socketed(&item) {
@@ -483,7 +483,7 @@ impl Loot {
         lifted.mode = mode::CURSOR;
         // A grid exchange changes the page and mode of each item independently.
         // Neither item leaves an equipment slot during this operation.
-        if inv.native {
+        if inv.uses_d2r_data() {
             lifted.body_loc = 0;
         }
         if has_socketed(&lifted) {
@@ -503,7 +503,7 @@ impl Loot {
         placed.page = page;
         placed.pos = (x, y);
         placed.mode = mode::CONTAINER;
-        if inv.native {
+        if inv.uses_d2r_data() {
             placed.body_loc = 0;
         }
         if has_socketed(&placed) {

@@ -1059,7 +1059,7 @@ mod tests {
 
     fn minimal_rules() -> Rules {
         Rules {
-            native_d2r: false,
+            runtime_profile: crate::RuntimeProfile::legacy_114d(),
             difficulty: 0,
             expansion: true,
             multiplayer: false,

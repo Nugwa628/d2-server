@@ -52,7 +52,7 @@ fn corpse_clears_only_the_parent_and_recovery_reloads_the_same_socket_tree() {
 
     // Saving before end_frame must already see a clean parent.
     let list = loot.corpse_item_list(BODY).unwrap();
-    let records = d2_save::item_save::read_item_list(&list, &mut 0, loot.data.item_save.as_ref().unwrap()).unwrap();
+    let records = d2_save::item_save::read_item_list(&list, &mut 0, loot.data.item_save.as_deref().unwrap()).unwrap();
     assert_eq!(records.len(), 1);
     assert_eq!(records[0].flags & CLONE_FLAGS, 0);
     assert_eq!(records[0].socketed.len(), 1);

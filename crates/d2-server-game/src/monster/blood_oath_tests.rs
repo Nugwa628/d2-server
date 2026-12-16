@@ -46,7 +46,7 @@ fn roster() -> Area {
         guid: 100 + i, x: 100 + 3 * i as i32, y: 105, seed: (i, 42), room: 1, class: None, creation_level: None,
     });
     area.add_spawns(&Game::default(), &pets, 2);
-    area.st.rules.native_d2r = true;
+    area.st.rules.runtime_profile = crate::RuntimeProfile::d2r34_vanilla();
     area.st.rules.states.flags.resize(196, 0);
     let mut rows = vec![SkillRow::default(); skill_bind::BIND as usize + 1];
     let bind = &mut rows[skill_bind::BIND as usize];
@@ -144,9 +144,9 @@ fn blood_oath_runs_once_at_reduction_even_for_suppressed_hit_events() {
 #[test]
 fn blood_oath_requires_native_passive_and_live_owned_demons() {
     roster().with_ctx(|ctx| {
-        ctx.st.rules.native_d2r = false;
+        ctx.st.rules.runtime_profile = crate::RuntimeProfile::legacy_114d();
         assert_eq!(resolved(ctx, 400, 1), 400);
-        ctx.st.rules.native_d2r = true;
+        ctx.st.rules.runtime_profile = crate::RuntimeProfile::d2r34_vanilla();
         let mut forced = Damage { dmg_total: 400, result_flags: 1, hit_flags: 0x1000, ..Damage::default() };
         ctx.apply_damage_to_unit(PET, OWNER, &mut forced, false);
         assert_eq!(forced.dmg_total, 400);

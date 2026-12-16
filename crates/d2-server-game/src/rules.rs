@@ -94,6 +94,16 @@ impl RuntimeProfile {
         if native { Self::d2r34_vanilla() } else { Self::legacy_114d() }
     }
 
+    pub const fn with_data_profile(mut self, data_profile: DataProfile) -> Self {
+        self.data_profile = data_profile;
+        self
+    }
+
+    pub const fn with_game_rules(mut self, game_rules: GameRules) -> Self {
+        self.game_rules = game_rules;
+        self
+    }
+
     pub const fn uses_d2r_data(&self) -> bool {
         self.data_profile.is_d2r_schema()
     }
@@ -104,6 +114,12 @@ impl RuntimeProfile {
 
     pub const fn uses_classic_113c_rules(&self) -> bool {
         self.game_rules.is_classic_113c_extended()
+    }
+}
+
+impl Default for RuntimeProfile {
+    fn default() -> Self {
+        Self::legacy_114d()
     }
 }
 
@@ -162,8 +178,12 @@ mod tests {
     #[test]
     fn runtime_profile_constructors_and_flags() {
         let legacy = RuntimeProfile::legacy_114d();
+        assert_eq!(RuntimeProfile::default(), legacy);
         assert_eq!(legacy, RuntimeProfile::from_native_flag(false));
         assert!(!legacy.uses_d2r_data() && !legacy.uses_d2r34_rules() && !legacy.uses_classic_113c_rules());
+
+        let custom = legacy.with_data_profile(DataProfile::D2r34Extended).with_game_rules(GameRules::D2r34);
+        assert_eq!(custom, RuntimeProfile::new(DataProfile::D2r34Extended, GameRules::D2r34));
 
         let vanilla = RuntimeProfile::d2r34_vanilla();
         assert_eq!(vanilla, RuntimeProfile::from_native_flag(true));

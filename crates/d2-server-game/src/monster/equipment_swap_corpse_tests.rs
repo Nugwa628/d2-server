@@ -734,7 +734,7 @@ fn loaded_body_pickup_unassigns_the_owner_before_room_removal() {
         i.page = PAGE_NONE;
     });
     let list = saved.carried_item_list(0);
-    let records = d2_save::item_save::read_item_list(&list, &mut 0, saved.data.item_save.as_ref().unwrap()).unwrap();
+    let records = d2_save::item_save::read_item_list(&list, &mut 0, saved.data.item_save.as_deref().unwrap()).unwrap();
     assert_eq!(records.len(), 1);
     let mut loot = Loot::new(loot_data(), LOOT_SEED);
     loot.load_corpse_items(0, 0, corpse, &records, &list, false).unwrap();

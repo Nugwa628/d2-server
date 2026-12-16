@@ -356,7 +356,7 @@ impl Loot {
         }
         let inventory = self.inventory(client);
         inventory.set_owner_sound(SOUND_QUEST_ITEM_REFUSED);
-        out.link |= !inventory.native;
+        out.link |= !inventory.uses_d2r34_rules();
         (1, false)
     }
 
@@ -1078,7 +1078,7 @@ fn use_in_area_with(
         })
     });
     // Resolve the legacy trade partner at use time, including casts started before the request.
-    let trade_blocks_use = !st.rules.native_d2r
+    let trade_blocks_use = !st.rules.uses_d2r_data()
         && matches!(loot.inventory(client).interact, Some((UNIT_PLAYER, guid))
             if st.units.iter().any(|u| u.kind == u32::from(UNIT_PLAYER) && u.guid == guid && u.client.is_some()));
     let (player, merc, golem) = triple_mut(&mut st.units, index, merc_index, golem_index);
@@ -1309,7 +1309,7 @@ fn town_portal_scroll(drinker: &mut Drinker<'_>, inventory: &mut super::pickup::
     if drinker.in_town {
         // The first sound links the player even if a later command replaces it.
         inventory.set_owner_sound(SOUND_TOWN_PORTAL_FAILED);
-        out.link |= !inventory.native;
+        out.link |= !inventory.uses_d2r34_rules();
         return Ok(false);
     }
     let Some(spawn) = drinker.town_portal.as_mut() else {

@@ -185,7 +185,7 @@ fn complex_item(w: &mut BitWriter, tables: &ItemTables, item: &Item, flags: u32,
     }
     // Native bosses can drop items above the player level cap. Keep the
     // level used for unique selection and native saves in the live record.
-    let level = if tables.is_native() {
+    let level = if tables.uses_d2r_schema() {
         if item.item_level > 0x7f {
             return None;
         }
@@ -361,7 +361,7 @@ fn stat_list(w: &mut BitWriter, tables: &ItemTables, list: &ModList) -> Option<(
         // A state may carry a layer that the item form cannot represent.
         // Refuse the native record before a layer can be dropped, capped
         // or mistaken for a grouped value already written by its leader.
-        if tables.is_native()
+        if tables.uses_d2r_schema()
             && param != 0
             && (!partners.is_empty()
                 || !(1..=32).contains(&save.save_param_bits)

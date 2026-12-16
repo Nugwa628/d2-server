@@ -47,7 +47,7 @@ fn encounter(rules: Rules, active: &ActiveZone, level: i32) -> (Area, Game) {
 
 fn fixture() -> (Area, Game) {
     let mut rules = fixture_rules();
-    rules.native_d2r = true;
+    rules.runtime_profile = crate::RuntimeProfile::d2r34_vanilla();
     rules.difficulty = 2;
     rules.class.spawn_col = Some(0);
     rules.states.flags.resize(HERALD as usize + 1, 0);
@@ -206,7 +206,7 @@ fn quest_actors_contribute_without_being_copied_and_disabled_games_do_not_roll()
     for case in 0..6 {
         let (mut area, game) = fixture();
         match case {
-            0 => area.st.rules.native_d2r = false,
+            0 => area.st.rules.runtime_profile = crate::RuntimeProfile::legacy_114d(),
             1 => area.st.rules.difficulty = 1,
             2 => area.st.rules.expansion = false,
             3 => area.st.ai.rooms.get_mut(&0).unwrap().level = 7,

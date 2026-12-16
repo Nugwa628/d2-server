@@ -27,7 +27,7 @@ fn saved_axe(ias: i32) -> Area {
         });
     }
     let list = source.carried_item_list(0);
-    let records = d2_save::item_save::read_item_list(&list, &mut 0, data.item_save.as_ref().unwrap()).unwrap();
+    let records = d2_save::item_save::read_item_list(&list, &mut 0, data.item_save.as_deref().unwrap()).unwrap();
     let mut loot = Loot::new(data, LOOT_SEED);
     loot.inventory(0).class_id = Some(0);
     loot.inventory(0).expansion = true;

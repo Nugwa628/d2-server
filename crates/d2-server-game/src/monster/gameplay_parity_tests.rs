@@ -23,7 +23,7 @@ fn attach_state_stat(unit: &mut Unit, state: u32, stat: u32, value: i32) {
 #[test]
 fn classic_clamp_resist_penalty_uses_base_resistance_across_pulses_and_curses() {
     let mut area = hell_leech_area();
-    area.st.rules.native_d2r = false;
+    area.st.rules.runtime_profile = crate::RuntimeProfile::legacy_114d();
     let monster = 2;
     area.st.units[monster as usize].set(dstat::FIRERESIST, 110);
     area.st.units[monster as usize].set(dstat::DAMAGERESIST, 100);
@@ -83,7 +83,7 @@ fn installed_conviction_second_pulse_and_curses_keep_one_fifth_penalty() {
         500,
         &[(103, 100)],
     );
-    area.st.rules.native_d2r = false;
+    area.st.rules.runtime_profile = crate::RuntimeProfile::legacy_114d();
     let zombie = zombies[0];
     area.st.units[zombie as usize].set(dstat::FIRERESIST, 110);
     area.st.units[zombie as usize].set(dstat::DAMAGERESIST, 100);

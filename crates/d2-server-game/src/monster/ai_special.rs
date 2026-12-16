@@ -55,10 +55,10 @@ pub(crate) fn ai_function_from_table<H: AiHost>(h: &mut H, m: &AiMonster, functi
         }
     }
     // The native table extends the classic ordinals. Keep special-state overrides above it.
-    if m.stats.ai == 148 && h.native_d2r() {
+    if m.stats.ai == 148 && h.uses_d2r34_rules() {
         return &AiListEntry { kind: super::ai::TargetKind::Default, init: "", main: "ThinkGenericPet", secondary: "" };
     }
-    if (149..=154).contains(&m.stats.ai) && h.native_d2r() {
+    if (149..=154).contains(&m.stats.ai) && h.uses_d2r34_rules() {
         return &super::ai_act5::colossal::ENTRIES[(m.stats.ai - 149) as usize];
     }
     let index = usize::try_from(m.stats.ai).ok().filter(|&i| i < GENERAL_AI.len()).unwrap_or(0);

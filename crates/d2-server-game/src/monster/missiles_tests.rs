@@ -83,7 +83,7 @@ fn missiles_ai_init_table_and_skill_missile_special_param_vectors() {
             monster_anims: Vec::new(),
             player_attack: Vec::new(),
             states: Default::default(),
-            native_d2r: false,
+            runtime_profile: crate::RuntimeProfile::legacy_114d(),
             cold_divisor: 1,
         },
         &game,

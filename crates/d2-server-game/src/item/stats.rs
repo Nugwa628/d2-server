@@ -476,13 +476,13 @@ fn sync_inventory(
 /// from the active item tables, even when both hands are currently empty.
 pub(crate) fn levitation_layer(st: &State, player: UnitId) -> Option<u32> {
     const MASTERY_ITEM_REQ_PERCENT: u32 = 203;
-    if !st.rules.native_d2r {
+    if !st.rules.uses_d2r_data() {
         return None;
     }
     let client = st.units[player as usize].client?;
     let loot = st.loot.as_ref()?;
     let tables = &loot.data.tables;
-    if !tables.is_native() || !loot.inventories.iter().any(|inv| inv.client == client && inv.rotw) {
+    if !tables.uses_d2r_schema() || !loot.inventories.iter().any(|inv| inv.client == client && inv.rotw) {
         return None;
     }
     let weapon = tables.type_from_code(b"weap")?;
@@ -522,12 +522,12 @@ pub(crate) fn warlock_equipment(st: &State, player: UnitId) -> bool {
 /// contribute skill bonuses even when only one supplies attack damage.
 pub(crate) fn native_assassin_claws(st: &State, player: UnitId) -> bool {
     let unit = &st.units[player as usize];
-    if !st.rules.native_d2r || !st.rules.expansion || unit.class_id != ASSASSIN {
+    if !st.rules.uses_d2r34_rules() || !st.rules.expansion || unit.class_id != ASSASSIN {
         return false;
     }
     let Some(loot) = &st.loot else { return false };
     let tables = &loot.data.tables;
-    tables.is_native() && loot.inventories.iter().any(|inv| {
+    tables.uses_d2r_schema() && loot.inventories.iter().any(|inv| {
         Some(inv.client) == unit.client && inv.items.iter().any(|item| {
             item.mode == mode::EQUIPMENT && matches!(item.body_loc, RIGHT_ARM | LEFT_ARM) && tables.is_hand_to_hand(item.class_id)
         })
@@ -537,7 +537,7 @@ pub(crate) fn native_assassin_claws(st: &State, player: UnitId) -> bool {
 /// Native placement checks slot fit before the owner's skills and all socket
 /// fillers are known. Check requirements before selecting arms and resource caps.
 pub(crate) fn recheck_loaded_equipment(st: &mut State, player: UnitId, client: usize) -> bool {
-    let restricted = st.rules.native_d2r && st.loot.as_ref().is_some_and(|loot| {
+    let restricted = st.rules.uses_d2r34_rules() && st.loot.as_ref().is_some_and(|loot| {
         loot.inventories.iter().any(|inv| inv.client == client && inv.rotw && inv.items.iter().any(|item| {
             item.mode == mode::EQUIPMENT && super::socket::has_restricted_filler(&loot.data.tables, item)
         }))

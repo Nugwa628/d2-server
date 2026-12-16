@@ -62,7 +62,7 @@ fn carry_one_unique(tables: &ItemTables, index: i32) -> i32 {
         return -1;
     }
     match tables.uniques.get(index as usize) {
-        Some(row) if tables.is_native() => match u16_at(&row.row, 0x32) {
+        Some(row) if tables.uses_d2r_schema() => match u16_at(&row.row, 0x32) {
             0 => -1,
             group => i32::from(group),
         },
@@ -77,7 +77,7 @@ pub(super) fn conflicts_with_unique(tables: &ItemTables, index: i32, other: &Ite
         return false;
     }
     let key = carry_one_unique(tables, index);
-    let other_key = if tables.is_native() { carry_one_unique(tables, other.file_index) } else { other.file_index };
+    let other_key = if tables.uses_d2r_schema() { carry_one_unique(tables, other.file_index) } else { other.file_index };
     key >= 0 && key == other_key
 }
 

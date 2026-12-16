@@ -2607,7 +2607,7 @@ fn native_frenzy_stacks_on_the_current_hit_and_resets_the_target_order() {
         let (rules, _) = crate::world::generated::installed_combat_rules(&mut source, 0).unwrap();
         for skill in [147, 215, 328] {
             let (mut area, ids) = fx(&[5, 5], &[]);
-            area.st.rules.native_d2r = true;
+            area.st.rules.runtime_profile = crate::RuntimeProfile::d2r34_vanilla();
             area.st.combat.rules = Some(rules.clone());
             let (unit, target) = if skill == 147 {
                 area.st.combat.set_player_skill(PLAYER, skill, 3);

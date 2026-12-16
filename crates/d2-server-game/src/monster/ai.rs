@@ -242,7 +242,7 @@ pub(crate) struct ColossalStatus {
 pub(crate) trait AiHost {
     fn frame(&self) -> u32;
     fn difficulty(&self) -> u8;
-    fn native_d2r(&self) -> bool {
+    fn uses_d2r34_rules(&self) -> bool {
         false
     }
     fn colossal_status(&self, _index: usize) -> ColossalStatus {

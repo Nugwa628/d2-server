@@ -41,6 +41,7 @@ use d2_save::{
     save_sections::{CharStat, SKILL_COUNT, encode_stats},
 };
 use d2_server::{
+    RuntimeProfile,
     archives::LegacyArchives,
     data_source::{DataKind, DataRoot},
     host::StopHandle,
@@ -202,8 +203,10 @@ impl Server {
         let (ready, listening) = mpsc::sync_channel(1);
         let done = thread::spawn(move || {
             setup();
+            let runtime_profile = RuntimeProfile::from_data_profile(data_root.data_profile());
             let config = tcpip::Config {
                 data_root,
+                runtime_profile,
                 listen: address,
                 seats,
                 game_seed: Some(game_seed),
@@ -1574,6 +1577,7 @@ fn bind_failure_is_an_error() {
     let taken = TcpListener::bind("127.0.0.1:0").unwrap();
     let config = tcpip::Config {
         data_root: DataRoot::new(DataKind::Legacy, PathBuf::from("missing")),
+        runtime_profile: RuntimeProfile::legacy_114d(),
         listen: taken.local_addr().unwrap(),
         seats: 8,
         game_seed: None,

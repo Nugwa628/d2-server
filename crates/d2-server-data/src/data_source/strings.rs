@@ -27,7 +27,7 @@ impl StringIds {
 
     /// Live readers historically treat an unreadable classic string table as absent.
     pub fn for_game(source: &mut DataSource) -> Result<Self, ArchiveError> {
-        if source.is_native_d2r() {
+        if source.data_profile().is_d2r_schema() {
             return source.load_strings();
         }
         Self::classic(|member| Ok(source.read(member).ok().flatten().map(|found| found.bytes)))

@@ -189,6 +189,8 @@ pub(crate) struct SkillCalc<'a, U: SkillUnit + ?Sized> {
     pub(crate) unit: &'a mut U,
     /// Callback codes and methods not modelled (logged by the caller).
     pub(crate) unported: Vec<&'static str>,
+    /// The game runs the D2R 3.4 mechanics, whatever the table layout.
+    d2r34_rules: bool,
 }
 
 struct Frame<'c, 'a, U: SkillUnit + ?Sized> {
@@ -218,7 +220,7 @@ impl<U: SkillUnit + ?Sized> CalcHost for Frame<'_, '_, U> {
             4 => self.calc.unit.missile_special_param(a, b as u8, self.level),
             // To-hit uses attack rate. Other stat reads use the stored combat value.
             5 => {
-                let native = self.calc.rows.get(self.skill as usize).is_some_and(|row| row.native);
+                let native = self.calc.rows.get(self.skill as usize).is_some_and(|row| row.uses_d2r_schema());
                 let count = if native { NATIVE_ITEMSTATCOST_ROWS } else { ITEMSTATCOST_ROWS };
                 if !(0..count).contains(&a) {
                     0
@@ -251,17 +253,22 @@ fn weapon_part(row: &SkillRow, weapon: Option<i32>) -> i32 {
 
 impl<'a, U: SkillUnit + ?Sized> SkillCalc<'a, U> {
     pub(crate) fn new(rows: &'a [SkillRow], code: &'a [u8], unit: &'a mut U) -> Self {
-        Self { rows, code, unit, unported: Vec::new() }
+        Self { rows, code, unit, unported: Vec::new(), d2r34_rules: false }
+    }
+
+    pub(crate) fn with_d2r34_rules(mut self, enabled: bool) -> Self {
+        self.d2r34_rules = enabled;
+        self
     }
 
     fn row(&self, skill: i32) -> Option<SkillRow> {
         usize::try_from(skill).ok().and_then(|i| self.rows.get(i)).copied()
     }
 
-    /// A native missile retains the level of its linked skill even for a
+    /// Under the D2R 3.4 rules a missile retains the level of its linked skill even for a
     /// charged cast. Synergy skills use the owner's current ranks.
     pub(super) fn missile_skill_param(&mut self, linked: i32, level: i32, skill: i32, code: u8) -> i32 {
-        let level = if linked == skill && self.rows.get(skill as usize).is_some_and(|r| r.native) {
+        let level = if linked == skill && self.d2r34_rules && self.rows.get(skill as usize).is_some_and(|r| r.uses_d2r_schema()) {
             level
         } else {
             self.unit.total_level(skill)
@@ -384,7 +391,7 @@ impl<'a, U: SkillUnit + ?Sized> SkillCalc<'a, U> {
             0x42..=0x46 => row.passivecalc[usize::from(code - 0x42)],
             0x47 => row.petmax,
             0x48 => row.skpoints,
-            _ if !row.native => return 0,
+            _ if !row.uses_d2r_schema() => return 0,
             0x49 => return self.calc_min_damage(skill, level) >> 8,
             0x4A => return self.calc_max_damage(skill, level) >> 8,
             0x4B => return self.calc_min_damage(skill, level),
@@ -497,7 +504,7 @@ impl<'a, U: SkillUnit + ?Sized> SkillCalc<'a, U> {
             damage = self.sym_percent(damage, row.e_dmg_sym_per_calc, skill, level);
         }
         if mastery {
-            damage += apply_percent(damage, self.mastery_percent(row.etype, row.native), 100);
+            damage += apply_percent(damage, self.mastery_percent(row.etype, row.uses_d2r_schema()), 100);
         }
         damage
     }
@@ -511,13 +518,13 @@ impl<'a, U: SkillUnit + ?Sized> SkillCalc<'a, U> {
         let mut damage = (level_breakpoints(level, &row.e_max_lev) + row.emax) << (row.hit_shift & 31);
         damage = self.sym_percent(damage, row.e_dmg_sym_per_calc, skill, level);
         if mastery {
-            damage += apply_percent(damage, self.mastery_percent(row.etype, row.native), 100);
+            damage += apply_percent(damage, self.mastery_percent(row.etype, row.uses_d2r_schema()), 100);
         }
         damage
     }
 
-    fn mastery_percent(&self, etype: i32, native: bool) -> i32 {
-        super::mastery_stat(etype, native).map_or(0, |stat| self.unit.stat(stat))
+    fn mastery_percent(&self, etype: i32, d2r_schema: bool) -> i32 {
+        super::mastery_stat(etype, d2r_schema).map_or(0, |stat| self.unit.stat(stat))
     }
 
     /// Add elemental duration increments before applying the length synergy.

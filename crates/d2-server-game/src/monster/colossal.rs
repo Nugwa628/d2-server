@@ -24,7 +24,7 @@ pub(crate) struct Encounter {
 
 impl Ctx<'_> {
     pub(crate) fn colossal_index(&self, unit: UnitId) -> Option<usize> {
-        if !self.st.rules.native_d2r {
+        if !self.st.rules.uses_d2r34_rules() {
             return None;
         }
         let u = self.u(unit);

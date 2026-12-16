@@ -33,6 +33,7 @@ use crate::{
 };
 use d2_gs::{d2gs::Position, d2gs_messages::{ClientMessage, ServerMessage, s2c}, skill_casts::CastPacket};
 
+use crate::RuntimeProfile;
 use crate::live_handoff::LiveGame;
 use crate::{
     unit_guids::UnitGuids,
@@ -1111,7 +1112,7 @@ fn refresh_move_targets(state: &FrameState<'_>, area: &Area, game: &mut Game) {
         }
         // The room visit reports the current mode once. A reaction after this
         // step replaces its announcement, but a life change alone does not.
-        if client.mode_message.is_some() && !area.st.rules.native_d2r
+        if client.mode_message.is_some() && !area.st.rules.uses_d2r_data()
             && area.st.units.iter().any(|unit| {
                 unit.client == Some(index) && unit.do_update
                     && !matches!(unit.mode, pmode::WALK | pmode::TOWN_WALK | pmode::RUN)
@@ -1123,7 +1124,7 @@ fn refresh_move_targets(state: &FrameState<'_>, area: &Area, game: &mut Game) {
         }
         // A hit or heal after arrival can change the life shown in the stop
         // without replacing neutral. Sample it at the same time as a reveal.
-        if !area.st.rules.native_d2r && client.mode_message.is_some() && slot.walker.moving.is_none() {
+        if !area.st.rules.uses_d2r_data() && client.mode_message.is_some() && slot.walker.moving.is_none() {
             let stop = slot.walker.stop_to_others(client);
             client.mode_message = Some(ModeMessage { owner: None, others: Some(stop) });
             client.mode_near_target = None;
@@ -2115,6 +2116,7 @@ pub struct LiveWorld {
     npc: live_world_npc::NpcHost,
     /// Data root and expansion mode used to load additional acts.
     data_root: DataRoot,
+    runtime_profile: RuntimeProfile,
     expansion: bool,
     /// Per-client rate limit history for position sync (0x5F).
     sync_warp: live_world_points::SyncWarpState,
@@ -2152,6 +2154,19 @@ impl LiveWorld {
 
     /// Initialize rooms, combat, loot and quests for the game settings before players join.
     pub fn create_game(data: Option<LiveData>, data_root: &DataRoot, expansion: bool, difficulty: u8, ladder: bool, forced_seed: u32) -> io::Result<Self> {
+        let profile = RuntimeProfile::from_data_profile(data_root.data_profile());
+        Self::create_game_with_profile(data, data_root, profile, expansion, difficulty, ladder, forced_seed)
+    }
+
+    pub fn create_game_with_profile(
+        data: Option<LiveData>,
+        data_root: &DataRoot,
+        profile: RuntimeProfile,
+        expansion: bool,
+        difficulty: u8,
+        ladder: bool,
+        forced_seed: u32,
+    ) -> io::Result<Self> {
         // The act and its shared player, loot and NPC tables must come from the same source.
         // LiveData does not depend on difficulty, and D2R sources always open the full bank
         // regardless of expansion mode, so one preloaded bank serves all matching games.
@@ -2166,6 +2181,8 @@ impl LiveWorld {
             _ => LiveData::load(data_root, expansion, difficulty)?,
         };
         let LiveData { data_root: loaded_root, calendar, tohit_factors, loot, hirelings, anim, arena, npc_tables, superuniques, .. } = data;
+        // The preloaded bank is profile-agnostic: a game with another profile runs its own copy of the tables.
+        let loot = if loot.tables.runtime_profile() == profile { loot } else { Arc::new((*loot).clone().with_runtime_profile(profile)) };
         let mut rng = GameRng::create(forced_seed, &mut HostClock);
         // Build Act I with the same map seed the client receives in 0x03.
         let (source, stage) = live_world_act::act_source(data_root, expansion, difficulty, 0, rng.map_seed())?;
@@ -2190,7 +2207,11 @@ impl LiveWorld {
         world.population.game_seed = rng.share_game();
         // The map seed stays fixed as the game stream advances.
         world.population.set_init_seed_low(rng.map_seed());
-        let (rules, classes) = world.roster_rules()?;
+        let (mut rules, mut classes) = world.roster_rules()?;
+        rules.runtime_profile = profile;
+        for class in &mut classes {
+            class.runtime_profile = profile;
+        }
         let mut map = world.map.take().ok_or_else(|| io::Error::other("the world holds no collision map"))?;
         map.room_acts = vec![0; map.rooms.len()];
         let game = Game { application_membership: false, appended_clients: true, arena, ..Game::default() };
@@ -2207,8 +2228,10 @@ impl LiveWorld {
         )));
         area.st.ladder = ladder;
         area.st.resist_penalty = world.resist_penalty;
-        area.st.combat.rules = Some((*world.combat).clone());
-        area.st.combat.ordered_object_casts = !area.st.rules.native_d2r;
+        let mut combat_rules = (*world.combat).clone();
+        combat_rules.runtime_profile = profile;
+        area.st.combat.rules = Some(combat_rules);
+        area.st.combat.ordered_object_casts = !area.st.rules.uses_d2r34_rules();
         area.set_hireling_tables(hirelings);
         if !superuniques.is_empty() {
             area.set_super_uniques(&superuniques);
@@ -2217,7 +2240,9 @@ impl LiveWorld {
         // Use party membership order for the area's party lists.
         area.st.combat.party_order = Some(Vec::new());
         // The loot's item units draw the game stream (`adopt_game` with the shared GUIDs below).
-        area.st.loot = Some(Loot::new(loot, forced_seed));
+        let mut game_loot = Loot::new(loot, forced_seed);
+        game_loot.set_runtime_profile(profile);
+        area.st.loot = Some(game_loot);
         area.st.combat.game_seed = rng.share_game();
         // Share one counter per unit type across population, summons, hirelings and loot.
         let guids = UnitGuids::starting_at(|unit_type| rng.guid_counter(unit_type));
@@ -2259,11 +2284,16 @@ impl LiveWorld {
             disconnects: Vec::new(),
             departed: BTreeMap::new(),
             difficulty,
-            terror: live_world_terror::Rotation::new(data_root, expansion, calendar)?,
+            terror: live_world_terror::Rotation::new(
+                data_root,
+                expansion,
+                if profile.uses_d2r34_rules() { calendar } else { None },
+            )?,
             trade: live_trade::new_trade(),
             party: live_party::PartyControl::default(),
             npc: live_world_npc::NpcHost::new(Some(npc_tables)),
             data_root: loaded_root,
+            runtime_profile: profile,
             expansion,
             sync_warp: live_world_points::SyncWarpState::default(),
             save_file_requests: VecDeque::new(),
@@ -2276,6 +2306,10 @@ impl LiveWorld {
             packet_injections: Vec::new(),
             peer_injected_packets: BTreeMap::new(),
         })
+    }
+
+    pub const fn runtime_profile(&self) -> RuntimeProfile {
+        self.runtime_profile
     }
 
     /// Ladder status can change before admission. The source and mode determine the built world.
@@ -2906,7 +2940,7 @@ impl LiveWorld {
         self.notify_difficulty_scaling_on_join(index);
         // Only a new admission can reset a fight in progress. Returning to
         // the summit through a portal or joining a finished game preserves it.
-        if self.area.st.rules.native_d2r && !self.area.st.colossal.living.is_empty()
+        if self.area.st.rules.uses_d2r34_rules() && !self.area.st.colossal.living.is_empty()
             && let Some(act) = self.acts[4].as_mut()
             && self.area.with_ctx(|ctx| ctx.reset_colossal_fight())
         {
@@ -3040,7 +3074,7 @@ impl LiveWorld {
     }
 
     fn broadcast_difficulty_scaling_event(&mut self, recipient: Option<usize>, custom: Option<u8>, effective: u8) {
-        if !self.area.st.rules.native_d2r {
+        if !self.area.st.rules.uses_d2r_data() {
             return;
         }
         let Ok(bytes) = d2_gs::d2r::Event::DifficultyScaling { custom, effective_players: effective }.encode() else {
@@ -3071,7 +3105,7 @@ impl LiveWorld {
         let (custom, effective) = self.difficulty_scaling();
         // Always sync the joining native client; in Auto mode also update already-in-game native clients.
         self.broadcast_difficulty_scaling_event(Some(joining), custom, effective);
-        if custom.is_none() && self.area.st.rules.native_d2r {
+        if custom.is_none() && self.area.st.rules.uses_d2r_data() {
             if let Ok(bytes) = (d2_gs::d2r::Event::DifficultyScaling { custom, effective_players: effective }).encode() {
                 for (index, slot) in self.slots.iter().enumerate() {
                     if index != joining
@@ -3790,7 +3824,7 @@ impl LiveWorld {
             0x05 | 0x08 | 0x0C | 0x0F if packet.len() == 5 => {
                 use d2_gs::skill_casts::{CastCommand, CastHand, CastTarget};
                 let Some(CastCommand { hand, target: CastTarget::Point { x, y }, .. }) = CastCommand::decode(packet) else { return };
-                if !self.area.st.rules.native_d2r && !self.accept_point(index, Position { x, y }) {
+                if !self.area.st.rules.uses_d2r_data() && !self.accept_point(index, Position { x, y }) {
                     return;
                 }
                 self.area.player_skill_at_hand(&self.game, index, hand == CastHand::Left, i32::from(x), i32::from(y));
@@ -4302,7 +4336,7 @@ impl LiveWorld {
                 &mut |area, game| {
                     let mut state = state.borrow_mut();
                     queued_object_operates(&mut state, area, game);
-                    if !area.st.rules.native_d2r && state.error.is_none()
+                    if !area.st.rules.uses_d2r34_rules() && state.error.is_none()
                         && let Err(error) = state.drain_world_skill_uses(area, game)
                     {
                         state.error = Some(error);

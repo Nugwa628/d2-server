@@ -8,7 +8,7 @@ const TARGET: UnitId = 2;
 
 fn fixture() -> Area {
     let mut area = kill_award_area();
-    area.st.rules.native_d2r = true;
+    area.st.rules.runtime_profile = crate::RuntimeProfile::d2r34_vanilla();
     area.st.rules.class.flags2 |= 1 << flag::IS_ATT;
     area.st.rules.states.flags.resize(230, 0);
     area.st.rules.states.stats.resize(370, Default::default());
@@ -145,7 +145,7 @@ fn levitation_mastery_native_equip_pickup_load_and_recheck() {
         let data = Arc::new(LootData::load(&mut source).unwrap());
         let mut read = |name| source.read_gameplay(name).unwrap().unwrap().bytes;
         let mut area = kill_award_area();
-        area.st.rules.native_d2r = true;
+        area.st.rules.runtime_profile = crate::RuntimeProfile::d2r34_vanilla();
         area.st.rules.expansion = true;
         area.st.rules.states = StateRules::parse(&read(STATES_MEMBER), &read(ITEMSTATCOST_MEMBER)).unwrap();
         area.st.rules.experience = ExperienceTable::parse_for(&read(EXPERIENCE_MEMBER), PlayerClasses::RotW).unwrap();
@@ -331,7 +331,7 @@ fn eldritch_blast_pulses_only_on_existing_hexes_and_refreshes_their_timer() {
 #[test]
 fn classic_does_not_enable_native_event_functions() {
     let mut area = fixture();
-    area.st.rules.native_d2r = false;
+    area.st.rules.runtime_profile = crate::RuntimeProfile::legacy_114d();
     area.with_ctx(|ctx| {
         assert!(!ctx.dispatch_srvdofunc(CASTER, ELDRITCH_BLAST, 1, 165));
         ctx.dispatch_srvdofunc(CASTER, BANE, 1, 23);

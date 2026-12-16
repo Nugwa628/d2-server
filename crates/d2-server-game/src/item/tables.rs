@@ -530,6 +530,7 @@ pub(crate) struct ItemTables {
     pub(crate) armor: usize,
     pub(crate) types: Vec<ItemTypeRow>,
     native: Option<native::NativeItems>,
+    runtime_profile: crate::RuntimeProfile,
     /// Row `t` sets bit `j` if type `t` equals or derives from `j`.
     equivalence: Vec<u32>,
     row_dwords: usize,
@@ -821,6 +822,7 @@ impl ItemTables {
             armor: na,
             types,
             native: None,
+            runtime_profile: crate::RuntimeProfile::default(),
             equivalence: Vec::new(),
             row_dwords: 0,
             ratios,
@@ -852,6 +854,7 @@ impl ItemTables {
             armor: 0,
             types,
             native: None,
+            runtime_profile: crate::RuntimeProfile::default(),
             equivalence: Vec::new(),
             row_dwords: 0,
             ratios,

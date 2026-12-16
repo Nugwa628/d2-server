@@ -9,7 +9,7 @@ impl Ctx<'_> {
             return;
         }
         let row = self.skill_row(BLOOD_OATH);
-        if !row.native || row.srvstfunc != 66 || row.passivestate <= 0 || row.pettype <= 0
+        if !self.uses_d2r34_skill(&row) || row.srvstfunc != 66 || row.passivestate <= 0 || row.pettype <= 0
             || row.auraevent[0] != UNIT_EVENT_ABSORB_RESISTED_DAMAGE as i32 || row.auraeventfunc[0] != 35
         {
             return;
@@ -35,7 +35,7 @@ impl Ctx<'_> {
         // Summoned demons occupy the first list in the pool, followed by bound monsters.
         let mut pets = self.demons(owner, &row);
         let bind = self.skill_row(skill_bind::BIND);
-        if bind.native && bind.pettype > 0 && bind.pettype != row.pettype {
+        if bind.uses_d2r_schema() && bind.pettype > 0 && bind.pettype != row.pettype {
             if let Some(list) = self.st.combat.summon.pets.get(&owner).and_then(|lists| lists.get(bind.pettype as usize)) {
                 pets.extend(list.pets.iter().filter_map(|&guid| self.find_monster(guid)).filter(|&pet| {
                     !self.mode_zero_death(pet) && self.u(pet).room.is_some()

@@ -139,7 +139,7 @@ impl Area {
     pub(crate) fn with_room_retirement<T>(&mut self, game: &mut super::Game, retire: impl FnOnce(&mut Self, u32) -> T) -> T {
         let first = self.st.combat.direct.len();
         let result = retire(self, game.frame);
-        if !self.st.rules.native_d2r {
+        if !self.st.rules.uses_d2r34_rules() {
             for (client, packet) in self.st.combat.direct.drain(first..) {
                 if let Some(viewer) = game.clients.get_mut(client) {
                     viewer.queue_packet(&packet);
@@ -247,7 +247,7 @@ impl Area {
             2 => save = true,
             _ => {}
         }
-        let participant = self.st.rules.native_d2r && self.st.colossal.contains_participant(id);
+        let participant = self.st.rules.uses_d2r34_rules() && self.st.colossal.contains_participant(id);
         let mut record = save.then(|| self.deactivate_monster(id, participant));
         if pet_record {
             if let Some(record) = record.as_mut() {
@@ -641,7 +641,8 @@ fn native_colossal_mixed_retirement_keeps_ai_progress_and_observes_other_room_de
 
     let rules = |class| {
         let mut rules = fixture_rules();
-        rules.native_d2r = true;
+        rules.runtime_profile = crate::RuntimeProfile::d2r34_vanilla();
+        rules.runtime_profile = crate::RuntimeProfile::d2r34_vanilla();
         rules.class.id = class;
         rules
     };

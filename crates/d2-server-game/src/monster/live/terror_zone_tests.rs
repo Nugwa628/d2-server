@@ -184,7 +184,7 @@ fn herald_tier_requires_an_eligible_native_hell_unique_and_survives_rotation() {
         (true, 2, 2, false, montype::UNIQUE, 0),
         (true, 2, 2, false, montype::UNIQUE, 2),
     ].into_iter().enumerate() {
-        area.st.rules.native_d2r = native;
+        area.st.rules.runtime_profile = crate::RuntimeProfile::from_native_flag(native);
         area.st.rules.difficulty = difficulty;
         area.st.rules.class.cannot_herald = blocked;
         let guid = n as u32 + 1;

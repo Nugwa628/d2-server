@@ -18,8 +18,8 @@ pub(crate) enum Layout {
 }
 
 impl Layout {
-    pub(crate) fn for_data(native: bool) -> Self {
-        if native { Self::Native } else { Self::Legacy }
+    pub(crate) fn for_data(d2r_schema: bool) -> Self {
+        if d2r_schema { Self::Native } else { Self::Legacy }
     }
 
     fn screen_rows(self) -> usize {
@@ -100,7 +100,8 @@ impl InventoryGrids {
         Self { layout, rows }
     }
 
-    pub(crate) fn is_native(&self) -> bool {
+    /// The D2R 10x10 stash and eight-class grid layout.
+    pub(crate) fn uses_d2r_layout(&self) -> bool {
         self.layout == Layout::Native
     }
 
@@ -122,7 +123,7 @@ impl InventoryGrids {
     /// Use the edition of the admitted native character. Both table banks
     /// contain a Warlock row, but only edition 3 may use it.
     pub(crate) fn native_backpack(&self, class: u8, edition: u8) -> Option<[u8; 2]> {
-        if !self.is_native() || !matches!(edition, 1..=3) {
+        if !self.uses_d2r_layout() || !matches!(edition, 1..=3) {
             return None;
         }
         self.page(i32::from(class), 0, edition != 1, edition == 3).map(|(w, h)| [w, h])
@@ -131,10 +132,10 @@ impl InventoryGrids {
     pub(crate) fn page(&self, class: i32, page: u8, expansion: bool, rotw: bool) -> Option<(u8, u8)> {
         let backpack = self.layout.class_row(class, expansion && rotw, false);
         // Legacy cube operations may run before the owner class is assigned.
-        if backpack.is_none() && (self.is_native() || class != -1) {
+        if backpack.is_none() && (self.uses_d2r_layout() || class != -1) {
             return None;
         }
-        if self.is_native() && !expansion && class > 4 {
+        if self.uses_d2r_layout() && !expansion && class > 4 {
             return None;
         }
         let row = match page {
@@ -147,7 +148,7 @@ impl InventoryGrids {
         };
         // A zero-size legacy page rejects every placement. An absent legacy
         // record has different semantics when restoring an unbound inventory.
-        if self.is_native() {
+        if self.uses_d2r_layout() {
             self.dimensions(row)
         } else {
             self.rows.get(row).copied()

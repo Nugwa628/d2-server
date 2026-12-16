@@ -110,7 +110,7 @@ impl Inventory {
     /// A failed recheck after detaching equipment is audible to nearby players.
     fn requirements_sound(&mut self) {
         self.sound = Some(SOUND_REQUIREMENTS);
-        self.sound_to_room = !self.native;
+        self.sound_to_room = !self.uses_d2r34_rules();
     }
 
     /// Keep an item's queue position and send only its latest command.
@@ -125,8 +125,8 @@ impl Inventory {
     /// Classic pickup and container commands keep their place in the owner's update list
     /// even when the item reaches the ground before the client pass.
     fn prepare_drop(&mut self, guid: u32) {
-        let native = self.native;
-        self.updates.retain(|&(g, update)| g != guid || (!native && update.survives_drop()));
+        let d2r_data = self.uses_d2r_data();
+        self.updates.retain(|&(g, update)| g != guid || (!d2r_data && update.survives_drop()));
     }
 
     pub(super) fn position(&self, guid: u32) -> Option<usize> {
@@ -546,7 +546,7 @@ impl Loot {
         item.mode = mode::CONTAINER;
         // Only a reported unequip clears the old arm during cleanup. Storing
         // the cursor item from an indirect exchange preserves that location.
-        if inventory.native {
+        if inventory.uses_d2r_data() {
             item.body_loc = 0;
         }
         if has_socketed(&item) {
@@ -770,7 +770,7 @@ impl Loot {
 
     /// Store the opposite arm item before checking whether the incoming weapon
     /// can still be equipped without the two outgoing bonuses.
-    pub(crate) fn begin_two_hand_exchange(&mut self, client: usize, wearer: &mut Wearer, packet: &[u8], native: bool) -> Result<BodyExchange, Status> {
+    pub(crate) fn begin_two_hand_exchange(&mut self, client: usize, wearer: &mut Wearer, packet: &[u8], d2r34_rules: bool) -> Result<BodyExchange, Status> {
         if packet.len() != 9 {
             return Err(Status::BadParams);
         }
@@ -816,7 +816,7 @@ impl Loot {
         let destination = spot(inventory, &inventory.items[other_index]);
         // In classic, room for the opposite item is part of choosing the action.
         // Refusing it leaves pending scroll icons and both weapons untouched.
-        if !native && destination.is_none() {
+        if !d2r34_rules && destination.is_none() {
             return Err(Status::Ok);
         }
         inventory.send_stackable_usage_packets();
@@ -827,7 +827,7 @@ impl Loot {
         let mut other = inventory.items.remove(other_index);
         // Native equipment uses its existing direct attribute adjustment.
         // Classic recomputes the attached bonuses after both items come off.
-        if native {
+        if d2r34_rules {
             let sum = |i: &Item, stat: u32| current(i, stat) + i.socketed.iter().map(|c| current(c, stat)).sum::<i32>();
             let target = &inventory.items[inventory.position(target_guid).expect("equipped arm")];
             wearer.strength -= sum(&other, STAT_STRENGTH) + sum(target, STAT_STRENGTH);
@@ -837,7 +837,7 @@ impl Loot {
         other.page = PAGE_INVENTORY;
         other.pos = (x as i32, y as i32);
         // The auto-unequip update still names the arm. Clear it during frame cleanup.
-        if native {
+        if d2r34_rules {
             other.body_loc = 0;
         }
         other.mode = mode::CONTAINER;
@@ -855,7 +855,7 @@ impl Loot {
 
     /// The opposite item stays in storage on failure. Restore the target bonuses
     /// and confirm that the attempted replacement remains on the cursor.
-    pub(crate) fn equip_to_weapon_swap(&mut self, client: usize, wearer: &Wearer, exchange: BodyExchange, native: bool) -> Status {
+    pub(crate) fn equip_to_weapon_swap(&mut self, client: usize, wearer: &Wearer, exchange: BodyExchange, d2r34_rules: bool) -> Status {
         let BodyExchange { old_guid, old_flags, item, loc } = exchange;
         let guid = item.guid;
         let data = std::sync::Arc::clone(&self.data);
@@ -864,7 +864,7 @@ impl Loot {
         let target_index = inventory.position(old_guid).expect("equipped arm");
         inventory.items[target_index].flags = old_flags;
         if !check_equip_requirements(tables, &item, &item.socketed, wearer, false) {
-            if !native {
+            if !d2r34_rules {
                 inventory.upsert(guid, Update::Ex(action::TO_CURSOR));
             }
             inventory.requirements_sound();

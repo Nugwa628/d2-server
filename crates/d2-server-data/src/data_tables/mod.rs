@@ -31,11 +31,12 @@ mod tests;
 use std::collections::BTreeMap;
 use std::fmt;
 
+use crate::DataProfile;
 use link::Links;
 
 pub use link::LinkId;
 
-pub use tables::{TABLES, columns_at, compile_all, compile_native, source_files};
+pub use tables::{TABLES, columns_at, compile_all, compile_for_profile, compile_native, source_files};
 pub(crate) use tables::compile_legacy_overrides;
 
 /// Compile the native demon sacrifice formulas. Their source is the caster, with
@@ -48,7 +49,7 @@ pub fn compile_consume_calc(cell: &str) -> Vec<u8> {
     if text.contains("sksrc") {
         return Vec::new();
     }
-    let mut links = Links::native();
+    let mut links = Links::for_profile(DataProfile::D2r34Vanilla);
     links.create(LinkId::SkillCalc);
     let params = links.get_mut(LinkId::SkillCalc).unwrap();
     for code in [b"diff", b"rank", b"mark"] {
@@ -81,7 +82,7 @@ pub fn compile_bind_calc(cell: &str) -> Vec<u8> {
     {
         return Vec::new();
     }
-    let mut links = Links::native();
+    let mut links = Links::for_profile(DataProfile::D2r34Vanilla);
     links.create(LinkId::SkillCalc);
     let params = links.get_mut(LinkId::SkillCalc).unwrap();
     for name in names {
@@ -265,7 +266,7 @@ pub(crate) struct CellAt {
 
 /// State shared by every table of one compile.
 pub(crate) struct Ctx<'a> {
-    native: bool,
+    data_profile: DataProfile,
     legacy_limits: bool,
     /// The text file being compiled.
     pub(crate) file: String,
@@ -278,12 +279,12 @@ pub(crate) struct Ctx<'a> {
 }
 
 impl<'a> Ctx<'a> {
-    pub(crate) fn new(strings: &'a dyn Fn(&[u8]) -> u16) -> Self {
+    pub(crate) fn for_profile(data_profile: DataProfile, strings: &'a dyn Fn(&[u8]) -> u16) -> Self {
         Self {
-            native: false,
+            data_profile,
             legacy_limits: false,
             file: String::new(),
-            links: Links::default(),
+            links: Links::for_profile(data_profile),
             strings,
             code: CodeBuffers::default(),
             bins: BTreeMap::new(),
@@ -291,12 +292,21 @@ impl<'a> Ctx<'a> {
         }
     }
 
-    pub(crate) fn native(strings: &'a dyn Fn(&[u8]) -> u16) -> Self {
-        Self { native: true, links: Links::native(), ..Self::new(strings) }
+    pub(crate) fn new(strings: &'a dyn Fn(&[u8]) -> u16) -> Self {
+        Self::for_profile(DataProfile::Legacy114d, strings)
     }
 
-    pub(crate) fn is_native(&self) -> bool {
-        self.native
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn native(strings: &'a dyn Fn(&[u8]) -> u16) -> Self {
+        Self::for_profile(DataProfile::D2r34Vanilla, strings)
+    }
+
+    pub(crate) const fn data_profile(&self) -> DataProfile {
+        self.data_profile
+    }
+
+    pub(crate) const fn uses_d2r_schema(&self) -> bool {
+        self.data_profile().is_d2r_schema()
     }
 
     fn location(&self, line: Option<u32>, column: Option<String>, value: Option<&[u8]>) -> Location {

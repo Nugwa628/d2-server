@@ -167,7 +167,7 @@ impl Loot {
         // A classic cursor drop changes the page and position, but the next
         // cursor pickup can still report the arm of an indirect exchange.
         let from_cursor = item.mode == mode::CURSOR && client.is_some_and(|owner| {
-            self.inventories.iter().any(|inv| inv.client == owner && !inv.native)
+            self.inventories.iter().any(|inv| inv.client == owner && !inv.uses_d2r_data())
         });
         if !from_cursor {
             item.body_loc = 0;

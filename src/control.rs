@@ -34,6 +34,7 @@ use serde::Serialize;
 use serde_json::{Map, Value};
 
 use crate::{
+    RuntimeProfile,
     character::live_world::DebugCommand,
     data_source::DataRoot,
     debug_commands,
@@ -75,6 +76,7 @@ const DIFFICULTY_NAMES: [&str; 3] = ["normal", "nightmare", "hell"];
 /// The settings of a control host, fixed for its process.
 pub struct Control {
     pub data_root: DataRoot,
+    pub runtime_profile: RuntimeProfile,
     /// The short revision the `ready` event reports.
     pub server: String,
     /// Whether the `debug` command is accepted (`--debug-commands`).
@@ -312,12 +314,14 @@ pub fn run(
 
 /// Select one profile for all games served by this control host.
 pub fn run_with_stash(
-    control: Control,
+    mut control: Control,
     out: Box<dyn Write + Send>,
     input: Box<dyn BufRead + Send>,
     interrupt: &StopHandle,
     shared_stash: bool,
 ) -> u8 {
+    let runtime_profile = control.runtime_profile;
+    control.data_root = control.data_root.with_data_profile(runtime_profile.data_profile);
     let (notify, inbox) = mpsc::channel();
     let (event_sender, event_receiver) = mpsc::channel();
     let writer = match spawn_writer(out, event_receiver, notify.clone()) {
@@ -346,7 +350,7 @@ pub fn run_with_stash(
         let data_root = control.data_root.clone();
         thread::Builder::new()
             .name("d2-control-host".into())
-            .spawn(move || host_games(&data_root, shared_stash, &events, &shared, &job_inbox, &notify))
+            .spawn(move || host_games(&data_root, runtime_profile, shared_stash, &events, &shared, &job_inbox, &notify))
     };
     let worker = match worker {
         Ok(worker) => worker,
@@ -685,6 +689,7 @@ fn parse_game(game: &Map<String, Value>, native: bool) -> Result<HostedGame, Str
 /// the next game's world, prepared on its own thread ([`Preparation`]).
 fn host_games(
     data_root: &DataRoot,
+    runtime_profile: RuntimeProfile,
     shared_stash: bool,
     events: &Events,
     shared: &Shared,
@@ -692,7 +697,7 @@ fn host_games(
     notify: &mpsc::Sender<Message>,
 ) {
     let started = Instant::now();
-    let loaded = catch_unwind(|| Preloaded::load_with_stash(data_root, shared_stash));
+    let loaded = catch_unwind(|| Preloaded::load_with_profile(data_root, runtime_profile, shared_stash));
     let preloaded = match loaded {
         Ok(Ok(loaded)) => Arc::new(loaded),
         Ok(Err(fault)) => {

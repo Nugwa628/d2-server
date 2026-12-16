@@ -7,6 +7,7 @@ fn field(rules: CombatRules) -> Area {
     let game = Game { clients: vec![client], ..Default::default() };
     let mut fixture = crate::monster::live_tests::fixture_rules();
     fixture.states.flags.resize(186, 0);
+    fixture.runtime_profile = crate::RuntimeProfile::d2r34_vanilla();
     let mut area = Area::new(fixture, &game, &[archer_spec()], &[]);
     area.st.combat.rules = Some(rules);
     area

@@ -1232,8 +1232,8 @@ impl AiHost for AiView<'_, '_> {
     fn difficulty(&self) -> u8 {
         AiHost::difficulty(&*self.ctx)
     }
-    fn native_d2r(&self) -> bool {
-        self.st().rules.native_d2r
+    fn uses_d2r34_rules(&self) -> bool {
+        self.st().rules.uses_d2r34_rules()
     }
     fn colossal_status(&self, index: usize) -> ai::ColossalStatus {
         let summit = &self.st().colossal;
@@ -2333,7 +2333,7 @@ impl AiHost for AiView<'_, '_> {
         self.skill_txt_row(skill).map(|r| (r.aurastate as i16, r.auratargetstate as i16, r.attackrank))
     }
     fn skill_calc(&self, skill: i32, index: usize) -> i32 {
-        self.skill_txt_row(skill).filter(|r| r.native || index < 4).and_then(|r| r.calc.get(index).copied()).unwrap_or(0)
+        self.skill_txt_row(skill).filter(|r| r.uses_d2r_schema() || index < 4).and_then(|r| r.calc.get(index).copied()).unwrap_or(0)
     }
     fn skill_param(&self, skill: i32, index: usize) -> i32 {
         self.skill_txt_row(skill).and_then(|r| r.param.get(index)).copied().unwrap_or(0)

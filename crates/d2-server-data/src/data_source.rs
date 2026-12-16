@@ -36,6 +36,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use d2_compat::{Converter, Profile, Refusal, Rules, StringTables};
 
+use crate::DataProfile;
 use crate::archives::{ArchiveError, ArchiveMember, LegacyArchives};
 use crate::data_tables::{self, CompileError, Diagnostic};
 
@@ -90,6 +91,7 @@ impl FromStr for DataKind {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct DataRoot {
     pub kind: DataKind,
+    pub data_profile: DataProfile,
     pub dir: PathBuf,
     /// The table override directory, in the loose layout.
     pub mod_dir: Option<PathBuf>,
@@ -103,8 +105,14 @@ pub struct DataRoot {
 
 impl DataRoot {
     pub fn new(kind: DataKind, dir: impl Into<PathBuf>) -> Self {
+        let data_profile = if kind == DataKind::D2rNative {
+            DataProfile::D2r34Vanilla
+        } else {
+            DataProfile::Legacy114d
+        };
         Self {
             kind,
+            data_profile,
             dir: dir.into(),
             mod_dir: None,
             unverified_build: false,
@@ -122,6 +130,15 @@ impl DataRoot {
 
     pub fn native_d2r_base(dir: impl Into<PathBuf>) -> Self {
         Self::native_d2r(dir).with_native_base(true)
+    }
+
+    pub const fn data_profile(&self) -> DataProfile {
+        self.data_profile
+    }
+
+    pub fn with_data_profile(mut self, data_profile: DataProfile) -> Self {
+        self.data_profile = data_profile;
+        self
     }
 
     pub fn is_native_d2r(&self) -> bool {
@@ -182,6 +199,7 @@ impl DataRoot {
         if let Some(mod_dir) = &self.mod_dir {
             source = source.with_mod_dir(mod_dir)?;
         }
+        source.data_profile = self.data_profile;
         source.native_base = self.is_native_base();
         source.overlays = overlays;
         source.shared = shared;
@@ -354,6 +372,7 @@ impl MemberStore for LooseDirectory {
 #[derive(Debug)]
 pub struct DataSource {
     kind: DataKind,
+    data_profile: DataProfile,
     store: Box<dyn MemberStore>,
     overlays: Option<Arc<AssetOverlays>>,
     mods: Option<LooseDirectory>,
@@ -502,8 +521,14 @@ impl DataSource {
     }
 
     pub fn from_store(kind: DataKind, store: Box<dyn MemberStore>) -> Self {
+        let data_profile = if kind == DataKind::D2rNative {
+            DataProfile::D2r34Vanilla
+        } else {
+            DataProfile::Legacy114d
+        };
         Self {
             kind,
+            data_profile,
             store,
             overlays: crate::mods::active_overlays(),
             mods: None,
@@ -554,6 +579,10 @@ impl DataSource {
 
     pub fn kind(&self) -> DataKind {
         self.kind
+    }
+
+    pub const fn data_profile(&self) -> DataProfile {
+        self.data_profile
     }
 
     pub fn is_native_d2r(&self) -> bool {

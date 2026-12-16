@@ -94,7 +94,7 @@ fn generic_pet<H: AiHost>(h: &mut H, m: &mut AiMonster, _: &AiParam) {
         return;
     }
     let Some(owner) = h.ai_owner_unit(m.id).filter(|&owner| {
-        h.native_d2r() && matches!(m.class_id, 742..=744) && h.unit_type(owner) == UNIT_PLAYER
+        h.uses_d2r34_rules() && matches!(m.class_id, 742..=744) && h.unit_type(owner) == UNIT_PLAYER
             && h.room(owner).is_some() && h.unit_act(owner) == h.unit_act(m.id) && !h.is_dead(owner)
             && h.call(B::StatsGetCurrentStat, &[owner as i32, UNITSTAT_HITPOINTS, 0]) > 0
             && h.player_pet_type(owner, h.unit_guid(m.id)).is_some()

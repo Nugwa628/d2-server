@@ -218,7 +218,7 @@ fn loaded_body_refreshes_but_only_equipment_sends_item_state() {
             }
         });
         let list = saved.carried_item_list(0);
-        let records = d2_save::item_save::read_item_list(&list, &mut 0, saved.data.item_save.as_ref().unwrap()).unwrap();
+        let records = d2_save::item_save::read_item_list(&list, &mut 0, saved.data.item_save.as_deref().unwrap()).unwrap();
         let mut loot = Loot::new(loot_data(), LOOT_SEED);
         loot.load_corpse_items(0, 0, body, &records, &list, false).unwrap();
         assert_eq!(loot.corpses[0].inventory.items[0].mode == imode::EQUIPMENT, equipped);
@@ -246,7 +246,7 @@ fn recovered_equipment_preserves_partial_resources_only_when_worn() {
             i.page = PAGE_NONE;
         });
         let list = saved.carried_item_list(0);
-        let records = d2_save::item_save::read_item_list(&list, &mut 0, saved.data.item_save.as_ref().unwrap()).unwrap();
+        let records = d2_save::item_save::read_item_list(&list, &mut 0, saved.data.item_save.as_deref().unwrap()).unwrap();
         let mut loot = Loot::new(loot_data(), LOOT_SEED);
         if occupied {
             carry(&mut loot, b"cap ", equipped(1));
@@ -297,7 +297,7 @@ fn recovered_body_equipment_keeps_disabled_only_in_the_backpack() {
         });
     }
     let list = saved.carried_item_list(0);
-    let records = d2_save::item_save::read_item_list(&list, &mut 0, saved.data.item_save.as_ref().unwrap()).unwrap();
+    let records = d2_save::item_save::read_item_list(&list, &mut 0, saved.data.item_save.as_deref().unwrap()).unwrap();
     let mut loot = Loot::new(loot_data(), LOOT_SEED);
     carry(&mut loot, b"cap ", equipped(1));
     loot.load_corpse_items(0, 0, body, &records, &list, false).unwrap();

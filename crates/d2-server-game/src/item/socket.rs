@@ -68,7 +68,7 @@ pub(super) fn restore_runeword_with(tables: &ItemTables, item: &mut Item, ladder
     let required = flag::SOCKETED | flag::IDENTIFIED;
     let saved = item.flags & flag::RUNEWORD != 0;
     if item.socketed.is_empty()
-        || (saved && (tables.is_native() || affix::find_list(item, STATE_RUNEWORD, 0x40).is_none()))
+        || (saved && (tables.uses_d2r_schema() || affix::find_list(item, STATE_RUNEWORD, 0x40).is_none()))
         || item.flags & required != required
         || !tables.item(item.class_id).is_some_and(|row| row.has_inv())
         || !item.socketed.iter().all(|f| f.flags & flag::IDENTIFIED != 0 && is_socketable(tables, f))
@@ -245,7 +245,7 @@ impl Loot {
         container.socketed.push(filler);
 
         // Check the recipe and ladder restriction before activating a runeword.
-        let activate = (!tables.is_native() || inventory.expansion)
+        let activate = (!tables.uses_d2r34_rules() || inventory.expansion)
             && runeword::calculate_runeword(tables, container).is_some_and(|row| row.craftable(ladder, open_host));
         let mut direct = Vec::new();
         let mut replenish_container = None;

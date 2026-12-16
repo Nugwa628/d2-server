@@ -1969,7 +1969,7 @@ impl World<'_> {
     /// The caller checks for living Ancients and removes the encounter's units.
     /// A spent statue stays walkable until room initialization stamps it again.
     pub(crate) fn reset_colossal_objects(&mut self, area: &mut Area, game: &mut Game) {
-        if !area.st.rules.native_d2r || self.population.colossal.altar.is_none() {
+        if !area.st.rules.uses_d2r34_rules() || self.population.colossal.altar.is_none() {
             return;
         }
         self.discard_inactive_colossal();
@@ -2026,7 +2026,7 @@ pub(crate) fn dispatch_event_slot(
             }
             apply_timer_effects(world, area, game, guid, &effects)?;
         }
-        slot::QUEST_ACTIVATION if area.st.rules.native_d2r && (584..=586).contains(&object.class) && object.shape.init == 80 => {
+        slot::QUEST_ACTIVATION if area.st.rules.uses_d2r34_rules() && (584..=586).contains(&object.class) && object.shape.init == 80 => {
             world.wake_colossal_statue(area, game, &object);
         }
         slot::QUEST_ACTIVATION => {

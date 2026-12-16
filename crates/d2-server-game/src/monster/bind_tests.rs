@@ -307,9 +307,9 @@ fn interrupted(mut area: Area) {
         let index = ctx.u(OWNER).states.by_state(216).unwrap();
         ctx.remove_stat_list(OWNER, index);
         assert!(ctx.srv_start_skill(OWNER, BIND));
-        ctx.st.rules.native_d2r = false;
+        ctx.st.rules.runtime_profile = crate::RuntimeProfile::legacy_114d();
         assert!(!ctx.dispatch_srvdofunc(OWNER, BIND, 1, 158));
-        ctx.st.rules.native_d2r = true;
+        ctx.st.rules.runtime_profile = crate::RuntimeProfile::d2r34_vanilla();
         ctx.um(other).set(stat::HITPOINTS, 0);
         assert!(ctx.dispatch_srvdofunc(OWNER, BIND, 1, 158));
         assert!(ctx.st.combat.do_done.contains(&OWNER));

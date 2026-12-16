@@ -11,7 +11,7 @@ fn native_holy_bolt_and_foh_check_each_contact_and_reroll_magic() {
         let launch = |class: i32, missile: i32, skill: i32| {
             let config = LiveGame { difficulty: 0, expansion: true, multiplayer: true };
             let rules = combat.summon.classes.as_ref().unwrap().rules(class, config).unwrap();
-            assert!(rules.native_d2r);
+            assert!(rules.uses_d2r_data());
             let mut caster = placed_archer();
             caster.class = 3;
             caster.room = Some(0);

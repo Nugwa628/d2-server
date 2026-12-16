@@ -85,7 +85,7 @@ fn native_d2r_stats_installed_admission_states_and_loot_agree() {
         let states = StateRules::parse(&gameplay(STATES_MEMBER), &gameplay(BIN_MEMBER)).unwrap();
         check_state_messages(&fields, &states);
         let loot = LootData::load(&mut data).unwrap();
-        let trade = loot.item_save.as_ref().unwrap();
+        let trade = loot.item_save.as_deref().unwrap();
         assert_eq!(fields.rows.len(), 368);
         assert_eq!(loot.tables.stat_save.len(), 368);
         assert_eq!(loot.tables.stat_costs.len(), 368);

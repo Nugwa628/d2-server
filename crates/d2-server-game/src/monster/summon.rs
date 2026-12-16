@@ -832,7 +832,7 @@ impl Ctx<'_> {
             .iter()
             .enumerate()
             .filter(|(_, r)| (r.pettype as i8 as i32) == pet_type)
-            .filter(|(id, _)| !self.st.rules.native_d2r || !skill_demons::requires_demon(*id as i32))
+            .filter(|(id, _)| !self.st.rules.uses_d2r34_rules() || !skill_demons::requires_demon(*id as i32))
             .filter_map(|(id, r)| {
                 let level = own_skill_level(self.st, self.u(owner), id as i32)?;
                 (level > 0).then_some((id as i32, r.petmax, level))
@@ -876,7 +876,7 @@ impl Ctx<'_> {
                 continue;
             }
             // Demon commands require pets but do not grant any slots.
-            if self.st.rules.native_d2r && skill_demons::requires_demon(skill) {
+            if self.st.rules.uses_d2r34_rules() && skill_demons::requires_demon(skill) {
                 continue;
             }
             let calc = if level > 0 { self.skill_calc_value(owner, row.petmax, skill, level).max(1) } else { 0 };
@@ -1490,7 +1490,7 @@ impl Ctx<'_> {
     /// Copy only the owner's bonuses selected by the summon skill at cast time.
     pub(super) fn apply_summon_passives(&mut self, owner: UnitId, summon: UnitId, skill_id: i32, level: i32, row: &SkillRow) {
         let stat_count = self.summon_rules().map_or(0, |r| r.stat_events.len() as i32);
-        let extra = self.summon_rules().filter(|_| self.st.rules.native_d2r)
+        let extra = self.summon_rules().filter(|_| self.st.rules.uses_d2r34_rules())
             .and_then(|r| r.native_passives.get(skill_id as usize)).copied();
         let bonuses = extra.into_iter().flatten().filter(|&(id, _)| {
             // Native summons specify individual sunder, mastery and pierce formulas.
@@ -1777,7 +1777,7 @@ impl Ctx<'_> {
         let mode = self.u(player).mode;
         self.combat_rules().is_some()
             && (matches!(mode, pmode::NEUTRAL | pmode::TOWN_NEUTRAL | pmode::WALK | pmode::RUN)
-                || mode == pmode::TOWN_WALK && !self.st.rules.native_d2r)
+                || mode == pmode::TOWN_WALK && !self.st.rules.uses_d2r34_rules())
     }
 
     /// Start the selected hand's skill on a ground item using its position as the target point.
@@ -1816,10 +1816,10 @@ impl Ctx<'_> {
         self.cancel_interaction(player);
         // The click still starts mode processing. Target validation clears an
         // unselectable object before the start function tests for a target.
-        if !self.st.rules.native_d2r {
+        if !self.st.rules.uses_d2r34_rules() {
             self.st.combat.summon.item_target.remove(&player);
         }
-        if targetable || self.st.rules.native_d2r {
+        if targetable || self.st.rules.uses_d2r34_rules() {
             self.st.combat.summon.object_target.insert(player, guid);
         } else {
             self.st.combat.summon.object_target.remove(&player);
@@ -2308,7 +2308,7 @@ impl crate::monster::live::Area {
     pub(crate) fn telekinesis_pick(&mut self, game: &mut crate::egress::frame::Game, client: usize, guid: u32) {
         let Some((unit, picker)) = self.picker(game, client) else { return };
         let Some(loot) = self.st.loot.as_mut() else { return };
-        let ammunition = !self.st.rules.native_d2r && loot.can_refill_arms(guid);
+        let ammunition = !self.st.rules.uses_d2r34_rules() && loot.can_refill_arms(guid);
         loot.pick_to_inventory(&mut self.st.map, client, &picker, guid);
         self.st.combat.summon.telekinesis_done.push((client, guid));
         let frame = game.frame;
@@ -2316,7 +2316,7 @@ impl crate::monster::live::Area {
             self.st.events.push(Event::Unported { frame, unit, what });
         }
         let inventory = loot.inventory(client);
-        if !self.st.rules.native_d2r && (inventory.sound.is_some() || inventory.refresh) {
+        if !self.st.rules.uses_d2r34_rules() && (inventory.sound.is_some() || inventory.refresh) {
             crate::egress::frame::link_unit(game, client);
         }
         for packet in std::mem::take(&mut inventory.direct) {

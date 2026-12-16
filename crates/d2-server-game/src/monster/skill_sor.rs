@@ -336,7 +336,7 @@ impl Ctx<'_> {
                     let aim = self.ranged_release_aim(player);
                     if aim.0 == 0 || aim.1 == 0 {
                         false
-                    } else if self.st.rules.native_d2r || row.native {
+                    } else if self.st.rules.uses_d2r34_rules() {
                         !self.in_town_near(player, aim)
                     } else {
                         // Hydra must resolve the point locally before paying the cast cost.
@@ -649,7 +649,7 @@ impl Ctx<'_> {
         if row.aurastat[0] < -1 || row.aurastate < 0 {
             return false;
         }
-        let hex = self.st.rules.native_d2r && skill_hex::is_hex(skill_id);
+        let hex = self.st.rules.uses_d2r34_rules() && skill_hex::is_hex(skill_id);
         if hex {
             self.update_state_group(player, row.aurastate, false);
         }
@@ -772,7 +772,7 @@ impl Ctx<'_> {
     /// A player can lift an item or start interacting after paying for the cast.
     /// Check readiness at the action frame, before consuming the target or rolling damage.
     fn telekinesis_busy(&self, player: UnitId) -> bool {
-        !self.st.rules.native_d2r && crate::monster::live::quest_hooks::player_trade_busy(self.st, player)
+        !self.st.rules.uses_d2r34_rules() && crate::monster::live::quest_hooks::player_trade_busy(self.st, player)
     }
 
     /// Telekinesis requires an attackable unit and both endpoints outside town. Roll knockback on
@@ -1049,7 +1049,7 @@ impl Ctx<'_> {
     }
 
     fn colossal_storm(&self, caster: UnitId, skill: i32, row: &SkillRow) -> bool {
-        skill == COLOSSAL_THUNDER_STORM && self.st.rules.native_d2r && row.native && self.u(caster).kind == UNIT_MONSTER
+        skill == COLOSSAL_THUNDER_STORM && self.uses_d2r34_skill(row) && self.u(caster).kind == UNIT_MONSTER
     }
 
     /// Each strike inherits the original cast even after the monster has selected another skill.
@@ -1296,11 +1296,11 @@ impl Ctx<'_> {
                 3 => self.apply_hit_damage(unit, other, event),
                 24 => self.sor_aura_mana_absorb(unit, other, damage.as_deref_mut(), event),
                 25 => self.cyclone_armor_absorb(unit, other, damage.as_deref_mut(), event),
-                33 | 34 if self.st.rules.native_d2r && event.skill == skill_sigil::DEATH => {
+                33 | 34 if self.st.rules.uses_d2r34_rules() && event.skill == skill_sigil::DEATH => {
                     self.sigil_event(unit, damage.as_deref_mut(), event)
                 }
-                36 | 37 | 39 | 40 if self.st.rules.native_d2r => self.hex_event(unit, other, damage.as_deref_mut(), event),
-                38 if self.st.rules.native_d2r && event.skill == skill_pet::HEALTH_LINK => {
+                36 | 37 | 39 | 40 if self.st.rules.uses_d2r34_rules() => self.hex_event(unit, other, damage.as_deref_mut(), event),
+                38 if self.st.rules.uses_d2r34_rules() && event.skill == skill_pet::HEALTH_LINK => {
                     self.health_link_event(unit, other, damage.as_deref_mut(), event)
                 }
                 4 | 5 | 22 | 23 | 26 | 27 => self.nec_event(unit, other, damage.as_deref_mut(), event).unwrap_or(0),

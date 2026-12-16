@@ -49,9 +49,9 @@ fn throwing_axe(combat: &CombatRules) {
     area.with_ctx(|ctx| {
         ctx.um(1).target = Some(0);
         let axe = ctx.mon_creating_a_missile(1, 731, skill::ATTACK, 1).unwrap();
-        ctx.st.rules.native_d2r = false;
+        ctx.st.rules.runtime_profile = crate::RuntimeProfile::legacy_114d();
         assert_eq!(ctx.missile_hit_function(axe, Some(0)), None);
-        ctx.st.rules.native_d2r = true;
+        ctx.st.rules.runtime_profile = crate::RuntimeProfile::d2r34_vanilla();
         ctx.st.combat.summon.freed.insert(1);
         assert_eq!(ctx.missile_hit_function(axe, None), Some(3));
         assert_eq!(ctx.st.combat.missile_counter, axe);
@@ -122,7 +122,7 @@ fn overlapping_missiles(combat: &CombatRules) {
 // Keep the same missile IDs to isolate the edition switch from table selection.
 fn legacy_collision_rules(combat: &CombatRules) {
     let mut area = field(combat);
-    area.st.rules.native_d2r = false;
+    area.st.rules.runtime_profile = crate::RuntimeProfile::legacy_114d();
     area.with_ctx(|ctx| {
         assert!(!ctx.colossal_cast(1, 406, 1));
         ctx.spawn_missile_function_at(1, 414, 13);

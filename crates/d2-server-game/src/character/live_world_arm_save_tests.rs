@@ -50,7 +50,7 @@ fn saved_arm_checks_affix_level_before_owner_and_observer_equips() {
     // side of the threshold. Only the initial owner update carries RELOAD.
     for (level, was_disabled) in [(required - 1, false), (required - 1, true), (required, true)] {
         let disabled = level < required;
-        let records = read_item_list(&list, &mut 0, tables.item_save.as_ref().unwrap()).unwrap();
+        let records = read_item_list(&list, &mut 0, tables.item_save.as_deref().unwrap()).unwrap();
         assert_eq!(records[0].flags & flag::DISABLED != 0, was_disabled);
         player.items = Some((records, list));
         player.client.level = u16::from(level);
@@ -184,7 +184,7 @@ fn only_a_matching_active_weapon_overrides_right_before_left() {
     for primary in [None, Some(u32::MAX), Some(shield), Some(alternate), Some(weapon)] {
         loot.inventory(0).primary_weapon = primary;
         let list = loot.carried_item_list(0);
-        let records = d2_save::item_save::read_item_list(&list, &mut 0, data.item_save.as_ref().unwrap()).unwrap();
+        let records = d2_save::item_save::read_item_list(&list, &mut 0, data.item_save.as_deref().unwrap()).unwrap();
         let slots: Vec<_> = records.iter().map(|r| r.body_loc).collect();
         assert_eq!(slots, if primary == Some(weapon) { [11, 5, 4] } else { [11, 4, 5] });
     }

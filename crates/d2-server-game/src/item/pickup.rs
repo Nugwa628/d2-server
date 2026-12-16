@@ -111,8 +111,10 @@ impl Picker {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Inventory {
     pub(crate) client: usize,
-    /// Native characters roll back a trade using item units, including a previously empty inventory.
+    /// The character uses the D2R item data and wire framing (a `DataProfile` property, not the mechanics).
     pub(crate) native: bool,
+    /// Explicit profile; `None` derives the rules from `native`.
+    pub(crate) runtime_profile: Option<crate::RuntimeProfile>,
     /// Carried gold.
     pub(crate) gold: i32,
     /// The gold the client's vitals unit last took ([`Loot::sync_vitals_gold`]).
@@ -294,6 +296,25 @@ fn same_potion_type(tables: &ItemTables, a: i32, b: i32) -> bool {
 }
 
 impl Inventory {
+    /// The D2R item data and wire framing (a `DataProfile` question).
+    pub(crate) fn uses_d2r_data(&self) -> bool {
+        self.native
+    }
+
+    pub(crate) fn runtime_profile(&self) -> crate::RuntimeProfile {
+        self.runtime_profile.unwrap_or_else(|| crate::RuntimeProfile::from_native_flag(self.native))
+    }
+
+    /// The D2R 3.4 mechanics (a `GameRules` question).
+    pub(crate) fn uses_d2r34_rules(&self) -> bool {
+        self.runtime_profile().uses_d2r34_rules()
+    }
+
+    pub(crate) fn set_runtime_profile(&mut self, profile: crate::RuntimeProfile) {
+        self.native = profile.uses_d2r_data();
+        self.runtime_profile = Some(profile);
+    }
+
     /// Each inventory sound replaces the previous sound and its listener.
     pub(crate) fn set_owner_sound(&mut self, sound: u16) {
         self.sound = Some(sound);
@@ -364,7 +385,7 @@ impl Inventory {
     /// A pickup can reclaim an item dropped earlier this frame. Cursor and
     /// storage commands precede equipment and belt commands on the same item.
     fn queue_pickup(&mut self, guid: u32, update: Update) {
-        if !self.native
+        if !self.uses_d2r_data()
             && let Some((_, pending)) = self.updates.iter_mut().find(|(g, _)| *g == guid)
             && pending.survives_drop()
         {
@@ -393,8 +414,22 @@ impl Loot {
         if let Some(i) = self.inventories.iter().position(|inv| inv.client == client) {
             return &mut self.inventories[i];
         }
-        self.inventories.push(Inventory { client, skills: DEFAULT_ITEM_SKILLS.to_vec(), ..Inventory::default() });
+        let runtime_profile = self.runtime_profile;
+        let native = runtime_profile.is_some_and(|profile| profile.uses_d2r_data());
+        self.inventories.push(Inventory { client, native, runtime_profile, skills: DEFAULT_ITEM_SKILLS.to_vec(), ..Inventory::default() });
         self.inventories.last_mut().expect("pushed")
+    }
+
+    /// Run every current and future inventory of the game with `profile`.
+    pub(crate) fn set_runtime_profile(&mut self, profile: crate::RuntimeProfile) {
+        self.runtime_profile = Some(profile);
+        for inventory in &mut self.inventories {
+            inventory.set_runtime_profile(profile);
+        }
+    }
+
+    pub(crate) fn runtime_profile(&self) -> crate::RuntimeProfile {
+        self.runtime_profile.unwrap_or_else(|| self.data.tables.runtime_profile())
     }
 
     /// Release collision, queue room removal and return the ground item.
@@ -781,6 +816,7 @@ impl Loot {
         let mut packets = Vec::new();
         let mut unported = Vec::new();
         let Some(inventory) = self.inventories.iter_mut().find(|inv| inv.client == client) else { return packets };
+        let d2r_data = inventory.uses_d2r_data();
         if inventory.refresh {
             // Appending updates preserves insertion order, including during load.
             for &(guid, update) in &inventory.updates {
@@ -788,7 +824,7 @@ impl Loot {
                 // the pickup, even if the same item has already moved again.
                 if update == UPDATE_PICKED_FROM_GROUND
                     && let Some(item) = inventory.items.iter_mut().find(|i| i.guid == guid)
-                    && (!inventory.native || item.mode == mode::CURSOR)
+                    && (!d2r_data || item.mode == mode::CURSOR)
                 {
                     item.pos = (0, 0);
                 }
@@ -796,7 +832,7 @@ impl Loot {
                 let item = inventory.items.iter().chain(&inventory.removed).find(|i| i.guid == guid);
                 let item = match item {
                     Some(item) => item,
-                    None if !inventory.native && update.survives_drop() => {
+                    None if !d2r_data && update.survives_drop() => {
                         let Some(ground) = self.items.iter_mut().find(|g| g.item.guid == guid) else { continue };
                         // The owner's pickup clears the live coordinates even in ground mode.
                         // The room link and the collision stamp stay at the drop site.
@@ -840,7 +876,7 @@ impl Loot {
                 }
                 // A shared deposit retires the whole tree. A cursor lift still
                 // needs the fillers because the player keeps the parent.
-                if inventory.native
+                if d2r_data
                     && update == super::trade::UPDATE_TAKEN_FROM_CONTAINER
                     && matches!(item.previous_page, PAGE_INVENTORY | super::save::PAGE_STASH)
                     && item.flags & super::generate::flag::REMOVED != 0
@@ -895,6 +931,7 @@ impl Loot {
             ground.refresh = false;
         }
         for inventory in &mut self.inventories {
+            let d2r_data = inventory.uses_d2r_data();
             // Reset vacated body slots and transient flags before deleting removed items.
             for &(guid, update) in &inventory.updates {
                 if let Some(item) = inventory.items.iter_mut().find(|i| i.guid == guid) {
@@ -902,7 +939,7 @@ impl Loot {
                         item.body_loc = 0;
                     }
                     item.flags &= !END_OF_UPDATE_CLEARED_FLAGS;
-                } else if !inventory.native && update.survives_drop()
+                } else if !d2r_data && update.survives_drop()
                     && let Some(ground) = self.items.iter_mut().find(|g| g.item.guid == guid)
                 {
                     ground.item.flags &= !END_OF_UPDATE_CLEARED_FLAGS;

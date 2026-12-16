@@ -360,7 +360,7 @@ fn cube_output(ctx: &mut Ctx<'_>, text: &[u8], rec: &mut [u8], base: usize, at: 
         Some(2)
     } else if item.eq_ignore_ascii_case(b"Pandemonium Finale Portal") {
         Some(3)
-    } else if ctx.is_native() && item.eq_ignore_ascii_case(b"Red Portal") {
+    } else if ctx.uses_d2r_schema() && item.eq_ignore_ascii_case(b"Red Portal") {
         Some(4)
     } else if item == b"usetype" {
         Some(0xff)

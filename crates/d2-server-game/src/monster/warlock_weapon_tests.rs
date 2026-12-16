@@ -20,7 +20,7 @@ fn field(combat: CombatRules, positions: &[(i32, i32)]) -> Area {
     map.add_room(RoomGrid::new(80, 80, 80, 60, false));
     map.adjacent = vec![vec![0]];
     let mut rules = crate::monster::live_tests::fixture_rules();
-    rules.native_d2r = true;
+    rules.runtime_profile = crate::RuntimeProfile::d2r34_vanilla();
     rules.class.flags2 |= 1 << crate::monster::tables::flag::IS_ATT;
     rules.class.min_hp = [200; 3];
     rules.class.max_hp = [200; 3];
@@ -251,9 +251,9 @@ fn warp_resolves_at_impact_with_one_cooldown_and_one_area_roll() {
 #[test]
 fn native_weapon_gate_rejects_empty_or_broken_arms_and_legacy_dispatch() {
     let mut area = field(synthetic(), &[]);
-    area.st.rules.native_d2r = false;
+    area.st.rules.runtime_profile = crate::RuntimeProfile::legacy_114d();
     area.with_ctx(|ctx| assert!(!ctx.dispatch_srvdofunc(0, ECHO, 1, 166)));
-    area.st.rules.native_d2r = true;
+    area.st.rules.runtime_profile = crate::RuntimeProfile::d2r34_vanilla();
     area.st.combat.arms.get_mut(&0).unwrap().weapon.as_mut().unwrap().broken = true;
     for _ in 0..2 {
         area.with_ctx(|ctx| {

@@ -27,7 +27,7 @@ fn equip_type_bonuses(area: &mut Area, ty: i32, parent: i32, other: i32) {
         }
     });
     let list = writer.carried_item_list(0);
-    let records = d2_save::item_save::read_item_list(&list, &mut 0, data.item_save.as_ref().unwrap()).unwrap();
+    let records = d2_save::item_save::read_item_list(&list, &mut 0, data.item_save.as_deref().unwrap()).unwrap();
     let mut loot = Loot::new(data, inventory_moves::LOOT_SEED);
     assert_eq!(loot.restore_carried(0, &records, 0).len(), 1);
     area.st.loot = Some(loot);

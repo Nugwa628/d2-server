@@ -6,6 +6,8 @@
 
 use std::collections::HashMap;
 
+use crate::DataProfile;
+
 /// The lookups the table compiler builds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum LinkId {
@@ -67,13 +69,19 @@ pub(crate) enum LinkMisuse {
     NamesInCodeLookup,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct TxtLink {
     /// `(code, index)` sorted by the code read as a little-endian `u32`.
     codes: Vec<(u32, i32)>,
     names: HashMap<Vec<u8>, i32>,
-    native: bool,
+    data_profile: DataProfile,
     records: i32,
+}
+
+impl Default for TxtLink {
+    fn default() -> Self {
+        Self::for_profile(DataProfile::Legacy114d)
+    }
 }
 
 /// The case fold names are compared under: ASCII letters fold to lower case and every byte from
@@ -91,10 +99,13 @@ pub(crate) fn fold_name(name: &[u8]) -> Vec<u8> {
 }
 
 impl TxtLink {
+    pub(crate) fn for_profile(data_profile: DataProfile) -> Self {
+        Self { codes: Vec::new(), names: HashMap::new(), data_profile, records: 0 }
+    }
+
     fn name_key(&self, name: &[u8]) -> Vec<u8> {
-        if self.native {
-            // Native table keys can differ beyond the classic buffer. Preserve
-            // non-ASCII bytes, just as the game's native treasure lookup does.
+        if self.data_profile.is_d2r_schema() {
+            // Preserve full length and non-ASCII bytes for D2R schema lookups.
             let end = name.iter().position(|&b| b == 0).unwrap_or(name.len());
             name[..end].to_ascii_lowercase()
         } else {
@@ -176,24 +187,39 @@ impl TxtLink {
 }
 
 /// The lookups that exist at one point of the load order.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct Links {
     links: HashMap<LinkId, TxtLink>,
-    native: bool,
+    data_profile: DataProfile,
+}
+
+impl Default for Links {
+    fn default() -> Self {
+        Self::for_profile(DataProfile::Legacy114d)
+    }
 }
 
 impl Links {
-    pub(crate) fn native() -> Self {
-        Self { native: true, ..Self::default() }
+    pub(crate) fn for_profile(data_profile: DataProfile) -> Self {
+        Self { links: HashMap::new(), data_profile }
     }
 
-    pub(crate) fn is_native(&self) -> bool {
-        self.native
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn native() -> Self {
+        Self::for_profile(DataProfile::D2r34Vanilla)
+    }
+
+    pub(crate) const fn data_profile(&self) -> DataProfile {
+        self.data_profile
+    }
+
+    pub(crate) const fn uses_d2r_schema(&self) -> bool {
+        self.data_profile().is_d2r_schema()
     }
 
     /// Creates `id` empty, replacing an earlier one.
     pub(crate) fn create(&mut self, id: LinkId) {
-        self.links.insert(id, TxtLink { native: self.native, ..TxtLink::default() });
+        self.links.insert(id, TxtLink::for_profile(self.data_profile));
     }
 
     pub(crate) fn remove(&mut self, id: LinkId) {
@@ -231,6 +257,7 @@ pub(crate) fn pad_code(text: &[u8]) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::{LinkId, Links, NAME_LEN};
+    use crate::DataProfile;
 
     #[test]
     fn native_names_distinguish_suffixes_across_insertion_and_lookup() {
@@ -238,7 +265,11 @@ mod tests {
         let prefix = "A".repeat(NAME_LEN);
         let first = format!("{prefix} alpha");
         let second = format!("{prefix} bravo");
-        for (mut links, expected) in [(Links::default(), 0), (Links::native(), 1)] {
+        for (mut links, expected) in [
+            (Links::default(), 0),
+            (Links::native(), 1),
+            (Links::for_profile(DataProfile::D2r34Extended), 1),
+        ] {
             links.create(id);
             let link = links.get_mut(id).unwrap();
             assert_eq!(link.add_name(first.as_bytes()).unwrap(), 0);
