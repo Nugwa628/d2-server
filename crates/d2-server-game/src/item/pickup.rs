@@ -370,19 +370,24 @@ impl Inventory {
         tables.item(item.class_id).is_some()
     }
 
-    /// Use the capacity of the equipped belt or belts.txt row 2 without a belt.
-    pub(crate) fn find_belt_slot(&self, tables: &ItemTables, item: &Item) -> Option<i32> {
-        let row = tables.item(item.class_id)?;
-        if !tables.item_type_row(item.item_type).is_some_and(|t| t.beltable()) || row.inv_width() != 1 || row.inv_height() != 1 {
-            return None;
-        }
+    /// The cells of the equipped belt, or of belts.txt row 2 without a belt.
+    pub(crate) fn belt_boxes(&self, tables: &ItemTables) -> Option<i32> {
         let line = self
             .items
             .iter()
             .find(|i| i.mode == mode::EQUIPMENT && i.body_loc == super::equip::body::BELT)
             .and_then(|b| tables.item(b.class_id))
             .map_or(NO_BELT_ROW, |r| usize::from(r.belt()));
-        let boxes = i32::from(*tables.belt_boxes.get(line)?).min(BELT_CELLS);
+        Some(i32::from(*tables.belt_boxes.get(line)?).min(BELT_CELLS))
+    }
+
+    /// Use the capacity of the equipped belt or belts.txt row 2 without a belt.
+    pub(crate) fn find_belt_slot(&self, tables: &ItemTables, item: &Item) -> Option<i32> {
+        let row = tables.item(item.class_id)?;
+        if !tables.item_type_row(item.item_type).is_some_and(|t| t.beltable()) || row.inv_width() != 1 || row.inv_height() != 1 {
+            return None;
+        }
+        let boxes = self.belt_boxes(tables)?;
         for column in 0..4 {
             if self.belt_cell(column).is_some_and(|other| same_potion_type(tables, item.class_id, other.class_id)) {
                 let mut slot = column;

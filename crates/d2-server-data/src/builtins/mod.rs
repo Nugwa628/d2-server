@@ -46,6 +46,15 @@ impl BuiltinConfigStore {
             .insert(mod_id.to_owned(), config);
     }
 
+    /// The `[config]` table of the first mod (by id) that enabled `builtin`.
+    pub fn enabled_config(&self, builtin: &str) -> Option<(String, ModConfig)> {
+        let by_mod = self.by_mod.read().unwrap_or_else(|e| e.into_inner());
+        by_mod
+            .iter()
+            .find(|(_, config)| config.get_bool(&format!("{builtin}.enabled")).unwrap_or(false))
+            .map(|(mod_id, config)| (mod_id.clone(), config.clone()))
+    }
+
     /// Whether `mod_id` set `enabled = true` in its `[config.<builtin>]` table.
     pub fn is_enabled(&self, mod_id: &str, builtin: &str) -> bool {
         self.by_mod

@@ -36,7 +36,7 @@ use crate::{
         CAIN_CLASSES, GAMBLE_CLASSES, HIRE_CLASSES, NO_TRADE_REFRESH, NpcTables, REPAIR_CLASSES, RESURRECT_CLASSES, TRADE_CLASSES,
         packets::{self, result},
         price::{self, PriceCtx},
-        rolls,
+        rolls, stock,
         store::{self, NpcControl},
     },
     seed::Seed,
@@ -862,17 +862,16 @@ impl LiveWorld {
     }
 
     /// Fill the vendor's shared stock.
-    fn fill_npc_store(&mut self, view: &NpcView, who: &Who, data: &LootData, tables: &NpcTables) {
+    fn fill_npc_store(&mut self, view: &NpcView, who: &Who, _data: &LootData, tables: &NpcTables) {
+        let host_tick = self.area.st.ai.host_tick();
         let Some(npc) = self.npc.control.npc(view.class) else { return };
-        npc.last_tick = self.area.st.ai.host_tick();
-        let Some(store) = npc.store else { return };
-        let act = npc.act;
-        let Some(vendor) = tables.vendors.get(store.vendor) else { return };
+        npc.last_tick = host_tick;
         let player_level = who.picker.level;
-        let store_level = rolls::act_capped_level(self.difficulty, Some(act), player_level.wrapping_add(5));
-        let expansion = self.area.st.rules.expansion;
-        let mut host = StoreFill { world: self, view: *view, data, tables, expansion };
-        rolls::fill_store(&mut host, &data.tables, vendor, store_level, player_level, if expansion { 0x65 } else { 2 });
+        let store_level = rolls::act_capped_level(self.difficulty, Some(npc.act), player_level.wrapping_add(5));
+        let (difficulty, expansion, closed_non_ladder) = (self.difficulty, self.area.st.rules.expansion, self.area.st.closed_non_ladder());
+        let Some(loot) = self.area.st.loot.as_mut() else { return };
+        let mut world = stock::StockWorld { seed: self.rng.npc_control(), loot, tables, difficulty, expansion, closed_non_ladder };
+        stock::fill_shared_stock(&mut world, npc, store_level, player_level);
     }
 
     /// Roll fourteen gamble items, repair them and place them unidentified in the player's private
@@ -1999,67 +1998,6 @@ impl LiveWorld {
                     npc.last_tick = tick;
                 }
             }
-        }
-    }
-}
-
-/// Generate shared store stock for the live world.
-struct StoreFill<'a> {
-    world: &'a mut LiveWorld,
-    view: NpcView,
-    data: &'a LootData,
-    tables: &'a NpcTables,
-    expansion: bool,
-}
-
-impl rolls::StoreHost for StoreFill<'_> {
-    fn control(&mut self) -> &mut crate::seed::Seed {
-        self.world.rng.npc_control()
-    }
-
-    /// Generate a vendor item using the selected quality and item and player levels.
-    fn generate(&mut self, code: u32, quality: i32, item_level: i32, player_level: i32) -> Option<u32> {
-        let t = &self.data.tables;
-        let difficulty = self.world.difficulty;
-        let target = rolls::store_upgrade(self.world.rng.npc_control(), t, code, difficulty, self.expansion, item_level, player_level);
-        let class = t.class_from_code(target)?;
-        let mut quality = quality;
-        let mut created = None;
-        let mut retry = 0;
-        while retry < 2 {
-            let closed_non_ladder = self.world.area.st.closed_non_ladder();
-            let loot = self.world.area.st.loot.as_mut()?;
-            let mut accepted = None;
-            for _ in 0..5 {
-                let mut ctx = store::template_context(class, quality, item_level, self.expansion, difficulty, self.view.class);
-                ctx.closed_non_ladder = closed_non_ladder;
-                let item = store::create_from_template(loot, t, &ctx)?;
-                if !store::cracked(self.tables, &item) {
-                    accepted = Some(item);
-                    break;
-                }
-            }
-            let item = accepted?;
-            if t.item(item.class_id).map(|r| r.code()) != Some(target) {
-                quality = store::RETRY_QUALITY;
-                retry += 1;
-                continue;
-            }
-            created = Some(item);
-            break;
-        }
-        let item = created?;
-        let npc = self.world.npc.control.npc(self.view.class)?;
-        store::stock_item(t, npc, item)
-    }
-
-    fn fill_quantity(&mut self, guid: u32) {
-        let t = &self.data.tables;
-        let Some(npc) = self.world.npc.control.npc(self.view.class) else { return };
-        if let Some(item) = npc.items.iter_mut().find(|i| i.guid == guid)
-            && let Some(row) = t.item(item.class_id)
-        {
-            item.set(stat::QUANTITY, row.max_stack());
         }
     }
 }

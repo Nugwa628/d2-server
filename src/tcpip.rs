@@ -805,8 +805,7 @@ pub(crate) fn native_profile_for(build: Option<u32>, shared_stash: bool, data_pr
     Ok(profile)
 }
 
-/// A game that listens only on loopback is single-player; any other address is a LAN host. A
-/// listener without an address stays server-managed.
+/// A loopback-only listener is single-player, any other address a LAN host, no address server-managed.
 fn listener_session_policy(listener: &TcpListener) -> d2_mod::SessionPolicy {
     match listener.local_addr() {
         Ok(addr) if addr.ip().is_loopback() => d2_mod::SessionPolicy::SinglePlayer,
@@ -1386,8 +1385,12 @@ impl MultiPeerApplication for TcpIpApplication<'_> {
         channel_id: u16,
         payload: Vec<u8>,
     ) -> io::Result<()> {
-        if let Some(world) = self.live.installed() {
-            world.handle_mod_message(peer, channel_id, &payload);
+        let Some(world) = self.live.installed() else { return Ok(()) };
+        let hero = self.seats.iter_mut().find(|s| s.peer == peer && s.loaded && !s.native_save_failed)
+            .and_then(|seat| seat.admission.as_mut()).and_then(|admission| admission.as_mut().ok());
+        match hero.and_then(Admission::mod_stash) {
+            Some(mut account) => world.handle_mod_message_with_stash(peer, channel_id, &payload, Some(&mut account)),
+            None => world.handle_mod_message(peer, channel_id, &payload),
         }
         Ok(())
     }

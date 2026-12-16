@@ -51,6 +51,4 @@ The skill ids are D2R-added, so there is no vanilla skill name (`n/a`). Slot is 
 
 Totals: 32 rows, 8 switched, 24 kept. No class B or C site exists in this lane.
 
-Not switched on purpose: the dispatch entries in `skill_cast.rs` (`dispatch_srvdofunc`, owner m2-21-cast) still
-test `uses_d2r34_rules()` before routing Bind and the demon skills here, so under `Classic113cExtended` those casts
-reach this lane only once that file follows the same recipe.
+Dispatch status: the matching dispatch entries in `skill_cast.rs` (`dispatch_srvdofunc`, audited in `skill_cast.md`) now test `runs_d2r_added_content()`, so Bind and the demon skills route cleanly to these modules under `Classic113cExtended`.

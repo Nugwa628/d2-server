@@ -386,6 +386,13 @@ fn with_active_bridge<R>(
     }
 }
 
+static ACTIVE_BUILTIN_CONFIG: RwLock<Option<Arc<crate::builtins::BuiltinConfigStore>>> = RwLock::new(None);
+
+/// The `[config]` tables of the loaded mod packages, for the world's builtin settings.
+pub fn active_builtin_config() -> Option<Arc<crate::builtins::BuiltinConfigStore>> {
+    ACTIVE_BUILTIN_CONFIG.read().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
 /// Hands each enabled package's `[config]` table to the builtins before they are enabled.
 fn load_builtin_config(
     manager: &ModManager,
@@ -773,6 +780,7 @@ pub fn init_server_mods(
         .discover_dir(dir)
         .map_err(|err| io::Error::other(format!("failed to discover mods in {}: {err}", dir.display())))?;
     load_builtin_config(&manager, &builtin_config).inspect_err(|_| manager.disable_all())?;
+    *ACTIVE_BUILTIN_CONFIG.write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&builtin_config));
     let enabled = manager
         .enable_all()
         .map_err(|err| io::Error::other(format!("failed to enable mods in {}: {err}", dir.display())))?;

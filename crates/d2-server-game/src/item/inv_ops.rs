@@ -44,7 +44,7 @@ pub(crate) fn inventory_full_message_packet() -> Vec<u8> {
 }
 
 /// Belt items must be marked beltable and occupy one cell.
-fn is_beltable_1x1(tables: &ItemTables, item: &Item) -> bool {
+pub(crate) fn is_beltable_1x1(tables: &ItemTables, item: &Item) -> bool {
     tables.item_type_row(item.item_type).is_some_and(|t| t.beltable())
         && tables.item(item.class_id).is_some_and(|r| r.inv_width() == 1 && r.inv_height() == 1)
 }
@@ -382,11 +382,18 @@ impl Loot {
             return Status::Ok;
         }
 
+        self.put_container_item_in_belt(client, player_guid, guid, slot)
+    }
+
+    /// Move the grid item `guid` into the empty belt cell `slot`; the caller has checked size, cell and page.
+    pub(crate) fn put_container_item_in_belt(&mut self, client: usize, player_guid: u32, guid: u32, slot: i32) -> Status {
+        let data = std::sync::Arc::clone(&self.data);
+        let tables = &data.tables;
         let inv = self.inventory(client);
         let Some(idx) = inv.position(guid) else {
             return Status::BadData;
         };
-        if inv.items[idx].page != PAGE_INVENTORY || inv.items[idx].mode != mode::CONTAINER {
+        if inv.items[idx].page != PAGE_INVENTORY && !tables.inventory_grids.is_extra_page(inv.items[idx].page) || inv.items[idx].mode != mode::CONTAINER {
             return Status::BadData;
         }
         if !is_beltable_1x1(tables, &inv.items[idx]) || inv.belt_cell(slot).is_some() {
@@ -394,7 +401,7 @@ impl Loot {
         }
 
         // Auto-belting also records the withdrawal for later use after the item leaves the belt.
-        inv.items[idx].previous_page = PAGE_INVENTORY;
+        inv.items[idx].previous_page = inv.items[idx].page;
         let mut unported = Vec::new();
         match serialize::item_unit_packet(tables, &inv.items[idx], action::REMOVE_FROM_CONTAINER, 0, (UNIT_PLAYER, player_guid)) {
             Some(pkt) => inv.direct.push(pkt),

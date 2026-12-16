@@ -3,6 +3,7 @@
 pub(crate) mod packets;
 pub(crate) mod price;
 pub(crate) mod rolls;
+pub(crate) mod stock;
 pub(crate) mod store;
 #[cfg(test)]
 mod tests;

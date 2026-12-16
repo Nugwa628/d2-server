@@ -313,6 +313,23 @@ struct Page {
     rects: Vec<[u8; 4]>,
 }
 
+/// One extra player page as the host's inventory grids take it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExtraPageSpec {
+    pub page_id: u8,
+    pub cols: u8,
+    pub rows: u8,
+    /// Charm rectangles as `[x, y, width, height]`.
+    pub charm_rects: Vec<[u8; 4]>,
+}
+
+/// The extra pages the enabled `player-pages` package configures; an invalid table is an error.
+pub fn configured_pages(store: &BuiltinConfigStore) -> ModResult<Vec<ExtraPageSpec>> {
+    let Some((mod_id, _)) = store.enabled_config(PLAYER_PAGES_NAME) else { return Ok(Vec::new()) };
+    let pages = parse_pages(config_list(store, &mod_id, "player-pages.pages")?)?;
+    Ok(pages.into_iter().map(|p| ExtraPageSpec { page_id: p.id, cols: p.cols, rows: p.rows, charm_rects: p.rects }).collect())
+}
+
 fn overlaps(a: [u8; 4], b: [u8; 4]) -> bool {
     let (ax, ay, aw, ah) = (u16::from(a[0]), u16::from(a[1]), u16::from(a[2]), u16::from(a[3]));
     let (bx, by, bw, bh) = (u16::from(b[0]), u16::from(b[1]), u16::from(b[2]), u16::from(b[3]));
@@ -362,9 +379,13 @@ fn encode_page(page: &Page) -> Vec<u8> {
     out
 }
 
-/// The bridge location of a page; extra pages have none yet and fail closed.
+/// The bridge location of a page id: the backpack or one of the extra page ids; anything else fails closed.
 fn bridge_location(page: u8) -> Option<ItemLocation> {
-    (page == BACKPACK_PAGE).then_some(ItemLocation::Inventory)
+    if page == BACKPACK_PAGE {
+        Some(ItemLocation::Inventory)
+    } else {
+        EXTRA_PAGE_IDS.contains(&page).then_some(ItemLocation::ExtraPage { page })
+    }
 }
 
 /// The channel state machine, independent of the plugin plumbing so tests drive it with a clock and a bridge.
@@ -755,14 +776,18 @@ mod tests {
         assert_eq!(reply(&mut c, mv(2, 10, 0, 1, 1), 0), (2, 10, MoveResult::Moved as u8, 0, 1, 1));
         let logged = world.logged_moves();
         assert_eq!(logged, vec![MoveItemRequest { player_unit_id: 1, item_unit_id: 10, to: ItemLocation::Inventory, x: 1, y: 1 }]);
+        assert_eq!(bridge_location(6), Some(ItemLocation::ExtraPage { page: 6 }));
+        assert_eq!(bridge_location(4), None);
         assert_eq!(reply(&mut c, mv(3, 99, 0, 0, 0), 0).2, MoveResult::NotFound as u8);
         assert_eq!(reply(&mut c, mv(4, 10, 0, 0, 14), 0).2, MoveResult::OutOfBounds as u8);
         assert_eq!(reply(&mut c, mv(5, 11, 3, 0, 0), 0).2, MoveResult::UnknownSlot as u8);
-        assert_eq!(reply(&mut c, mv(6, 11, 5, 9, 3), 0).2, MoveResult::Unsupported as u8);
+        assert_eq!(reply(&mut c, mv(6, 11, 5, 9, 3), 0), (6, 11, MoveResult::Moved as u8, 5, 9, 3));
         assert_eq!(reply(&mut c, mv(7, 10, 5, 9, 2), 0).2, MoveResult::OutOfBounds as u8);
-        assert_eq!(world.logged_moves().len(), 1);
-        assert_eq!(c.stats().moves_done, 1);
-        assert_eq!(c.stats().moves_refused, 6);
+        let logged = world.logged_moves();
+        assert_eq!(logged.len(), 2);
+        assert_eq!(logged[1], MoveItemRequest { player_unit_id: 1, item_unit_id: 11, to: ItemLocation::ExtraPage { page: 5 }, x: 9, y: 3 });
+        assert_eq!(c.stats().moves_done, 2);
+        assert_eq!(c.stats().moves_refused, 5);
         let denied = MockWorld { deny: true, ..MockWorld::new(&[(1, vec![item(10, 1, 1)])]) };
         welcome(&mut c, &denied, 1, 1_000);
         assert_eq!(done(&c.handle(Some(&denied), 1, &mv(8, 10, 0, 0, 0), 1_000)[0]).2, MoveResult::Denied as u8);

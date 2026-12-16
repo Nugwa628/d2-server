@@ -1,5 +1,6 @@
 //! Off-by-default `dev-menu` builtin: player-owned session developer tools, authorised on the server for every request.
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
@@ -370,9 +371,35 @@ fn global_slot() -> &'static DevMenuHostSlot {
     SLOT.get_or_init(DevMenuHostSlot::default)
 }
 
-/// Binds (or clears) the game host the builtin acts through.
+thread_local! {
+    /// The host bound for the current hook dispatch of this thread; it wins over the process-wide slot.
+    static SCOPED_HOST: RefCell<Option<Arc<dyn DevMenuHost>>> = const { RefCell::new(None) };
+}
+
+/// Binds (or clears) the process-wide game host the builtin acts through.
 pub fn set_dev_menu_host(host: Option<Arc<dyn DevMenuHost>>) {
     *global_slot().write().unwrap_or_else(|e| e.into_inner()) = host;
+}
+
+/// Restores the host that was bound on this thread before [`bind_dev_menu_host`].
+pub struct DevMenuHostGuard {
+    previous: Option<Arc<dyn DevMenuHost>>,
+}
+
+impl Drop for DevMenuHostGuard {
+    fn drop(&mut self) {
+        SCOPED_HOST.with(|cell| *cell.borrow_mut() = self.previous.take());
+    }
+}
+
+/// Binds `host` for hooks dispatched on this thread until the guard drops, so a world's host never outlives its frame.
+#[must_use = "the host is unbound again when the guard drops"]
+pub fn bind_dev_menu_host(host: Arc<dyn DevMenuHost>) -> DevMenuHostGuard {
+    DevMenuHostGuard { previous: SCOPED_HOST.with(|cell| cell.borrow_mut().replace(host)) }
+}
+
+fn scoped_host() -> Option<Arc<dyn DevMenuHost>> {
+    SCOPED_HOST.with(|cell| cell.borrow().clone())
 }
 
 /// Encode an `OP_REPLY`, cutting the message at a character boundary within the limit.
@@ -439,20 +466,20 @@ impl DevMenuPlugin {
         std::fs::read_to_string(&path).map_or_else(|_| Catalog::failed("catalog is not readable text"), |text| parse_catalog(&text))
     }
 
-    /// The server's own check: single-player, or the LAN host seat; everything else fails closed.
+    /// The server's own check: only the seat that hosts a single-player or LAN game; everything else fails closed.
     fn authorize(&self, ctx: &ModContext, sender: u32) -> Result<Arc<dyn DevMenuHost>, (u8, String)> {
         let policy = ctx.world_bridge().map_or(SessionPolicy::ServerManaged, |bridge| bridge.session_policy());
-        let host = self.host.read().unwrap_or_else(|e| e.into_inner()).clone();
-        if policy == SessionPolicy::SinglePlayer {
-            return host.ok_or((STATUS_UNSUPPORTED, "no game host is bound".to_owned()));
-        }
-        if policy != SessionPolicy::LanHost {
+        if !policy.is_player_owned() {
             return Err((STATUS_REFUSED, "the dev menu is off in server-managed games".to_owned()));
         }
-        match host {
-            Some(host) if host.host_seat() == Some(sender) => Ok(host),
-            Some(_) => Err((STATUS_NOT_HOST, "only the host of a LAN game may use the dev menu".to_owned())),
-            None => Err((STATUS_UNSUPPORTED, "no game host is bound".to_owned())),
+        let host = scoped_host().or_else(|| self.host.read().unwrap_or_else(|e| e.into_inner()).clone());
+        let Some(host) = host else {
+            return Err((STATUS_UNSUPPORTED, "no game host is bound".to_owned()));
+        };
+        if host.host_seat() == Some(sender) {
+            Ok(host)
+        } else {
+            Err((STATUS_NOT_HOST, "only the host of the game may use the dev menu".to_owned()))
         }
     }
 
@@ -831,22 +858,22 @@ mod tests {
     #[test]
     fn single_player_runs_every_verb() {
         let mut rig = Rig::new(SessionPolicy::SinglePlayer, &sample(), true);
-        let reply = rig.request(JOINER, &spawn_req(0, 8));
+        let reply = rig.request(HOST_SEAT, &spawn_req(0, 8));
         assert_eq!((status(&reply), message(&reply)), (STATUS_OK, "spawned Large Shield".to_owned()));
-        assert_eq!(status(&rig.request(JOINER, &spawn_req(0, 2))), STATUS_OK);
-        assert_eq!(status(&rig.request(JOINER, &spawn_req(1, 0))), STATUS_OK);
-        assert_eq!(status(&rig.request(JOINER, &travel_req(111))), STATUS_OK);
-        assert_eq!(status(&rig.request(JOINER, &[OP_SET_LEVEL, 50])), STATUS_OK);
-        assert_eq!(status(&rig.request(JOINER, &stat_req(12, -5))), STATUS_OK);
+        assert_eq!(status(&rig.request(HOST_SEAT, &spawn_req(0, 2))), STATUS_OK);
+        assert_eq!(status(&rig.request(HOST_SEAT, &spawn_req(1, 0))), STATUS_OK);
+        assert_eq!(status(&rig.request(HOST_SEAT, &travel_req(111))), STATUS_OK);
+        assert_eq!(status(&rig.request(HOST_SEAT, &[OP_SET_LEVEL, 50])), STATUS_OK);
+        assert_eq!(status(&rig.request(HOST_SEAT, &stat_req(12, -5))), STATUS_OK);
         assert_eq!(
             rig.calls(),
             [
-                format!("spawn 9 Item {{ code: {}, quality: 2, row: -1, sockets: SocketPlan {{ socket_count: 4, property_id: -1, property_value: 0 }} }}", make_code(b"lrg")),
-                format!("spawn 9 Item {{ code: {}, quality: 5, row: 0, sockets: SocketPlan {{ socket_count: 0, property_id: 133, property_value: 4 }} }}", make_code(b"lrg")),
-                format!("spawn 9 Runeword {{ base: {}, sockets: 2, runes: [{}, {}] }}", make_code(b"crs"), make_code(b"r01"), make_code(b"r02")),
-                "travel 9 111 true".to_owned(),
-                "xp 9 40000".to_owned(),
-                "stat 9 12 -5".to_owned(),
+                format!("spawn 7 Item {{ code: {}, quality: 2, row: -1, sockets: SocketPlan {{ socket_count: 4, property_id: -1, property_value: 0 }} }}", make_code(b"lrg")),
+                format!("spawn 7 Item {{ code: {}, quality: 5, row: 0, sockets: SocketPlan {{ socket_count: 0, property_id: 133, property_value: 4 }} }}", make_code(b"lrg")),
+                format!("spawn 7 Runeword {{ base: {}, sockets: 2, runes: [{}, {}] }}", make_code(b"crs"), make_code(b"r01"), make_code(b"r02")),
+                "travel 7 111 true".to_owned(),
+                "xp 7 40000".to_owned(),
+                "stat 7 12 -5".to_owned(),
             ]
         );
     }
@@ -860,6 +887,34 @@ mod tests {
             assert_eq!((reply[1], status(&reply)), (payload[0], STATUS_NOT_HOST));
         }
         assert_eq!(rig.calls().len(), 1);
+    }
+
+    #[test]
+    fn single_player_refuses_every_seat_but_the_host() {
+        let mut rig = Rig::new(SessionPolicy::SinglePlayer, &sample(), true);
+        for payload in [spawn_req(0, 4), travel_req(111), vec![OP_SET_LEVEL, 50], stat_req(1, 1)] {
+            let reply = rig.request(JOINER, &payload);
+            assert_eq!((reply[1], status(&reply)), (payload[0], STATUS_NOT_HOST));
+        }
+        assert!(rig.calls().is_empty());
+        assert_eq!(status(&rig.request(HOST_SEAT, &stat_req(1, 1))), STATUS_OK);
+    }
+
+    #[test]
+    fn a_bound_host_is_scoped_to_its_guard_and_wins_over_the_slot() {
+        let slot_host = Arc::new(MockHost { seat: Some(HOST_SEAT), ..MockHost::default() });
+        let slot: DevMenuHostSlot = Arc::new(RwLock::new(Some(slot_host as Arc<dyn DevMenuHost>)));
+        let plugin = DevMenuPlugin::new(BuiltinConfigStore::new(), slot);
+        let ctx = ModContext::new("dev".into(), Arc::default(), None, Arc::new(NullLogger), None)
+            .with_world_bridge(Some(Arc::new(MockWorld(SessionPolicy::LanHost)) as Arc<dyn ModWorldBridge>));
+        assert!(plugin.authorize(&ctx, JOINER).is_err());
+        {
+            let _guard = bind_dev_menu_host(Arc::new(MockHost { seat: Some(JOINER), ..MockHost::default() }));
+            assert!(plugin.authorize(&ctx, JOINER).is_ok());
+            assert_eq!(plugin.authorize(&ctx, HOST_SEAT).err().map(|e| e.0), Some(STATUS_NOT_HOST));
+        }
+        assert_eq!(plugin.authorize(&ctx, JOINER).err().map(|e| e.0), Some(STATUS_NOT_HOST));
+        assert!(plugin.authorize(&ctx, HOST_SEAT).is_ok());
     }
 
     struct NullLogger;
@@ -883,8 +938,10 @@ mod tests {
         assert_eq!(authorize(Some(SessionPolicy::LanHost), seated(), JOINER), Some(STATUS_NOT_HOST));
         assert_eq!(authorize(Some(SessionPolicy::LanHost), Some(MockHost::default()), HOST_SEAT), Some(STATUS_NOT_HOST));
         assert_eq!(authorize(Some(SessionPolicy::LanHost), None, HOST_SEAT), Some(STATUS_UNSUPPORTED));
-        assert_eq!(authorize(Some(SessionPolicy::SinglePlayer), seated(), JOINER), None);
-        assert_eq!(authorize(Some(SessionPolicy::SinglePlayer), None, JOINER), Some(STATUS_UNSUPPORTED));
+        assert_eq!(authorize(Some(SessionPolicy::SinglePlayer), seated(), HOST_SEAT), None);
+        assert_eq!(authorize(Some(SessionPolicy::SinglePlayer), seated(), JOINER), Some(STATUS_NOT_HOST));
+        assert_eq!(authorize(Some(SessionPolicy::SinglePlayer), Some(MockHost::default()), HOST_SEAT), Some(STATUS_NOT_HOST));
+        assert_eq!(authorize(Some(SessionPolicy::SinglePlayer), None, HOST_SEAT), Some(STATUS_UNSUPPORTED));
         assert_eq!(authorize(Some(SessionPolicy::ServerManaged), seated(), HOST_SEAT), Some(STATUS_REFUSED));
         assert_eq!(authorize(None, seated(), HOST_SEAT), Some(STATUS_REFUSED));
     }
@@ -903,14 +960,14 @@ mod tests {
     #[test]
     fn gated_levels_travel_to_their_entry_and_never_inside() {
         let mut rig = Rig::new(SessionPolicy::SinglePlayer, &sample(), true);
-        let reply = rig.request(JOINER, &travel_req(59));
+        let reply = rig.request(HOST_SEAT, &travel_req(59));
         assert_eq!(status(&reply), STATUS_OK);
         assert_eq!(message(&reply), "arrived in Stony Tomb Level 1, right before Fauztinville: its entrance is in this area");
-        let reply = rig.request(JOINER, &travel_req(125));
+        let reply = rig.request(HOST_SEAT, &travel_req(125));
         assert!(message(&reply).contains("Frigid Highlands, right before Welcome to Toraja: its red portal"));
-        assert_eq!(status(&rig.request(JOINER, &travel_req(116))), STATUS_OK);
-        assert_eq!(rig.calls(), ["travel 9 55 true", "travel 9 111 true", "travel 9 115 true"]);
-        assert_eq!(status(&rig.request(JOINER, &travel_req(4242))), STATUS_BAD_TARGET);
+        assert_eq!(status(&rig.request(HOST_SEAT, &travel_req(116))), STATUS_OK);
+        assert_eq!(rig.calls(), ["travel 7 55 true", "travel 7 111 true", "travel 7 115 true"]);
+        assert_eq!(status(&rig.request(HOST_SEAT, &travel_req(4242))), STATUS_BAD_TARGET);
         assert_eq!(rig.calls().len(), 3);
     }
 
@@ -918,10 +975,10 @@ mod tests {
     fn a_map_only_level_without_an_uber_entry_is_refused() {
         let text = sample().replace("U\t125\t111\t1\tWelcome to Toraja\n", "");
         let mut rig = Rig::new(SessionPolicy::SinglePlayer, &text, true);
-        assert_eq!(status(&rig.request(JOINER, &travel_req(125))), STATUS_BAD_TARGET);
+        assert_eq!(status(&rig.request(HOST_SEAT, &travel_req(125))), STATUS_BAD_TARGET);
         let chained = sample().replace("U\t125\t111\t1", "U\t125\t59\t1");
         let mut rig = Rig::new(SessionPolicy::SinglePlayer, &chained, true);
-        assert_eq!(status(&rig.request(JOINER, &travel_req(125))), STATUS_BAD_TARGET);
+        assert_eq!(status(&rig.request(HOST_SEAT, &travel_req(125))), STATUS_BAD_TARGET);
         assert!(rig.calls().is_empty());
     }
 
@@ -929,9 +986,9 @@ mod tests {
     fn level_raises_follow_the_experience_table() {
         let mut rig = Rig::new(SessionPolicy::SinglePlayer, &sample(), true);
         for (target, expected) in [(10u8, STATUS_BAD_TARGET), (5, STATUS_BAD_TARGET), (121, STATUS_BAD_TARGET), (0, STATUS_BAD_TARGET), (11, STATUS_OK)] {
-            assert_eq!(status(&rig.request(JOINER, &[OP_SET_LEVEL, target])), expected, "{target}");
+            assert_eq!(status(&rig.request(HOST_SEAT, &[OP_SET_LEVEL, target])), expected, "{target}");
         }
-        assert_eq!(rig.calls(), ["xp 9 1000"]);
+        assert_eq!(rig.calls(), ["xp 7 1000"]);
     }
 
     #[test]
@@ -939,11 +996,11 @@ mod tests {
         let mut rig = Rig::new(SessionPolicy::SinglePlayer, &sample(), true);
         for class in [3, 9] {
             rig.host.progress.lock().unwrap().class = class;
-            assert_eq!(status(&rig.request(JOINER, &[OP_SET_LEVEL, 50])), STATUS_NO_CATALOG);
+            assert_eq!(status(&rig.request(HOST_SEAT, &[OP_SET_LEVEL, 50])), STATUS_NO_CATALOG);
         }
         rig.host.progress.lock().unwrap().class = 4;
-        assert_eq!(status(&rig.request(JOINER, &[OP_SET_LEVEL, 50])), STATUS_OK);
-        assert_eq!(rig.calls(), ["xp 9 40000"]);
+        assert_eq!(status(&rig.request(HOST_SEAT, &[OP_SET_LEVEL, 50])), STATUS_OK);
+        assert_eq!(rig.calls(), ["xp 7 40000"]);
     }
 
     #[test]
@@ -961,12 +1018,12 @@ mod tests {
             (vec![0x7F, 1, 2], STATUS_UNKNOWN_OPCODE),
         ];
         for (payload, expected) in cases {
-            assert_eq!(status(&rig.request(JOINER, &payload)), expected, "{payload:?}");
+            assert_eq!(status(&rig.request(HOST_SEAT, &payload)), expected, "{payload:?}");
         }
-        assert!(rig.request(JOINER, &[]).is_empty());
-        assert!(rig.request(JOINER, &[OP_REPLY; MAX_PAYLOAD + 1]).is_empty());
+        assert!(rig.request(HOST_SEAT, &[]).is_empty());
+        assert!(rig.request(HOST_SEAT, &[OP_REPLY; MAX_PAYLOAD + 1]).is_empty());
         assert!(rig.calls().is_empty());
-        let reply = rig.request(JOINER, &[0x7F; MAX_PAYLOAD]);
+        let reply = rig.request(HOST_SEAT, &[0x7F; MAX_PAYLOAD]);
         assert_eq!(status(&reply), STATUS_UNKNOWN_OPCODE);
     }
 
@@ -974,7 +1031,7 @@ mod tests {
     fn a_malformed_catalog_refuses_every_request() {
         let mut rig = Rig::new(SessionPolicy::SinglePlayer, "#devmenu\t3\tabc\n", true);
         for payload in [spawn_req(0, 0), travel_req(1), vec![OP_SET_LEVEL, 5], stat_req(1, 1)] {
-            let reply = rig.request(JOINER, &payload);
+            let reply = rig.request(HOST_SEAT, &payload);
             assert_eq!((status(&reply), message(&reply)), (STATUS_NO_CATALOG, "unknown catalog format".to_owned()));
         }
         assert!(rig.calls().is_empty());
@@ -983,18 +1040,17 @@ mod tests {
     #[test]
     fn requests_are_rate_limited_per_player() {
         let mut rig = Rig::new(SessionPolicy::SinglePlayer, &sample(), true);
-        assert_eq!(status(&rig.request_at(100, JOINER, &stat_req(1, 1))), STATUS_OK);
-        let limited = rig.request_at(100 + COOLDOWN_FRAMES - 1, JOINER, &stat_req(1, 2));
+        assert_eq!(status(&rig.request_at(100, HOST_SEAT, &stat_req(1, 1))), STATUS_OK);
+        let limited = rig.request_at(100 + COOLDOWN_FRAMES - 1, HOST_SEAT, &stat_req(1, 2));
         assert_eq!(status(&limited), STATUS_RATE_LIMITED);
-        assert_eq!(status(&rig.request_at(100 + COOLDOWN_FRAMES - 1, HOST_SEAT, &stat_req(1, 2))), STATUS_OK);
-        assert_eq!(status(&rig.request_at(100 + COOLDOWN_FRAMES, JOINER, &stat_req(1, 3))), STATUS_OK);
-        assert_eq!(rig.calls(), ["stat 9 1 1", "stat 7 1 2", "stat 9 1 3"]);
+        assert_eq!(status(&rig.request_at(100 + COOLDOWN_FRAMES, HOST_SEAT, &stat_req(1, 3))), STATUS_OK);
+        assert_eq!(rig.calls(), ["stat 7 1 1", "stat 7 1 3"]);
     }
 
     #[test]
     fn a_disabled_builtin_ignores_requests() {
         let mut rig = Rig::new(SessionPolicy::SinglePlayer, &sample(), false);
-        assert!(rig.request(JOINER, &spawn_req(0, 0)).is_empty() && rig.calls().is_empty());
+        assert!(rig.request(HOST_SEAT, &spawn_req(0, 0)).is_empty() && rig.calls().is_empty());
     }
 
     #[test]

@@ -123,6 +123,13 @@ impl Admission {
         Ok(())
     }
 
+    /// The stash edit handle of a native character with account storage.
+    pub(crate) fn mod_stash(&mut self) -> Option<crate::shared_stash::ModStash<'_>> {
+        let Self::Native(n) = self else { return None };
+        let stash = n.stash.as_mut()?;
+        Some(stash.mod_edit(&n.tables))
+    }
+
     pub(crate) fn apply_stash(&mut self, world: &mut crate::character::live_world::LiveWorld,
         peer: crate::multi_peer::Peer, request: d2_gs::stash::Request) -> io::Result<bool> {
         let Self::Native(n) = self else { return Err(io::Error::other("not a native character")) };

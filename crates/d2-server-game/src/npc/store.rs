@@ -67,7 +67,6 @@ pub(crate) struct GameNpc {
     /// GUIDs of items generated for this store, in stock or queued. Anything else was sold back.
     pub(crate) generated: Vec<u32>,
     /// Successful stock rerolls of this NPC.
-    #[allow(dead_code)] // The live world drives rerolls once it binds `reroll_stock`.
     pub(crate) reroll_generation: u32,
 }
 
@@ -107,7 +106,6 @@ impl GameNpc {
 
     /// Validate a reroll, charge its gold cost and drop the generated stock. Items the player
     /// sold back stay. Call `finish_reroll` after regenerating the stock from the NPC seed.
-    #[allow(dead_code)] // The live world drives rerolls once it binds `reroll_stock`.
     pub(crate) fn begin_reroll(&mut self, policy: RerollPolicy, trade_pending: bool, gold: &mut i32) -> Result<(), RerollError> {
         let store = self.store.ok_or(RerollError::NoStore)?;
         if store.gamble {
@@ -130,7 +128,6 @@ impl GameNpc {
     }
 
     /// Count the regenerated stock and advance the reroll generation.
-    #[allow(dead_code)] // The live world drives rerolls once it binds `reroll_stock`.
     pub(crate) fn finish_reroll(&mut self) -> d2_mod::VendorRerollOutcome {
         self.reroll_generation = self.reroll_generation.saturating_add(1);
         d2_mod::VendorRerollOutcome { item_count: u16::try_from(self.items.len()).unwrap_or(u16::MAX), generation: self.reroll_generation }
@@ -146,7 +143,6 @@ impl GameNpc {
 }
 
 /// Gold charged per reroll. The default is free.
-#[allow(dead_code)] // The live world drives rerolls once it binds `reroll_stock`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct RerollPolicy {
     pub(crate) gold_cost: i32,
@@ -154,7 +150,6 @@ pub(crate) struct RerollPolicy {
 
 impl RerollPolicy {
     /// Read `vendor-refresh.gold_cost` from a mod package's `[config]` table, clamped to a valid price.
-    #[allow(dead_code)] // The live world drives rerolls once it binds `reroll_stock`.
     pub(crate) fn from_config(config: &d2_mod::ModConfig) -> Self {
         let cost = config.get_i64("vendor-refresh.gold_cost").unwrap_or(0).clamp(0, i64::from(i32::MAX));
         Self { gold_cost: cost as i32 }
@@ -420,13 +415,6 @@ pub(crate) fn set_charged_skill_charges(bits: u32, mask: u32, item: &mut Item, s
         }
     }
     item.socketed.iter_mut().any(|socketed| set_charged_skill_charges(bits, mask, socketed, skill, level, count))
-}
-
-/// Bridge entry for rerolling vendor `npc_unit_id`. The NPC control and its seed live in the live
-/// world, so the world drives `begin_reroll`, `rolls::fill_store` and `finish_reroll` itself;
-/// this seam reports `Unsupported` until the world binds it.
-pub(crate) fn reroll_stock(_player_unit_id: u32, _npc_unit_id: u32) -> Result<d2_mod::VendorRerollOutcome, d2_mod::BridgeError> {
-    Err(d2_mod::BridgeError::Unsupported)
 }
 
 /// The NPC store uses inventory grid record 5.
@@ -854,7 +842,6 @@ mod reroll_tests {
         assert_eq!((npc.generated.clone(), npc.overflow.len(), npc.reroll_generation), (vec![21], 1, 0));
         npc.reset_proxy();
         assert!(npc.generated.is_empty() && npc.items.is_empty() && npc.overflow.is_empty());
-        assert_eq!(reroll_stock(1, 2), Err(d2_mod::BridgeError::Unsupported));
     }
 
     #[test]

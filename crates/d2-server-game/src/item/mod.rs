@@ -29,6 +29,7 @@ pub(crate) mod generate;
 pub(crate) mod identify;
 pub(crate) mod inactive;
 pub(crate) mod inventory_grid;
+pub(crate) mod bridge_move;
 pub(crate) mod inv_ops;
 #[cfg(test)]
 pub(crate) mod item_save_replenish_tests;

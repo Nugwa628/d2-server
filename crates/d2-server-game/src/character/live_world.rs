@@ -2048,7 +2048,12 @@ impl LiveData {
         let calendar = live_world_terror::load(data_root, &mut archives)?;
         let tohit_factors = tohit_factors(&mut archives)?;
         let strings = crate::data_source::strings::StringIds::for_game(&mut archives).map_err(io::Error::other)?;
-        let loot = Arc::new(LootData::load_with_strings(&mut archives, &strings)?);
+        let mut loot = LootData::load_with_strings(&mut archives, &strings)?;
+        let extra_pages = configured_extra_pages()?;
+        if !extra_pages.is_empty() {
+            loot.tables.inventory_grids = std::mem::take(&mut loot.tables.inventory_grids).with_extra_pages(extra_pages).map_err(io::Error::other)?;
+        }
+        let loot = Arc::new(loot);
         let hirelings = HirelingTables::load(&mut archives, &strings)?;
         // The players' AnimData records: the class records of their combat arms (`sync_arms`).
         let anim = archives
@@ -2074,6 +2079,41 @@ impl LiveData {
             hirelings: Arc::new(hirelings), anim, arena, npc_tables: Arc::new(npc_tables), superuniques,
         })
     }
+}
+
+/// What the loaded mod packages charge for a vendor reroll.
+fn configured_vendor_policy() -> crate::npc::store::RerollPolicy {
+    crate::mods::active_builtin_config()
+        .and_then(|store| store.enabled_config(crate::builtins::vendor_refresh::VENDOR_REFRESH_NAME))
+        .map_or_else(Default::default, |(_, config)| crate::npc::store::RerollPolicy::from_config(&config))
+}
+
+/// The item filter of each shared stash tab the loaded mod packages configure: the named tabs are the last pages.
+fn configured_stash_filters() -> io::Result<Vec<shared_stash::named_tabs::ItemFilter>> {
+    let pages = d2_save::stash::SHARED_PAGES;
+    let Some(store) = crate::mods::active_builtin_config() else { return Ok(Vec::new()) };
+    let tabs = crate::builtins::stash_tabs::configured_filters(&store).map_err(io::Error::other)?;
+    let mut filters = vec![shared_stash::named_tabs::ItemFilter::default(); pages];
+    if let Some(first) = pages.checked_sub(tabs.len()) {
+        for (tab, (allow, deny)) in tabs.iter().enumerate() {
+            filters[first + tab] = shared_stash::named_tabs::ItemFilter::parse(allow, deny)?;
+        }
+    }
+    Ok(filters)
+}
+
+/// The extra player pages the loaded mod packages configure.
+fn configured_extra_pages() -> io::Result<Vec<crate::item::inventory_grid::ExtraPage>> {
+    use crate::item::inventory_grid::{ExtraPage, GridRect};
+    let Some(store) = crate::mods::active_builtin_config() else { return Ok(Vec::new()) };
+    crate::builtins::player_pages::configured_pages(&store)
+        .map_err(io::Error::other)?
+        .into_iter()
+        .map(|spec| {
+            let rects = spec.charm_rects.iter().map(|&[x, y, w, h]| GridRect::new(x, y, w, h)).collect();
+            ExtraPage::new(spec.page_id, spec.cols, spec.rows, rects).map_err(io::Error::other)
+        })
+        .collect()
 }
 
 /// `CharStats.txt` ToHitFactor per class.
@@ -2128,6 +2168,12 @@ pub struct LiveWorld {
     runtime_profile: RuntimeProfile,
     /// Who authorises the game; the hosting server sets it, and it fails closed.
     session_policy: d2_mod::SessionPolicy,
+    /// The first player admitted to a game the player owns (`live_world_mod`).
+    host_seat: Option<u32>,
+    /// What a mod-driven vendor reroll costs.
+    vendor_policy: crate::npc::store::RerollPolicy,
+    /// The item filter of each shared stash tab for mod-driven transfers.
+    stash_filters: Vec<shared_stash::named_tabs::ItemFilter>,
     expansion: bool,
     /// Per-client rate limit history for position sync (0x5F).
     sync_warp: live_world_points::SyncWarpState,
@@ -2307,6 +2353,9 @@ impl LiveWorld {
             data_root: loaded_root,
             runtime_profile: profile,
             session_policy: d2_mod::SessionPolicy::default(),
+            host_seat: None,
+            vendor_policy: configured_vendor_policy(),
+            stash_filters: configured_stash_filters()?,
             expansion,
             sync_warp: live_world_points::SyncWarpState::default(),
             save_file_requests: VecDeque::new(),
@@ -2332,19 +2381,9 @@ impl LiveWorld {
     /// Set by the hosting server before players join; a world never set stays server-managed.
     pub fn set_session_policy(&mut self, policy: d2_mod::SessionPolicy) {
         self.session_policy = policy;
-    }
-
-    /// The host facts a mod frame's world bridge reports: the session policy and the players
-    /// whose shared stash is bound.
-    fn mod_bridge_host(&self) -> crate::monster::live::BridgeHost {
-        let stash_players = self
-            .slots
-            .iter()
-            .enumerate()
-            .filter(|(_, slot)| slot.as_ref().is_some_and(|slot| slot.stash_source.is_some()))
-            .map(|(index, _)| self.game.clients[index].guid)
-            .collect();
-        crate::monster::live::BridgeHost { policy: self.session_policy, stash_players }
+        if !policy.is_player_owned() {
+            self.host_seat = None;
+        }
     }
 
     /// Ladder status can change before admission. The source and mode determine the built world.
@@ -2992,6 +3031,7 @@ impl LiveWorld {
             };
             self.slots[index].as_mut().expect("admitted player").stash_source = Some(Box::new(source));
         }
+        self.bind_host_seat(guid);
         Ok(())
     }
 
@@ -3173,19 +3213,18 @@ impl LiveWorld {
     /// Route an inbound C2S `0xEC` mod-channel message from `peer` to the active server mod
     /// assigned `channel_id`, collecting any outbound replies/broadcasts and packet injections.
     pub fn handle_mod_message(&mut self, peer: Peer, channel_id: u16, payload: &[u8]) {
-        let Some(index) = self.index(peer) else {
+        self.handle_mod_message_with_stash(peer, channel_id, payload, None);
+    }
+
+    /// [`Self::handle_mod_message`] with the sender's account storage for shared stash transfers.
+    pub fn handle_mod_message_with_stash(&mut self, peer: Peer, channel_id: u16, payload: &[u8], account: Option<&mut dyn shared_stash::AccountStash>) {
+        let Some(index) = self.in_game(peer) else {
             return;
         };
-        if self.disconnects.iter().any(|&(pending, _)| pending == peer)
-            || self.game.clients[index].connection_state != STATE_IN_GAME
-        {
-            return;
-        }
         let sender_id = self.game.clients[index].guid;
         let mut outbox = std::mem::take(&mut self.mod_outbox);
         let mut injections = std::mem::take(&mut self.packet_injections);
-        let host = self.mod_bridge_host();
-        let result = self.area.with_live_world_bridge(host, |bridge| {
+        let result = self.with_mod_bridge(Some((peer, account)), |bridge| {
             crate::mods::with_mod_frame_io(&mut outbox, &mut injections, Some(bridge), || {
                 crate::mods::dispatch_mod_net_message(sender_id, channel_id, payload)
             })
@@ -4270,8 +4309,7 @@ impl LiveWorld {
             // Run `lifecycle.frame_tick` with the live authoritative world bridge bound so
             // corpse transport / world-query mods can synchronously inspect and land corpses
             // before this frame's skills, combat, and AI run.
-            let host = self.mod_bridge_host();
-            self.area.with_live_world_bridge(host, |bridge| {
+            self.with_mod_bridge(None, |bridge| {
                 crate::mods::with_mod_frame_io(&mut outbox, &mut injections, Some(bridge), || {
                     crate::mod_hooks::dispatch_frame_tick(u64::from(game_frame));
                 });
@@ -4844,7 +4882,10 @@ mod live_party;
 #[path = "live_trade.rs"]
 mod live_trade;
 #[path = "shared_stash.rs"]
-mod shared_stash;
+pub(crate) mod shared_stash;
+#[path = "live_world_mod.rs"]
+mod live_world_mod;
+pub use shared_stash::AccountStash;
 #[path = "live_chest.rs"]
 mod live_chest;
 

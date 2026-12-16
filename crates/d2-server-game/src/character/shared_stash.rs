@@ -2,6 +2,7 @@
 use std::{collections::BTreeSet, io, sync::Arc};
 
 use d2_gs::stash::{Action, Slot, Tab};
+use d2_mod::BridgeError;
 use d2_save::{
     layout::d2r_item_lists::Record,
     stash::{EXTENDED_GRID_WIDTH, GOLD_LIMIT, MATERIAL_LIMIT, Stash, item_code, set_stack_count, stack_count},
@@ -463,6 +464,104 @@ pub mod named_tabs {
     }
 }
 
+/// The shared tab edge a mod move addresses.
+const SHARED_EDGE: u8 = 10;
+
+/// Unit ids of shared stash items start here: they are records, so the id encodes `(page, x, y)`.
+const SHARED_UNIT_BASE: u32 = 0xFF00_0000;
+
+/// The id a mod sees for the shared stash item anchored at `(x, y)` of `page`.
+pub(crate) const fn shared_unit_id(page: u8, x: u8, y: u8) -> u32 {
+    SHARED_UNIT_BASE | (page as u32) << 16 | (y as u32) << 8 | x as u32
+}
+
+/// The `(page, x, y)` a shared stash unit id names.
+pub(crate) const fn shared_unit_cell(id: u32) -> Option<(u8, u8, u8)> {
+    if id & 0xFF00_0000 != SHARED_UNIT_BASE {
+        return None;
+    }
+    Some(((id >> 16) as u8, (id & 0xFF) as u8, (id >> 8) as u8))
+}
+
+/// One item of a shared tab as a mod sees it.
+pub(crate) struct SharedItem {
+    pub(crate) page: u8,
+    pub(crate) x: u8,
+    pub(crate) y: u8,
+    pub(crate) size: (u8, u8),
+    pub(crate) code: [u8; 4],
+}
+
+/// Every item of the shared tabs, tab by tab; stacked materials have no cell and stay out.
+pub(crate) fn shared_items(tables: &ItemTables, stash: &Stash) -> io::Result<Vec<SharedItem>> {
+    let mut out = Vec::new();
+    for (page, tab) in stash.pages.iter().enumerate() {
+        for r in &tab.items {
+            let (x, y) = position(r)?;
+            out.push(SharedItem { page: page as u8, x, y, size: shape(tables, r)?, code: item_code(&r.item)? });
+        }
+    }
+    Ok(out)
+}
+
+fn refusal(error: io::Error) -> BridgeError {
+    BridgeError::Denied(error.to_string())
+}
+
+/// The footprint of base `class_id` as a stash grid takes it.
+fn footprint(tables: &ItemTables, class_id: i32) -> Result<(u8, u8), BridgeError> {
+    match tables.item(class_id).map(|row| (row.inv_width(), row.inv_height())) {
+        Some(size @ (1..=SHARED_EDGE, 1..=SHARED_EDGE)) => Ok(size),
+        _ => Err(BridgeError::InvalidRequest("the item does not fit a stash grid".to_owned())),
+    }
+}
+
+/// Plan moving the carried `from` item of base `class_id` into shared tab `page` at `(x, y)`. The stash is not changed.
+pub(crate) fn plan_deposit(
+    tables: &ItemTables,
+    stash: &Stash,
+    filters: &[named_tabs::ItemFilter],
+    from: Slot,
+    class_id: i32,
+    (page, x, y): (u8, u8, u8),
+) -> Result<Action, BridgeError> {
+    let tab = stash.pages.get(usize::from(page)).ok_or_else(|| BridgeError::InvalidRequest(format!("shared stash tab {page} does not exist")))?;
+    if tab.withdraw_only() {
+        return Err(BridgeError::Denied("the tab only allows withdrawals".to_owned()));
+    }
+    if let Some(filter) = filters.get(usize::from(page)) {
+        if !filter.permits_class(tables, class_id).map_err(refusal)? {
+            return Err(BridgeError::Denied("the tab's item filter refuses this item".to_owned()));
+        }
+    }
+    let size = footprint(tables, class_id)?;
+    let bounds = shared_grid_bounds();
+    if x.saturating_add(size.0) > bounds.0 || y.saturating_add(size.1) > bounds.1 {
+        return Err(BridgeError::InvalidRequest("destination leaves the tab grid".to_owned()));
+    }
+    let mut grid = Grid::load(tables, &tab.items, Tab::Shared(page), bounds).map_err(refusal)?;
+    if !grid.reserve((x, y), size, bounds) {
+        return Err(BridgeError::Denied("destination cells are occupied".to_owned()));
+    }
+    Ok(Action::Move { from, to: Slot { tab: Tab::Shared(page), x, y }, count: 0 })
+}
+
+/// Plan taking the shared item anchored at `(page, x, y)` to the carried `to` slot. Only the stash side is checked here.
+pub(crate) fn plan_withdrawal(tables: &ItemTables, stash: &Stash, (page, x, y): (u8, u8, u8), to: Slot) -> Result<(Action, i32), BridgeError> {
+    let tab = stash.pages.get(usize::from(page)).ok_or_else(|| BridgeError::InvalidRequest(format!("shared stash tab {page} does not exist")))?;
+    let record = tab.items.iter().find(|r| position(r).ok() == Some((x, y))).ok_or(BridgeError::UnknownUnit(shared_unit_id(page, x, y)))?;
+    let class_id = class(tables, record).map_err(refusal)?;
+    Ok((Action::Move { from: Slot { tab: Tab::Shared(page), x, y }, to, count: 0 }, class_id))
+}
+
+/// The account storage a mod frame may edit for the player that sent its message.
+pub trait AccountStash {
+    /// The stash while it takes local edits; `Err` says why it cannot (a realm persists it elsewhere).
+    fn stash_mut(&mut self) -> io::Result<&mut Stash>;
+    /// Record an accepted edit so the next snapshot carries it.
+    fn edited(&mut self) -> io::Result<()>;
+}
+
 struct Draft {
     backpack: Vec<Record>,
     personal: Vec<Record>,
@@ -694,7 +793,7 @@ fn local_items(inv: &Inventory, tables: &ItemTables, save: &TxtSaveTables) -> io
 }
 
 impl LiveWorld {
-    fn stash_owner(&self, peer: Peer) -> io::Result<(usize, &Inventory, &TxtSaveTables)> {
+    pub(super) fn stash_owner(&self, peer: Peer) -> io::Result<(usize, &Inventory, &TxtSaveTables)> {
         let index = self.index(peer).ok_or_else(|| invalid("unknown stash owner"))?;
         let slot = self.slots[index].as_ref().ok_or_else(|| invalid("missing stash owner"))?;
         let source = slot.stash_source.as_deref().ok_or_else(|| invalid("stash requires native build 95032"))?;
@@ -724,7 +823,7 @@ impl LiveWorld {
         validate(&loot.data.tables, save, stash)
     }
 
-    fn stash_access(&self, index: usize, inv: &Inventory) -> Option<(i32, i32)> {
+    pub(super) fn stash_access(&self, index: usize, inv: &Inventory) -> Option<(i32, i32)> {
         let slot = self.slots[index].as_ref()?;
         if self.game.clients[index].connection_state != super::STATE_IN_GAME
             || self.travel_pending(index)

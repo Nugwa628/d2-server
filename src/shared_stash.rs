@@ -13,7 +13,7 @@ use d2_gs::stash::{Request, Snapshot};
 use d2_save::stash::Stash;
 
 use crate::{
-    character::{live_world::LiveWorld, native_load::NativeTables},
+    character::{live_world::{AccountStash, LiveWorld}, native_load::NativeTables},
     multi_peer::Peer,
 };
 
@@ -125,6 +125,11 @@ impl SharedStash {
         Ok(accepted)
     }
 
+    /// The edit handle a mod frame uses for this account's stash.
+    pub(crate) fn mod_edit<'a>(&'a mut self, tables: &'a NativeTables) -> ModStash<'a> {
+        ModStash { stash: self, tables }
+    }
+
     pub(crate) fn needs_snapshot(&self, terminal: bool) -> bool {
         self.due || terminal
     }
@@ -165,6 +170,30 @@ impl SharedStash {
         }
         self.result = None;
         Ok(batch)
+    }
+}
+
+/// A mod frame's edit of a local session's account stash; a realm takes none.
+pub(crate) struct ModStash<'a> {
+    stash: &'a mut SharedStash,
+    tables: &'a NativeTables,
+}
+
+impl AccountStash for ModStash<'_> {
+    fn stash_mut(&mut self) -> io::Result<&mut Stash> {
+        let stash = &mut *self.stash;
+        stash.image.check()?;
+        if stash.realm || stash.closed || stash.generation == 0 || stash.result.is_some() || stash.pending() {
+            return Err(invalid("account storage takes no mod edits right now"));
+        }
+        Ok(&mut stash.value)
+    }
+
+    fn edited(&mut self) -> io::Result<()> {
+        let stash = &mut *self.stash;
+        stash.image.bytes = stash.value.encode_native(self.tables.save_tables())?.into();
+        stash.due = true;
+        Ok(())
     }
 }
 

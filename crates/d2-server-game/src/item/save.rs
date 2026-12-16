@@ -28,7 +28,7 @@ const LOADED_CLEARED_FLAGS: u32 = flag::NEW;
 /// Valid belt slots.
 const BELT_SLOTS: i32 = 16;
 /// Stashed items do not apply bonuses to their owner.
-pub(super) const PAGE_STASH: u8 = 4;
+pub(crate) const PAGE_STASH: u8 = 4;
 /// The partner's trade grid preserves the hand item.
 const PAGE_TRADE_GRID_1: u8 = 1;
 /// The player's trade grid adds the item to the offer.

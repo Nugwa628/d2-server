@@ -1,55 +1,86 @@
-//! The live area's [`d2_mod::ModWorldBridge`]: corpse transport plus per-player item, belt, stash,
-//! state and resistance views.
-//!
-//! A bridge is a snapshot of the area taken when a mod frame starts. Reads answer from the snapshot
-//! and mutations queue as [`BridgeOp`]s that [`Area::with_live_world_bridge`] applies when the
-//! frame's mod hooks return.
+//! The live area's [`d2_mod::ModWorldBridge`]: corpse transport plus per-player item, belt, stash, vendor and state views.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
+use d2_gs::stash::{Action, Slot, Tab};
 use d2_mod::{
-    BeltSlotInfo, BridgeError, BridgeItem, ItemLocation, MoveItemOutcome, MoveItemRequest,
-    ResistValue, SessionPolicy, StashPageInfo, UnitResists, VendorRerollOutcome, WorldUnitSnapshot,
+    BeltSlotInfo, BridgeError, BridgeItem, ItemLocation, MoveItemOutcome, MoveItemRequest, ResistValue, SessionPolicy, StashPageInfo,
+    UnitResists, VendorRerollOutcome, WorldUnitSnapshot,
 };
+use d2_save::stash::Stash;
 
 use super::states::StateMask;
 use super::{Area, UNIT_MONSTER, UNIT_PLAYER, mode};
+use crate::character::live_world::shared_stash::{self, named_tabs::ItemFilter};
 use crate::item::{
-    equip,
-    generate::{self, Item},
-    pickup::{BELT_CELLS, NO_BELT_ROW, PAGE_INVENTORY},
+    bridge_move::{self, LocalPlace},
+    ground::Loot,
+    pickup::{Inventory, PAGE_INVENTORY},
+    save::PAGE_STASH,
 };
 use crate::monster::defense::stat as defense;
+use crate::npc::{
+    NpcTables, rolls,
+    stock::{self, StockWorld},
+    store::{NpcControl, RerollPolicy},
+};
 use crate::path::CollisionMap;
+use crate::seed::Seed;
 
-/// Shared stash tabs are `SHARED_STASH_GRID` cells wide and high.
-const SHARED_STASH_GRID: u8 = 10;
 /// The engine's physical resistance cap, which has no stat of its own.
 const PHYSICAL_RESIST_CAP: i32 = 50;
-const PAGE_CUBE: u8 = 3;
-const PAGE_STASH: u8 = 4;
+
+/// The account's shared stash as the sending player's mod frame sees it.
+pub(crate) struct SharedStashView {
+    /// Unit id of the player that owns the account.
+    pub(crate) owner: u32,
+    pub(crate) stash: Stash,
+    /// One filter per shared tab; a tab without one takes every item.
+    pub(crate) filters: Vec<ItemFilter>,
+}
+
+/// The world parts a vendor reroll draws from, lent to the bridge for one frame and returned with the effects.
+pub(crate) struct VendorServices {
+    pub(crate) control: NpcControl,
+    /// The NPC control seed.
+    pub(crate) seed: Seed,
+    pub(crate) tables: Arc<NpcTables>,
+    pub(crate) difficulty: u8,
+    pub(crate) host_tick: u32,
+    pub(crate) policy: RerollPolicy,
+    /// Players whose last sale is still unpaid.
+    pub(crate) unpaid_sales: BTreeSet<u32>,
+}
 
 /// Host facts the area cannot know on its own, gathered by the world that owns the area.
-#[derive(Clone, Debug, Default)]
+#[derive(Default)]
 pub(crate) struct BridgeHost {
     pub(crate) policy: SessionPolicy,
     /// Player unit IDs with a bound shared stash.
     pub(crate) stash_players: BTreeSet<u32>,
+    /// Player unit IDs standing at an open stash they may use right now.
+    pub(crate) stash_access: BTreeSet<u32>,
+    pub(crate) shared: Option<SharedStashView>,
+    pub(crate) vendor: Option<VendorServices>,
+}
+
+/// What a frame's hooks left for the world to finish.
+pub(crate) struct BridgeEffects {
+    /// Shared stash transfers validated at the hook, for the world to apply with the account's stash.
+    pub(crate) stash_moves: Vec<Action>,
+    pub(crate) vendor: Option<VendorServices>,
 }
 
 pub(super) enum BridgeOp {
     SetAirborne { unit_id: u32, airborne: bool },
     Land { unit_id: u32, x: i32, y: i32, room: Option<usize> },
-    MoveInventoryItem { client: usize, item_guid: u32, x: i32, y: i32 },
 }
 
-struct PlayerView {
+#[derive(Clone, Copy)]
+struct PlayerRef {
     client: usize,
-    items: Vec<BridgeItem>,
-    belt: Vec<BeltSlotInfo>,
-    /// Backpack grid width and height in cells.
-    grid: (u8, u8),
+    level: i32,
 }
 
 #[derive(Clone, Copy)]
@@ -64,7 +95,13 @@ pub(super) struct LiveAreaBridgeState {
     pub(super) map: CollisionMap,
     pub(super) ops: Vec<BridgeOp>,
     host: BridgeHost,
-    players: BTreeMap<u32, PlayerView>,
+    loot: Option<Loot>,
+    players: BTreeMap<u32, PlayerRef>,
+    /// Vendor unit IDs with the NPC class that trades there.
+    vendors: BTreeMap<u32, i32>,
+    stash_moves: Vec<Action>,
+    expansion: bool,
+    closed_non_ladder: bool,
     telemetry: HashMap<(u8, u32), UnitTelemetry>,
 }
 
@@ -79,18 +116,128 @@ impl LiveAreaWorldBridge {
 }
 
 impl LiveAreaBridgeState {
-    pub(super) fn new(units: Vec<WorldUnitSnapshot>, rooms: BTreeMap<u32, Option<usize>>, map: CollisionMap, host: BridgeHost) -> Self {
-        Self { units, rooms, map, ops: Vec::new(), host, players: BTreeMap::new(), telemetry: HashMap::new() }
+    fn player(&self, player_unit_id: u32) -> Result<PlayerRef, BridgeError> {
+        self.players.get(&player_unit_id).copied().ok_or(BridgeError::UnknownUnit(player_unit_id))
     }
 
-    fn player(&self, player_unit_id: u32) -> Result<&PlayerView, BridgeError> {
-        self.players.get(&player_unit_id).ok_or(BridgeError::UnknownUnit(player_unit_id))
+    fn loot(&mut self) -> Result<&mut Loot, BridgeError> {
+        self.loot.as_mut().ok_or(BridgeError::Unsupported)
     }
-}
 
-fn item_code(code: u32) -> String {
-    let bytes = code.to_le_bytes();
-    String::from_utf8_lossy(&bytes).trim_end_matches([' ', '\0']).to_owned()
+    fn inventory(&self, player_unit_id: u32) -> Result<(&Loot, &Inventory), BridgeError> {
+        let client = self.player(player_unit_id)?.client;
+        let loot = self.loot.as_ref().ok_or(BridgeError::Unsupported)?;
+        let inv = loot.inventories.iter().find(|inv| inv.client == client).ok_or(BridgeError::UnknownUnit(player_unit_id))?;
+        Ok((loot, inv))
+    }
+
+    /// The bound shared stash of `player_unit_id`, when that player may use it right now.
+    fn shared_for(&self, player_unit_id: u32) -> Result<&SharedStashView, BridgeError> {
+        let bound = self.host.stash_players.contains(&player_unit_id);
+        match &self.host.shared {
+            Some(view) if bound && view.owner == player_unit_id => Ok(view),
+            _ => Err(BridgeError::Denied("no shared stash is bound to this player".to_owned())),
+        }
+    }
+
+    fn require_stash_access(&self, player_unit_id: u32) -> Result<(), BridgeError> {
+        if self.host.stash_access.contains(&player_unit_id) {
+            Ok(())
+        } else {
+            Err(BridgeError::Denied("the player is not at an open stash".to_owned()))
+        }
+    }
+
+    fn queue_stash_move(&mut self, action: Action) -> Result<(), BridgeError> {
+        if !self.stash_moves.is_empty() {
+            return Err(BridgeError::Denied("a stash transfer is already pending".to_owned()));
+        }
+        self.stash_moves.push(action);
+        Ok(())
+    }
+
+    fn move_item(&mut self, req: MoveItemRequest) -> Result<MoveItemOutcome, BridgeError> {
+        let player = self.player(req.player_unit_id)?;
+        if let Some(cell) = shared_stash::shared_unit_cell(req.item_unit_id) {
+            return self.withdraw_from_shared(req, cell);
+        }
+        let loot = self.loot()?;
+        let tables = std::sync::Arc::clone(&loot.data);
+        let tables = &tables.tables;
+        let inv = loot.inventory(player.client);
+        let item = inv.items.iter().find(|i| i.guid == req.item_unit_id).ok_or(BridgeError::UnknownUnit(req.item_unit_id))?;
+        let from = bridge_move::item_location(tables, item).ok_or(BridgeError::UnknownUnit(req.item_unit_id))?;
+        let (item_class, item_cell) = (item.class_id, (item.pos.0 as u8, item.pos.1 as u8));
+        let at = |page| LocalPlace::Grid { page, x: req.x, y: req.y };
+        let place = match req.to {
+            ItemLocation::Inventory => at(PAGE_INVENTORY),
+            ItemLocation::ExtraPage { page } if tables.inventory_grids.is_extra_page(page) => at(page),
+            ItemLocation::ExtraPage { page } => return Err(BridgeError::InvalidRequest(format!("page {page} is not an extra page of this game"))),
+            ItemLocation::Stash => at(PAGE_STASH),
+            ItemLocation::Belt { slot } => LocalPlace::Belt { slot },
+            ItemLocation::SharedStash { page } => {
+                let source = match from {
+                    ItemLocation::Inventory => Tab::Backpack,
+                    ItemLocation::Stash => Tab::Personal,
+                    _ => return Err(BridgeError::Denied("only backpack and personal stash items go to the shared stash".to_owned())),
+                };
+                self.require_stash_access(req.player_unit_id)?;
+                let view = self.shared_for(req.player_unit_id)?;
+                let from_slot = Slot { tab: source, x: item_cell.0, y: item_cell.1 };
+                let action = shared_stash::plan_deposit(tables, &view.stash, &view.filters, from_slot, item_class, (page, req.x, req.y))?;
+                self.queue_stash_move(action)?;
+                return Ok(MoveItemOutcome::Moved { from, to: req.to });
+            }
+            ItemLocation::Equipped { .. } | ItemLocation::Cube | ItemLocation::Cursor => return Err(BridgeError::Unsupported),
+        };
+        if from == ItemLocation::Stash || req.to == ItemLocation::Stash {
+            self.require_stash_access(req.player_unit_id)?;
+        }
+        self.loot()?.bridge_move(player.client, req.player_unit_id, req.item_unit_id, place)
+    }
+
+    /// Plan taking shared stash item `cell` back to the backpack or personal stash.
+    fn withdraw_from_shared(&mut self, req: MoveItemRequest, cell: (u8, u8, u8)) -> Result<MoveItemOutcome, BridgeError> {
+        let (tab, page) = match req.to {
+            ItemLocation::Inventory => (Tab::Backpack, PAGE_INVENTORY),
+            ItemLocation::Stash => (Tab::Personal, PAGE_STASH),
+            _ => return Err(BridgeError::Unsupported),
+        };
+        self.require_stash_access(req.player_unit_id)?;
+        let view = self.shared_for(req.player_unit_id)?;
+        let (loot, inv) = self.inventory(req.player_unit_id)?;
+        let tables = &loot.data.tables;
+        let (action, class_id) = shared_stash::plan_withdrawal(tables, &view.stash, cell, Slot { tab, x: req.x, y: req.y })?;
+        inv.check_grid_placement(tables, page, class_id, None, (i32::from(req.x), i32::from(req.y)))?;
+        self.queue_stash_move(action)?;
+        Ok(MoveItemOutcome::Moved { from: ItemLocation::SharedStash { page: cell.0 }, to: req.to })
+    }
+
+    fn vendor_reroll(&mut self, player_unit_id: u32, npc_unit_id: u32) -> Result<VendorRerollOutcome, BridgeError> {
+        let player = self.player(player_unit_id)?;
+        let class = *self.vendors.get(&npc_unit_id).ok_or(BridgeError::UnknownUnit(npc_unit_id))?;
+        let (expansion, closed_non_ladder) = (self.expansion, self.closed_non_ladder);
+        let loot = self.loot.as_mut().ok_or(BridgeError::Unsupported)?;
+        let VendorServices { control, seed, tables, difficulty, host_tick, policy, unpaid_sales } =
+            self.host.vendor.as_mut().ok_or(BridgeError::Unsupported)?;
+        let inv = loot.inventory(player.client);
+        if inv.interact != Some((UNIT_MONSTER as u8, npc_unit_id)) {
+            return Err(BridgeError::Denied("the player is not trading with this vendor".to_owned()));
+        }
+        let trade_pending = unpaid_sales.contains(&player_unit_id) || inv.player_trade_pending();
+        let mut gold = inv.gold;
+        let npc = control.npc(class).ok_or(BridgeError::UnknownUnit(npc_unit_id))?;
+        if !npc.interactions.iter().any(|&(trader, gambling)| trader == player_unit_id && !gambling) {
+            return Err(BridgeError::Denied("the player has not opened this vendor's store".to_owned()));
+        }
+        npc.begin_reroll(*policy, trade_pending, &mut gold)?;
+        loot.inventory(player.client).gold = gold;
+        npc.last_tick = *host_tick;
+        let store_level = rolls::act_capped_level(*difficulty, Some(npc.act), player.level.wrapping_add(5));
+        let mut world = StockWorld { seed, loot, tables: &**tables, difficulty: *difficulty, expansion, closed_non_ladder };
+        stock::fill_shared_stock(&mut world, npc, store_level, player.level);
+        Ok(npc.finish_reroll())
+    }
 }
 
 fn state_ids(mask: &StateMask) -> Vec<u16> {
@@ -106,6 +253,10 @@ fn unit_kind_key(unit_kind: u8) -> Result<u8, BridgeError> {
         UNIT_PLAYER | UNIT_MONSTER => Ok(unit_kind),
         _ => Err(BridgeError::InvalidRequest(format!("unit kind {unit_kind} is not a player or monster"))),
     }
+}
+
+fn denied(error: std::io::Error) -> BridgeError {
+    BridgeError::Denied(error.to_string())
 }
 
 impl d2_mod::ModWorldBridge for LiveAreaWorldBridge {
@@ -140,35 +291,31 @@ impl d2_mod::ModWorldBridge for LiveAreaWorldBridge {
     }
 
     fn player_items(&self, player_unit_id: u32) -> Result<Vec<BridgeItem>, BridgeError> {
-        Ok(self.state().player(player_unit_id)?.items.clone())
+        let st = self.state();
+        let (loot, inv) = st.inventory(player_unit_id)?;
+        let tables = &loot.data.tables;
+        let mut items = bridge_move::bridge_items(tables, inv);
+        if let Ok(view) = st.shared_for(player_unit_id) {
+            for item in shared_stash::shared_items(tables, &view.stash).map_err(denied)? {
+                items.push(BridgeItem {
+                    unit_id: shared_stash::shared_unit_id(item.page, item.x, item.y),
+                    code: String::from_utf8_lossy(&item.code).trim_end_matches([' ', '\0']).to_owned(),
+                    location: ItemLocation::SharedStash { page: item.page },
+                    x: item.x,
+                    y: item.y,
+                    width: item.size.0,
+                    height: item.size.1,
+                    quality: 0,
+                    item_level: 0,
+                    quantity: 1,
+                });
+            }
+        }
+        Ok(items)
     }
 
-    /// Moves a backpack item to another backpack cell; other containers are not routed yet.
     fn move_item(&self, req: MoveItemRequest) -> Result<MoveItemOutcome, BridgeError> {
-        let mut st = self.state();
-        let view = st.player(req.player_unit_id)?;
-        let item = view.items.iter().find(|i| i.unit_id == req.item_unit_id).ok_or(BridgeError::UnknownUnit(req.item_unit_id))?;
-        if item.location != ItemLocation::Inventory || req.to != ItemLocation::Inventory {
-            return Err(BridgeError::Unsupported);
-        }
-        let (grid_w, grid_h) = view.grid;
-        if u16::from(req.x) + u16::from(item.width) > u16::from(grid_w) || u16::from(req.y) + u16::from(item.height) > u16::from(grid_h) {
-            return Err(BridgeError::InvalidRequest("destination leaves the backpack grid".to_owned()));
-        }
-        let overlaps = view.items.iter().filter(|o| o.unit_id != item.unit_id && o.location == ItemLocation::Inventory).any(|o| {
-            req.x < o.x + o.width && o.x < req.x + item.width && req.y < o.y + o.height && o.y < req.y + item.height
-        });
-        if overlaps {
-            return Err(BridgeError::Denied("destination cells are occupied".to_owned()));
-        }
-        let op = BridgeOp::MoveInventoryItem { client: view.client, item_guid: req.item_unit_id, x: i32::from(req.x), y: i32::from(req.y) };
-        let view = st.players.get_mut(&req.player_unit_id).expect("player checked above");
-        if let Some(item) = view.items.iter_mut().find(|i| i.unit_id == req.item_unit_id) {
-            item.x = req.x;
-            item.y = req.y;
-        }
-        st.ops.push(op);
-        Ok(MoveItemOutcome::Moved { from: ItemLocation::Inventory, to: ItemLocation::Inventory })
+        self.state().move_item(req)
     }
 
     fn stash_page_info(&self, player_unit_id: u32) -> Result<StashPageInfo, BridgeError> {
@@ -177,21 +324,26 @@ impl d2_mod::ModWorldBridge for LiveAreaWorldBridge {
         if !st.host.stash_players.contains(&player_unit_id) {
             return Err(BridgeError::Denied("no shared stash is bound to this player".to_owned()));
         }
-        Ok(StashPageInfo {
+        let mut info = StashPageInfo {
             page_count: d2_save::stash::SHARED_PAGES as u8,
             page_width: SHARED_STASH_GRID,
             page_height: SHARED_STASH_GRID,
             items_per_page: Vec::new(),
-        })
+        };
+        if let Ok(view) = st.shared_for(player_unit_id) {
+            info.items_per_page = view.stash.pages.iter().map(|tab| u16::try_from(tab.items.len()).unwrap_or(u16::MAX)).collect();
+        }
+        Ok(info)
     }
 
     fn vendor_reroll(&self, player_unit_id: u32, npc_unit_id: u32) -> Result<VendorRerollOutcome, BridgeError> {
-        self.state().player(player_unit_id)?;
-        crate::npc::store::reroll_stock(player_unit_id, npc_unit_id)
+        self.state().vendor_reroll(player_unit_id, npc_unit_id)
     }
 
     fn belt_slots(&self, player_unit_id: u32) -> Result<Vec<BeltSlotInfo>, BridgeError> {
-        Ok(self.state().player(player_unit_id)?.belt.clone())
+        let st = self.state();
+        let (loot, inv) = st.inventory(player_unit_id)?;
+        Ok(bridge_move::belt_slots(&loot.data.tables, inv))
     }
 
     fn unit_states(&self, unit_kind: u8, unit_id: u32) -> Result<Vec<u16>, BridgeError> {
@@ -211,66 +363,10 @@ impl d2_mod::ModWorldBridge for LiveAreaWorldBridge {
     }
 }
 
-impl Area {
-    fn bridge_player_view(&self, client: usize) -> Option<PlayerView> {
-        let loot = self.st.loot.as_ref()?;
-        let inv = loot.inventories.iter().find(|inv| inv.client == client)?;
-        let tables = &loot.data.tables;
-        let class = inv.class_id.unwrap_or(0);
-        let grid = inv.page_grid(tables, class, PAGE_INVENTORY).unwrap_or((0, 0));
-        let mut items = Vec::new();
-        let mut belt_items: BTreeMap<u8, &Item> = BTreeMap::new();
-        for item in &inv.items {
-            let location = match item.mode {
-                generate::mode::CONTAINER => match item.page {
-                    PAGE_INVENTORY => ItemLocation::Inventory,
-                    PAGE_CUBE => ItemLocation::Cube,
-                    PAGE_STASH => ItemLocation::Stash,
-                    _ => continue,
-                },
-                generate::mode::EQUIPMENT => ItemLocation::Equipped { slot: item.body_loc },
-                generate::mode::BELT => {
-                    belt_items.insert(item.pos.0 as u8, item);
-                    ItemLocation::Belt { slot: item.pos.0 as u8 }
-                }
-                generate::mode::CURSOR => ItemLocation::Cursor,
-                _ => continue,
-            };
-            let (width, height) = tables.item(item.class_id).map_or((1, 1), |row| (row.inv_width(), row.inv_height()));
-            items.push(BridgeItem {
-                unit_id: item.guid,
-                code: item_code(item.code),
-                location,
-                x: item.pos.0 as u8,
-                y: item.pos.1 as u8,
-                width,
-                height,
-                quality: item.quality as u8,
-                item_level: item.item_level as u8,
-                quantity: item.stat(generate::stat::QUANTITY).max(1) as u32,
-            });
-        }
-        let line = inv
-            .items
-            .iter()
-            .find(|i| i.mode == generate::mode::EQUIPMENT && i.body_loc == equip::body::BELT)
-            .and_then(|b| tables.item(b.class_id))
-            .map_or(NO_BELT_ROW, |r| usize::from(r.belt()));
-        let boxes = i32::from(tables.belt_boxes.get(line).copied().unwrap_or(0)).min(BELT_CELLS);
-        let belt = (0..boxes as u8)
-            .map(|slot| {
-                let held = belt_items.get(&slot).copied();
-                BeltSlotInfo {
-                    slot,
-                    item_unit_id: held.map(|i| i.guid),
-                    code: held.map(|i| item_code(i.code)),
-                    quantity: held.map_or(0, |i| i.stat(generate::stat::QUANTITY).max(1) as u32),
-                }
-            })
-            .collect();
-        Some(PlayerView { client, items, belt, grid })
-    }
+/// Shared stash tabs are `SHARED_STASH_GRID` cells wide and high.
+const SHARED_STASH_GRID: u8 = 10;
 
+impl Area {
     fn bridge_telemetry(&self) -> HashMap<(u8, u32), UnitTelemetry> {
         let resist = |u: &super::Unit, current: u32, max: u32| ResistValue { current: u.stat(current), max: u.stat(max) };
         self.st
@@ -291,38 +387,56 @@ impl Area {
             .collect()
     }
 
-    /// Run `f` with a live, safe [`d2_mod::ModWorldBridge`] backed by this area's real collision
-    /// map (moved via `std::mem::take` and restored immediately), applying any corpse state, landing
-    /// or backpack mutations back onto the area when `f` returns.
-    pub(crate) fn with_live_world_bridge<R>(&mut self, host: BridgeHost, f: impl FnOnce(std::sync::Arc<dyn d2_mod::ModWorldBridge>) -> R) -> R {
+    /// Run `f` with a live [`d2_mod::ModWorldBridge`] over this area's collision map and item store, restored afterwards.
+    pub(crate) fn with_live_world_bridge<R>(&mut self, mut host: BridgeHost, f: impl FnOnce(Arc<dyn d2_mod::ModWorldBridge>) -> R) -> (R, BridgeEffects) {
         let units = self.query_monsters_and_corpses();
         let mut rooms = BTreeMap::new();
         let mut players = BTreeMap::new();
+        let mut vendors = BTreeMap::new();
         for u in &self.st.units {
             if u.kind == UNIT_MONSTER {
                 rooms.insert(u.guid, u.room.map(|r| r as usize));
+                let trades = host.vendor.as_ref().is_some_and(|v| v.control.npcs.iter().any(|n| n.class == u.class_id && n.store.is_some()));
+                if trades && self.npc_view(u.guid).is_some() {
+                    vendors.insert(u.guid, u.class_id);
+                }
             } else if u.kind == UNIT_PLAYER
-                && let Some(view) = u.client.and_then(|client| self.bridge_player_view(client))
+                && let Some(client) = u.client
             {
-                players.insert(u.guid, view);
+                players.insert(u.guid, PlayerRef { client, level: u.stat(super::stat::LEVEL) });
             }
         }
         let telemetry = self.bridge_telemetry();
+        let (expansion, closed_non_ladder) = (self.st.rules.expansion, self.st.closed_non_ladder());
         let map = std::mem::take(&mut self.st.map);
-        let mut state = LiveAreaBridgeState::new(units, rooms, map, host);
-        state.players = players;
-        state.telemetry = telemetry;
-        let bridge = std::sync::Arc::new(LiveAreaWorldBridge { inner: Mutex::new(state) });
-        let bridge_dyn: std::sync::Arc<dyn d2_mod::ModWorldBridge> = bridge.clone();
+        let loot = self.st.loot.take();
+        let state = LiveAreaBridgeState {
+            units,
+            rooms,
+            map,
+            ops: Vec::new(),
+            host: std::mem::take(&mut host),
+            loot,
+            players,
+            vendors,
+            stash_moves: Vec::new(),
+            expansion,
+            closed_non_ladder,
+            telemetry,
+        };
+        let bridge = Arc::new(LiveAreaWorldBridge { inner: Mutex::new(state) });
+        let bridge_dyn: Arc<dyn d2_mod::ModWorldBridge> = bridge.clone();
         let res = f(bridge_dyn);
         let mut st = bridge.state();
         self.st.map = std::mem::take(&mut st.map);
+        self.st.loot = st.loot.take();
         let ops = std::mem::take(&mut st.ops);
+        let effects = BridgeEffects { stash_moves: std::mem::take(&mut st.stash_moves), vendor: st.host.vendor.take() };
         drop(st);
         for op in ops {
             self.apply_bridge_op(op);
         }
-        res
+        (res, effects)
     }
 
     fn apply_bridge_op(&mut self, op: BridgeOp) {
@@ -339,87 +453,10 @@ impl Area {
                     u.airborne = false;
                 }
             }
-            BridgeOp::MoveInventoryItem { client, item_guid, x, y } => {
-                let Some(loot) = self.st.loot.as_mut() else { return };
-                let inv = loot.inventory(client);
-                if let Some(item) = inv.items.iter_mut().find(|i| i.guid == item_guid && i.mode == generate::mode::CONTAINER && i.page == PAGE_INVENTORY) {
-                    item.pos = (x, y);
-                    inv.refresh = true;
-                }
-            }
         }
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use d2_mod::ModWorldBridge;
-
-    fn item(unit_id: u32, x: u8, y: u8, width: u8, height: u8) -> BridgeItem {
-        BridgeItem {
-            unit_id,
-            code: "hp1".to_owned(),
-            location: ItemLocation::Inventory,
-            x,
-            y,
-            width,
-            height,
-            quality: 2,
-            item_level: 1,
-            quantity: 1,
-        }
-    }
-
-    fn bridge(policy: SessionPolicy, stash: bool) -> LiveAreaWorldBridge {
-        let host = BridgeHost { policy, stash_players: if stash { BTreeSet::from([7]) } else { BTreeSet::new() } };
-        let mut state = LiveAreaBridgeState::new(Vec::new(), BTreeMap::new(), CollisionMap::default(), host);
-        state.players.insert(
-            7,
-            PlayerView { client: 0, items: vec![item(100, 0, 0, 1, 2), item(101, 3, 0, 2, 2)], belt: Vec::new(), grid: (10, 4) },
-        );
-        let mut states = StateMask::default();
-        states[1] |= 1 << 3;
-        state.telemetry.insert((UNIT_PLAYER as u8, 7), UnitTelemetry { states, resists: UnitResists::default() });
-        LiveAreaWorldBridge { inner: Mutex::new(state) }
-    }
-
-    fn request(item_unit_id: u32, x: u8, y: u8) -> MoveItemRequest {
-        MoveItemRequest { player_unit_id: 7, item_unit_id, to: ItemLocation::Inventory, x, y }
-    }
-
-    #[test]
-    fn move_item_validates_grid_and_queues_the_move() {
-        let b = bridge(SessionPolicy::SinglePlayer, false);
-        assert_eq!(b.move_item(request(101, 9, 0)), Err(BridgeError::InvalidRequest("destination leaves the backpack grid".to_owned())));
-        assert!(matches!(b.move_item(request(100, 4, 1)), Err(BridgeError::Denied(_))));
-        assert_eq!(b.move_item(request(9, 0, 0)), Err(BridgeError::UnknownUnit(9)));
-        assert_eq!(b.move_item(request(100, 6, 0)), Ok(MoveItemOutcome::Moved { from: ItemLocation::Inventory, to: ItemLocation::Inventory }));
-        assert_eq!(b.player_items(7).unwrap()[0].x, 6);
-        assert!(matches!(b.state().ops.as_slice(), [BridgeOp::MoveInventoryItem { item_guid: 100, x: 6, y: 0, .. }]));
-        let stash = MoveItemRequest { to: ItemLocation::Stash, ..request(100, 0, 0) };
-        assert_eq!(b.move_item(stash), Err(BridgeError::Unsupported));
-    }
-
-    #[test]
-    fn stash_info_needs_a_bound_stash_and_reroll_is_a_stub() {
-        let b = bridge(SessionPolicy::LanHost, true);
-        let info = b.stash_page_info(7).unwrap();
-        assert_eq!((info.page_count, info.page_width, info.page_height), (5, 10, 10));
-        assert_eq!(b.vendor_reroll(7, 55), Err(BridgeError::Unsupported));
-        assert_eq!(b.vendor_reroll(8, 55), Err(BridgeError::UnknownUnit(8)));
-        assert_eq!(b.session_policy(), SessionPolicy::LanHost);
-        let unbound = bridge(SessionPolicy::default(), false);
-        assert!(matches!(unbound.stash_page_info(7), Err(BridgeError::Denied(_))));
-        assert_eq!(unbound.session_policy(), SessionPolicy::ServerManaged);
-    }
-
-    #[test]
-    fn unit_telemetry_lists_states_and_rejects_other_kinds() {
-        let b = bridge(SessionPolicy::default(), false);
-        assert_eq!(b.unit_states(0, 7).unwrap(), vec![35]);
-        assert_eq!(b.unit_resists(0, 7).unwrap(), UnitResists::default());
-        assert_eq!(b.unit_states(0, 8), Err(BridgeError::UnknownUnit(8)));
-        assert!(matches!(b.unit_states(5, 7), Err(BridgeError::InvalidRequest(_))));
-    }
-}
+#[path = "mod_bridge_tests.rs"]
+mod tests;

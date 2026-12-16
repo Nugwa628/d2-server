@@ -95,6 +95,13 @@ fn parse_tabs(configs: Vec<TabConfig>) -> ModResult<Vec<Tab>> {
     Ok(tabs)
 }
 
+/// The `(allow, deny)` type code lists of the enabled `stash-tabs` package, in tab order.
+pub fn configured_filters(store: &BuiltinConfigStore) -> ModResult<Vec<(String, String)>> {
+    let Some((mod_id, _)) = store.enabled_config(STASH_TABS_NAME) else { return Ok(Vec::new()) };
+    let tabs = parse_tabs(super::player_pages::config_list(store, &mod_id, "stash-tabs.tabs")?)?;
+    Ok(tabs.into_iter().map(|tab| (tab.allow, tab.deny)).collect())
+}
+
 fn encode_tab(index: u8, page: u8, tab: &Tab) -> Vec<u8> {
     let mut out = vec![index, page, tab.width, tab.height];
     for text in [&tab.name, &tab.allow, &tab.deny] {

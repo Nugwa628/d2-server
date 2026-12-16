@@ -49,7 +49,7 @@ pub(crate) mod ai_view;
 
 mod herald;
 mod mod_bridge;
-pub(crate) use mod_bridge::BridgeHost;
+pub(crate) use mod_bridge::{BridgeEffects, BridgeHost, SharedStashView, VendorServices};
 mod monster_status;
 
 #[cfg(test)]
