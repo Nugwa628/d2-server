@@ -1413,6 +1413,17 @@ const OCTANT: [(i32, i32); 128] = [
     (2884, 2907), (2896, 2896),
 ];
 
+/// The frame count of a distance-timed launch: the classic ruleset's lob rules, else the vanilla measure.
+fn lob_remaining_frames(classic: bool, velocity: i32, origin: (i32, i32), aim: (i32, i32)) -> i32 {
+    if classic {
+        return crate::ruleset::classic_113c::lob_aim::remaining_frames(origin, aim, velocity);
+    }
+    let distance = skill_sor::distance_to_xy(origin, aim).max(1) as u32;
+    let step = (velocity as u32) << 4;
+    let frames = if step != 0 { (distance << 16) / step } else { 0 };
+    (frames as i32).clamp(-0x8000, 0x7FFF)
+}
+
 /// Callers supply overrides in fixed point, including the shift for flag 4 without 0x10.
 /// Slow Missiles scales only the launch speed. Each percentage truncates separately.
 fn missile_velocity(row: &MissileRow, level: i32, override_velocity: Option<i32>, states: &UnitStates) -> (i32, i32) {
@@ -3370,11 +3381,9 @@ impl Ctx<'_> {
     /// Flag 0x400 sets only the current frame. Measure from the launch point, which
     /// can be a parent missile. Zero distance counts as one and zero speed gives frame zero.
     pub(crate) fn set_missile_distance_frames(&mut self, guid: u32, origin: (i32, i32), aim: (i32, i32)) {
+        let classic = self.st.rules.uses_classic_113c_rules();
         let Some(flight) = self.st.combat.flights.get_mut(&guid) else { return };
-        let distance = skill_sor::distance_to_xy(origin, aim).max(1) as u32;
-        let step = (flight.velocity as u32) << 4;
-        let frames = if step != 0 { (distance << 16) / step } else { 0 };
-        flight.remaining = (frames as i32).clamp(-0x8000, 0x7FFF);
+        flight.remaining = lob_remaining_frames(classic, flight.velocity, origin, aim);
     }
 
     /// Monster equipment and saved hireling inventories share the same body slots.
@@ -5301,5 +5310,40 @@ mod player_reveal_tests {
             assert_eq!(tail[2], set_skill_packet(0, 11, false, 54, 123));
             assert_eq!(player_parts(&area.st, &game, recipient, &area.st.units[0]).queue, tail[1..tail.len() - 1]);
         }
+    }
+}
+
+#[cfg(test)]
+mod lob_wiring_tests {
+    use super::*;
+    use crate::ruleset::classic_113c::lob_aim::oracle;
+
+    #[test]
+    fn classic_and_vanilla_lob_frames_agree_on_the_launch_grid() {
+        let speed = oracle::velocity(0x420, 0, 24, 0, 20);
+        for velocity in [0, 1, 225, speed, 73728] {
+            for dx in (-300..=300).step_by(7) {
+                for dy in (-300..=300).step_by(11) {
+                    let (origin, aim) = ((5000, 3000), (5000 + dx, 3000 + dy));
+                    assert_eq!(lob_remaining_frames(true, velocity, origin, aim), lob_remaining_frames(false, velocity, origin, aim));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn classic_lob_frames_follow_the_oracle_speed() {
+        let speed = oracle::velocity(0x420, 0, 24, 0, 20);
+        assert_eq!(lob_remaining_frames(true, speed, (0, 0), (14, 0)), 12);
+        assert_eq!(lob_remaining_frames(true, speed, (0, 0), (15, 0)), 13);
+        assert_eq!(lob_remaining_frames(true, 0, (0, 0), (15, 0)), 0);
+        assert_eq!(lob_remaining_frames(false, speed, (0, 0), (15, 0)), 13);
+    }
+
+    #[test]
+    fn missile_speed_is_three_quarters_of_the_table_speed() {
+        let row = MissileRow { vel: 24, vel_lev: 8, ..Default::default() };
+        let (velocity, _) = missile_velocity(&row, 20, None, &UnitStates::default());
+        assert_eq!(velocity, oracle::velocity(0x420, 0, 24, 8, 20));
     }
 }
