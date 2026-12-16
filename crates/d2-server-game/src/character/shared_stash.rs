@@ -599,7 +599,14 @@ impl Draft {
         }
     }
 
-    fn transfer(&mut self, tables: &ItemTables, from: Slot, to: Option<Slot>, count: u32) -> io::Result<bool> {
+    fn transfer(
+        &mut self,
+        tables: &ItemTables,
+        filters: &[named_tabs::ItemFilter],
+        from: Slot,
+        to: Option<Slot>,
+        count: u32,
+    ) -> io::Result<bool> {
         if Some(from) == to || (from.tab != Tab::Materials && count != 0) || (to.is_none() && !matches!(from.tab, Tab::Backpack | Tab::Personal)) {
             return Ok(false);
         }
@@ -631,6 +638,13 @@ impl Draft {
         };
         if !self.writable(to.tab) {
             return Ok(false);
+        }
+        if let Tab::Shared(page) = to.tab {
+            if let Some(filter) = filters.get(usize::from(page)) {
+                if !filter.permits_class(tables, class(tables, &r)?)? {
+                    return Ok(false);
+                }
+            }
         }
         let dest_bounds = self.tab_bounds(to.tab);
         let Some(dest) = self.items(to.tab) else { return Ok(false) };
@@ -673,17 +687,17 @@ impl Draft {
         Ok(true)
     }
 
-    fn edit(&mut self, tables: &ItemTables, action: Action) -> io::Result<bool> {
+    fn edit(&mut self, tables: &ItemTables, filters: &[named_tabs::ItemFilter], action: Action) -> io::Result<bool> {
         self.local_moves.clear();
         match action {
             Action::Move { from, to, count } => {
-                let moved = self.transfer(tables, from, Some(to), count)?;
+                let moved = self.transfer(tables, filters, from, Some(to), count)?;
                 if moved && [from.tab, to.tab].into_iter().all(|tab| matches!(tab, Tab::Backpack | Tab::Personal)) {
                     self.local_moves.push((from, to));
                 }
                 Ok(moved)
             }
-            Action::Deposit { from } => self.transfer(tables, from, None, 0),
+            Action::Deposit { from } => self.transfer(tables, filters, from, None, 0),
             Action::DepositAll => {
                 let mut sources = Vec::new();
                 for r in &self.backpack {
@@ -693,7 +707,7 @@ impl Draft {
                     }
                 }
                 for &from in &sources {
-                    if !self.transfer(tables, from, None, 0)? {
+                    if !self.transfer(tables, filters, from, None, 0)? {
                         return Ok(false);
                     }
                 }
@@ -927,7 +941,7 @@ impl LiveWorld {
         };
         Grid::load(tables, &draft.backpack, Tab::Backpack, backpack_bounds)?;
         Grid::load(tables, &draft.personal, Tab::Personal, personal_bounds)?;
-        if !draft.edit(tables, action)? {
+        if !draft.edit(tables, &self.stash_filters, action)? {
             return Ok(false);
         }
         validate(tables, save, &draft.stash)?;
@@ -1099,23 +1113,23 @@ mod tests {
             stash: Stash::empty(),
             local_moves: Vec::new(),
         };
-        assert!(draft.edit(&tables, Action::DepositAll).unwrap());
+        assert!(draft.edit(&tables, &[], Action::DepositAll).unwrap());
         assert_eq!(draft.backpack, [stored(b"cap ", 1, 2)]);
         assert_eq!(draft.personal.len(), 1);
         let personal = Slot { tab: Tab::Personal, x: 0, y: 0 };
-        assert!(draft.edit(&tables, Action::Deposit { from: personal }).unwrap());
+        assert!(draft.edit(&tables, &[], Action::Deposit { from: personal }).unwrap());
         let from = Slot::material(2);
         let to = Slot { tab: Tab::Shared(4), x: 9, y: 9 };
-        assert!(!draft.edit(&tables, Action::Move { from: Slot::material(258), to, count: 1 }).unwrap());
-        assert!(!draft.edit(&tables, Action::Move { from, to, count: 4 }).unwrap());
-        assert!(draft.edit(&tables, Action::Move { from, to, count: 2 }).unwrap());
+        assert!(!draft.edit(&tables, &[], Action::Move { from: Slot::material(258), to, count: 1 }).unwrap());
+        assert!(!draft.edit(&tables, &[], Action::Move { from, to, count: 4 }).unwrap());
+        assert!(draft.edit(&tables, &[], Action::Move { from, to, count: 2 }).unwrap());
         assert_eq!(draft.stash.pages[4].items.len(), 2);
         assert_eq!(draft.stash.materials.projection().unwrap()[0].count, 1);
-        assert!(draft.edit(&tables, Action::Move { from, to: personal, count: 0 }).unwrap());
+        assert!(draft.edit(&tables, &[], Action::Move { from, to: personal, count: 0 }).unwrap());
         assert!(draft.stash.materials.items.is_empty());
         assert_eq!(draft.personal, [stored(b"r01 ", 5, 0)]);
         draft.personal.push(stored(b"axe ", 5, 3));
-        assert!(draft.edit(&tables, Action::Sort { tab: Tab::Personal }).unwrap());
+        assert!(draft.edit(&tables, &[], Action::Sort { tab: Tab::Personal }).unwrap());
         assert_eq!(draft.personal, [stored(b"axe ", 5, 0), stored(b"r01 ", 5, 2)]);
     }
 
@@ -1142,11 +1156,11 @@ mod tests {
         };
         let tab = Tab::Shared(0);
         assert!(!draft.writable(tab));
-        assert!(!draft.edit(&tables, Action::Sort { tab }).unwrap());
+        assert!(!draft.edit(&tables, &[], Action::Sort { tab }).unwrap());
         draft.stash.pages[0].items.push(stored(b"cap ", 5, 0));
         let from = Slot { tab, x: 0, y: 0 };
         let to = Slot { tab: Tab::Personal, x: 8, y: 8 };
-        assert!(draft.edit(&tables, Action::Move { from, to, count: 0 }).unwrap());
+        assert!(draft.edit(&tables, &[], Action::Move { from, to, count: 0 }).unwrap());
         assert!(draft.stash.pages[0].items.is_empty());
         assert_eq!(position(&draft.personal[0]).unwrap(), (8, 8));
     }
@@ -1272,6 +1286,14 @@ mod tests {
             lift.take_item_to_cursor(0, parent, true, false, false).unwrap();
             messages[0] = (action::REMOVE_FROM_CONTAINER, parent, Some((UNIT_PLAYER, owner)));
             assert_eq!(updates(&mut lift), messages);
+
+            // A configured filter on a shared tab blocks native deposits of prohibited items.
+            world.set_shared_stash_filters(&[("", ""), ("rune", ""), ("", "")]).unwrap();
+            let restricted = Slot { tab: Tab::Shared(1), x: 0, y: 0 };
+            let before = stash.clone();
+            assert!(!world.apply_shared_stash(peer, &mut stash, Action::Move { from: pack, to: restricted, count: 0 }).unwrap());
+            assert_eq!(stash, before);
+            world.set_shared_stash_filters(&[]).unwrap();
 
             // A deposit removes the parent and all three children from play.
             assert!(world.apply_shared_stash(peer, &mut stash, Action::Move { from: pack, to: shared, count: 0 }).unwrap());
@@ -1497,6 +1519,47 @@ mod named_tab_tests {
         };
         let types = vec![kind(b"none", 0), kind(b"weap", 0), kind(b"axe\0", 1), kind(b"misc", 0), kind(b"poti", 3), kind(b"rune", 3)];
         ItemTables::synthetic(vec![item(b"hax ", 2, 3, 2), item(b"hp1 ", 1, 1, 4), item(b"r01 ", 1, 1, 5)], types, vec![])
+    }
+
+    #[test]
+    fn native_moves_into_restricted_shared_tab_enforce_item_filters() {
+        let tables = item_tables();
+        let filters = vec![ItemFilter::default(), ItemFilter::parse("rune", "").unwrap()];
+        let make_draft = || Draft {
+            backpack: vec![super::tests::stored(b"hp1 ", 1, 0), super::tests::stored(b"r01 ", 1, 2)],
+            personal: vec![super::tests::stored(b"hax ", 5, 0)],
+            backpack_bounds: (10, 4),
+            personal_bounds: (10, 10),
+            stash: Stash::empty(),
+            local_moves: Vec::new(),
+        };
+        let potion_in_pack = Slot { tab: Tab::Backpack, x: 0, y: 0 };
+        let rune_in_pack = Slot { tab: Tab::Backpack, x: 2, y: 0 };
+        let axe_in_personal = Slot { tab: Tab::Personal, x: 0, y: 0 };
+        let restricted = Slot { tab: Tab::Shared(1), x: 0, y: 0 };
+        let open = Slot { tab: Tab::Shared(0), x: 0, y: 0 };
+
+        // Prohibited items from backpack or personal stash are refused without mutating destination.
+        let mut draft = make_draft();
+        assert!(!draft.edit(&tables, &filters, Action::Move { from: potion_in_pack, to: restricted, count: 0 }).unwrap());
+        assert!(draft.stash.pages[1].items.is_empty());
+        let mut draft = make_draft();
+        assert!(!draft.edit(&tables, &filters, Action::Move { from: axe_in_personal, to: restricted, count: 0 }).unwrap());
+        assert!(draft.stash.pages[1].items.is_empty());
+
+        // Moving a prohibited item from an open shared tab into a restricted tab is also refused.
+        let mut draft = make_draft();
+        assert!(draft.edit(&tables, &filters, Action::Move { from: potion_in_pack, to: open, count: 0 }).unwrap());
+        assert!(!draft.edit(&tables, &filters, Action::Move { from: open, to: restricted, count: 0 }).unwrap());
+        assert!(draft.stash.pages[1].items.is_empty());
+
+        // Permitted item succeeds into the restricted tab and can still be withdrawn out of it.
+        let mut draft = make_draft();
+        assert!(draft.edit(&tables, &filters, Action::Move { from: rune_in_pack, to: restricted, count: 0 }).unwrap());
+        assert_eq!(draft.stash.pages[1].items.len(), 1);
+        assert!(draft.edit(&tables, &filters, Action::Move { from: restricted, to: open, count: 0 }).unwrap());
+        assert!(draft.stash.pages[1].items.is_empty());
+        assert_eq!(draft.stash.pages[0].items.len(), 1);
     }
 
     fn unit(code: &[u8; 4], x: u8, y: u8) -> Record {
