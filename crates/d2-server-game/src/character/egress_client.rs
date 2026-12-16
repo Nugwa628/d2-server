@@ -19,7 +19,7 @@ use crate::monster::live::stat::LAST_SENT_HP_PCT;
 
 use std::io;
 
-use crate::data_source::DataSource;
+use crate::{DataProfile, data_source::DataSource};
 
 use super::{CharacterAdmission, read_excel, saved_stats::SavedStats};
 
@@ -30,8 +30,10 @@ const MAX_MANA: u32 = 9;
 const MAX_STAMINA: u32 = 11;
 const EXPERIENCE: u32 = 13;
 const GOLD: u32 = 14;
-/// Attribute messages 0x1D through 0x1F require stat IDs below 0xFF.
-const LAST_SENT_STAT: u32 = 0xFE;
+/// The last stat ID an attribute message can carry: 0xFE, or the extended profile's last stat.
+pub(super) fn last_sent_stat(profile: DataProfile) -> u32 {
+    if profile.is_extended() { u32::from(profile.max_stat_id()) } else { 0xFE }
+}
 
 pub(super) struct OwnerIdentity<'a> {
     pub(super) guid: u32,
@@ -43,6 +45,7 @@ pub(super) struct OwnerIdentity<'a> {
 /// `room` is the owner's room id and `adjacent` its adjacent-room list (itself included);
 /// `None` for an unplaced owner, which never joins an update list.
 pub(super) fn owner_client(
+    profile: DataProfile,
     owner: OwnerIdentity<'_>,
     stats: &SavedStats,
     position: Option<[u16; 2]>,
@@ -76,7 +79,7 @@ pub(super) fn owner_client(
     };
     let changed_stats = stats
         .changed_entries()
-        .filter(|entry| entry.layer == 0 && entry.id <= LAST_SENT_STAT)
+        .filter(|entry| entry.layer == 0 && entry.id <= last_sent_stat(profile))
         .map(|entry| (entry.id as u16, entry.value as u32))
         .collect();
     let (room, adjacent_rooms) = match room {
@@ -87,6 +90,7 @@ pub(super) fn owner_client(
         client_no: 1,
         guid: owner.guid,
         class: owner.class,
+        data_profile: profile,
         char_name: owner.name.to_vec(),
         level: u16::from(owner.level),
         party_id: NO_PARTY,
@@ -133,5 +137,41 @@ impl CharacterAdmission {
     pub(crate) fn enable_egress_frames(&mut self, archives: &mut DataSource) -> io::Result<()> {
         self.egress_frames = Some(class_mana_regen(archives, self.slot.save.class_id)?);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use d2_tables::table::Table;
+
+    use super::{super::SavedStatSchema, *};
+
+    fn owner(profile: DataProfile) -> Client {
+        let table = Table::parse(
+            "itemstatcost.txt",
+            b"ID\tSaved\tCSvBits\tCSvParam\tCSvSigned\n12\t1\t7\t\t0\n254\t1\t8\t\t0\n255\t1\t8\t\t0\n538\t1\t12\t\t0",
+        );
+        let stats = SavedStatSchema::from_table(&table)
+            .unwrap()
+            .project_words([(12, 0, 30), (254, 0, 1), (255, 0, 2), (538, 0, 777)])
+            .unwrap();
+        let identity = OwnerIdentity { guid: 1, class: 0, name: b"Wide", level: 30 };
+        owner_client(profile, identity, &stats, None, None, None)
+    }
+
+    #[test]
+    fn extended_owners_report_every_addressable_changed_stat() {
+        let client = owner(DataProfile::D2r34Extended);
+        assert_eq!(client.data_profile, DataProfile::D2r34Extended);
+        assert_eq!(client.changed_stats, [(12, 30), (254, 1), (255, 2), (538, 777)]);
+    }
+
+    #[test]
+    fn nine_bit_owners_keep_the_one_byte_stat_limit() {
+        for profile in [DataProfile::Legacy114d, DataProfile::D2r34Vanilla] {
+            let client = owner(profile);
+            assert_eq!(client.data_profile, profile);
+            assert_eq!(client.changed_stats, [(12, 30), (254, 1)]);
+        }
     }
 }

@@ -10,7 +10,7 @@ use super::{
     overhead::Hover,
     queue::PacketQueue,
     vitals::{self, PlayerBasics, PlayerVitals, StagedHealth},
-    writers::{self, EventMessage, PlayerJoin},
+    writers::{self, DataProfile, EventMessage, PlayerJoin},
 };
 
 /// Connection states handled during client updates.
@@ -84,6 +84,8 @@ pub struct Client {
     pub unit: Option<PlayerVitals>,
     pub guid: u32,
     pub class: u8,
+    /// Stat-ID width of the attribute and state-list messages sent to this client.
+    pub data_profile: DataProfile,
     pub char_name: Vec<u8>,
     pub account: Vec<u8>,
     pub level: u16,
@@ -557,7 +559,7 @@ pub fn packet_update_for_client_with(game: &mut Game, unit: usize, recipient: us
         && let Some(vitals) = owner.unit.as_ref()
         && vitals.state_gfx != 0
     {
-        packets.extend(vitals::state_delta_packets(UNIT_PLAYER, owner.guid, vitals));
+        packets.extend(vitals::state_delta_packets(owner.data_profile, UNIT_PLAYER, owner.guid, vitals));
     }
     packets.extend(parts.states.iter().cloned());
     packets.extend(parts.overlay.iter().cloned());
@@ -668,7 +670,7 @@ pub fn update_single_client_with(
     changed.sort_by_key(|&(stat, _)| stat);
     changed.dedup_by_key(|entry| entry.0);
     for (stat, value) in changed {
-        let packet = writers::set_attribute(stat, value)?;
+        let packet = writers::set_attribute(client.data_profile, stat, value)?;
         client.queue_packet(&packet);
     }
     if client.refresh_inventory {

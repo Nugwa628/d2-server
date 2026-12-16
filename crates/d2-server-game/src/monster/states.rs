@@ -3,6 +3,7 @@
 use std::io;
 
 use d2_gs::unit_states::{SendWidth, StateMessage, StateStat};
+use d2_tables::DataProfile;
 
 use crate::preset_resources::table_records;
 
@@ -56,6 +57,8 @@ pub(crate) struct StateRules {
     /// Flag bits per state, little endian.
     pub(crate) flags: Vec<u64>,
     pub(crate) stats: Vec<StatSend>,
+    /// Stat-ID width and terminator of the state stat lists.
+    pub(crate) profile: DataProfile,
 }
 
 impl StateRules {
@@ -79,7 +82,12 @@ impl StateRules {
                 val_shift: row[0x18],
             })
             .collect();
-        Ok(Self { flags, stats })
+        Ok(Self { flags, stats, profile: DataProfile::default() })
+    }
+
+    /// The same rules with the stat lists encoded under `profile`.
+    pub(crate) fn with_profile(self, profile: DataProfile) -> Self {
+        Self { profile, ..self }
     }
 
     /// Look up a flag in byte `0x10 + bit / 8`. Unknown states and bits outside the indexed
@@ -376,9 +384,13 @@ pub(crate) fn send_width(rules: &StateRules, stat: u16) -> Option<SendWidth> {
     rules.stats.get(usize::from(stat)).map(|s| SendWidth { bits: s.bits, param_bits: s.param_bits, signed: s.signed })
 }
 
+fn id_bits(rules: &StateRules) -> usize {
+    usize::from(rules.profile.stat_id_bits())
+}
+
 /// The bits one stat takes on the wire (id, parameter, value).
 fn stat_bits(stat: &StateStat, rules: &StateRules) -> usize {
-    send_width(rules, stat.stat).map_or(0, |w| 9 + usize::from(w.param_bits) + usize::from(w.bits))
+    send_width(rules, stat.stat).map_or(0, |w| id_bits(rules) + usize::from(w.param_bits) + usize::from(w.bits))
 }
 
 /// Consider the first 16 stats. Skip unsent or oversized fields, truncate parameters and clamp
@@ -389,6 +401,9 @@ fn wire_stats(rules: &StateRules, list: &StatList) -> Vec<StateStat> {
         .take(16)
         .filter_map(|&(key, value)| {
             let stat = key >> 16;
+            if stat > u32::from(rules.profile.max_stat_id()) {
+                return None;
+            }
             let send = rules.stats.get(stat as usize).copied()?;
             if send.bits == 0 || send.bits > 32 || send.param_bits > 32 {
                 return None;
@@ -402,7 +417,10 @@ fn wire_stats(rules: &StateRules, list: &StatList) -> Vec<StateStat> {
 /// The message as its bytes. The widths come from the same table as the projected stats, so
 /// the encoder accepts every message the writers build.
 fn encode(message: &StateMessage, rules: &StateRules) -> Vec<u8> {
-    message.to_server_message(|stat| send_width(rules, stat)).expect("projected state stats fit their widths").encode()
+    message
+        .to_server_message_for_profile(rules.profile, |stat| send_width(rules, stat))
+        .expect("projected state stats fit their widths")
+        .encode()
 }
 
 /// Send changed states in ID order, skipping hidden states. Use 0xA8 with stats, 0xA7 without
@@ -452,7 +470,8 @@ pub(crate) fn list_packet(unit_type: u8, guid: u32, states: &UnitStates, rules: 
                 continue 'words;
             }
             let stats = states.by_state(state).map(|i| &states.lists[i]).filter(|l| !l.stats.is_empty()).map(|list| wire_stats(rules, list));
-            position += 9 + stats.as_ref().map_or(0, |s| s.iter().map(|stat| stat_bits(stat, rules)).sum::<usize>() + 9);
+            position +=
+                9 + stats.as_ref().map_or(0, |s| s.iter().map(|stat| stat_bits(stat, rules)).sum::<usize>() + id_bits(rules));
             entries.push((state as u8, stats));
         }
     }
@@ -496,7 +515,7 @@ mod tests {
         // velocitypercent-like: 8 bits signed; a 3-bit unsigned stat with a 2-bit parameter.
         stats[67] = StatSend { bits: 8, signed: true, ..Default::default() };
         stats[70] = StatSend { bits: 3, param_bits: 2, ..Default::default() };
-        StateRules { flags, stats }
+        StateRules { flags, stats, profile: DataProfile::D2r34Vanilla }
     }
 
     #[test]
@@ -570,6 +589,70 @@ mod tests {
         let mut expected = vec![0xAA, 1, 7, 0, 0, 0, 10];
         expected.extend_from_slice(&bits.finish());
         assert_eq!(p, expected);
+    }
+
+    // The extended profile writes ten-bit stat ids (stat 511 and up) and ends each list with 0x3FF.
+    #[test]
+    fn extended_profile_lists_use_ten_bit_ids_and_the_wide_terminator() {
+        let mut rules = rules().with_profile(DataProfile::D2r34Extended);
+        rules.stats.resize(1023, StatSend::default());
+        rules.stats[511] = StatSend { bits: 8, signed: true, ..Default::default() };
+        rules.stats[1022] = StatSend { bits: 3, ..Default::default() };
+        let mut s = UnitStates::default();
+        let mut cold = StatList::new(2, 100, 0, 1);
+        cold.state = 11;
+        cold.set_stat(511, -50, 0);
+        cold.set_stat(1022, 5, 0);
+        s.attach(cold);
+        s.set(&rules, 11, true);
+        s.set(&rules, 21, true);
+        let packets = delta_packets(1, 0x44332211, &s, &rules);
+        let mut bits = Bits::new(16);
+        for (stat, value, width) in [(511, (-50i32) as u32 & 0xff, 8), (1022, 5, 3)] {
+            bits.write(stat, 10);
+            bits.write(value, width);
+        }
+        bits.write(0x3ff, 10);
+        let body = bits.finish();
+        let mut a8 = vec![0xA8, 1, 0x11, 0x22, 0x33, 0x44, (body.len() + 8) as u8, 11];
+        a8.extend_from_slice(&body);
+        assert_eq!(packets[0], a8);
+
+        let p = list_packet(1, 7, &s, &rules);
+        let mut bits = Bits::new(16);
+        bits.write(11, 8);
+        bits.write(1, 1);
+        for (stat, value, width) in [(511, (-50i32) as u32 & 0xff, 8), (1022, 5, 3)] {
+            bits.write(stat, 10);
+            bits.write(value, width);
+        }
+        bits.write(0x3ff, 10);
+        bits.write(21, 8);
+        bits.write(0, 1);
+        bits.write(0xff, 8);
+        let body = bits.finish();
+        let mut expected = vec![0xAA, 1, 7, 0, 0, 0, (body.len() + 7) as u8];
+        expected.extend_from_slice(&body);
+        assert_eq!(p, expected);
+    }
+
+    #[test]
+    fn nine_bit_profiles_drop_wide_stats_from_state_lists() {
+        let mut rules = rules();
+        rules.stats.resize(1023, StatSend::default());
+        rules.stats[538] = StatSend { bits: 8, ..Default::default() };
+        let mut s = UnitStates::default();
+        let mut list = StatList::new(2, 100, 0, 1);
+        list.state = 11;
+        list.set_stat(538, 7, 0);
+        s.attach(list);
+        s.set(&rules, 11, true);
+        let mut bits = Bits::new(8);
+        bits.write(0x1ff, 9);
+        let body = bits.finish();
+        let mut empty = vec![0xA8, 1, 0x11, 0x22, 0x33, 0x44, (body.len() + 8) as u8, 11];
+        empty.extend_from_slice(&body);
+        assert_eq!(delta_packets(1, 0x44332211, &s, &rules), vec![empty]);
     }
 
     #[test]

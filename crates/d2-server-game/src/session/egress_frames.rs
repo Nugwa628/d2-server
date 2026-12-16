@@ -256,7 +256,7 @@ pub fn queue_load_into(
 /// Queue changed attributes without clearing their flags.
 fn queue_changed_stats(client: &mut Client) -> io::Result<()> {
     for &(stat, value) in &client.changed_stats.clone() {
-        let packet = writers::set_attribute(stat, value).map_err(io::Error::from)?;
+        let packet = writers::set_attribute(client.data_profile, stat, value).map_err(io::Error::from)?;
         client.queue_packet(&packet);
     }
     Ok(())

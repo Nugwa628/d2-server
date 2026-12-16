@@ -11,7 +11,7 @@ use d2_save::{
     d2r::{D2rError, D2rSave, game_version},
     save_header::SavedHireling,
 };
-use d2_tables::{SaveTables, TxtSaveTables};
+use d2_tables::{DataProfile, SaveTables, TxtSaveTables};
 
 use crate::{
     data_source::DataSource, item::resistance_scroll, player_classes::PlayerClasses,
@@ -22,13 +22,22 @@ use crate::{
 use super::{
     CharacterBootstrap, DEAD_STATUS, HARDCORE_STATUS, HotkeyImage, Hotkeys, LADDER_STATUS, NEW_CHARACTER_STATUS,
     PLAYER_UNIT_TYPE, SavedStatSchema, SavedStats, admitted_stat,
-    egress_client::{OwnerIdentity, owner_client},
+    egress_client::{OwnerIdentity, last_sent_stat, owner_client},
     experience_bin, levels,
     live_world::LivePlayer,
     native_items, read_excel,
     save_file::{self, SavedHands},
     skill_catalog_bin, stat_cost_bin,
 };
+
+/// Read a D2R save under the tables' profile: extended tables take only extended saves.
+pub(super) fn parse_save(bytes: &[u8], tables: &dyn SaveTables) -> Result<D2rSave, D2rError> {
+    if tables.data_profile().is_extended() {
+        D2rSave::parse_extended(bytes, tables)
+    } else {
+        D2rSave::parse_native(bytes, tables)
+    }
+}
 
 pub struct NativeTables {
     stash_supported: bool,
@@ -84,6 +93,10 @@ impl NativeTables {
         &self.save
     }
 
+    pub fn data_profile(&self) -> DataProfile {
+        self.save.data_profile()
+    }
+
     /// Fully decode an initialized realm save for the roster. A dead hardcore
     /// character still belongs on the list, even though it cannot join a game.
     pub fn inspect_realm(&self, bytes: &[u8]) -> io::Result<D2rSave> {
@@ -91,7 +104,7 @@ impl NativeTables {
         if !valid_d2r_save_size(bytes.len()) {
             return Err(invalid());
         }
-        let save = D2rSave::parse_native(bytes, self.save_tables()).map_err(|_| invalid())?;
+        let save = parse_save(bytes, self.save_tables()).map_err(|_| invalid())?;
         let header = &save.head.header;
         let name = save.name();
         let edition = save.game_version();
@@ -117,7 +130,7 @@ impl NativeTables {
     fn project_stats(&self, save: &D2rSave) -> Result<SavedStats, u32> {
         let mut words = Vec::with_capacity(save.stats.stats.len());
         for word in &save.stats.stats {
-            if word.id == 0x1ff {
+            if word.id == self.save.data_profile().stat_id_terminator() {
                 break;
             }
             let id = u32::from(word.id);
@@ -138,7 +151,7 @@ impl NativeTables {
         let stats = self.schema.project_words(words).map_err(|_| code::BAD_STATS)?;
         let level = admitted_stat(&stats, save_file::STAT_LEVEL);
         if !(1..=i32::from(self.level_cap)).contains(&level)
-            || stats.changed_entries().any(|stat| stat.layer == 0 && stat.id >= 0xff)
+            || stats.changed_entries().any(|stat| stat.layer == 0 && stat.id > last_sent_stat(self.save.data_profile()))
         {
             return Err(code::BAD_STATS);
         }
@@ -240,6 +253,7 @@ pub struct NativeAdmission {
     portal_flags: u32,
     inventory: native_items::NativeItems,
     priming_at: Option<usize>,
+    profile: DataProfile,
 }
 
 impl NativeAdmission {
@@ -262,7 +276,7 @@ impl NativeAdmission {
         if !valid_d2r_save_size(bytes.len()) {
             return Ok(Err(code::BAD_FILE));
         }
-        Ok(D2rSave::parse_native(bytes, tables.save_tables())
+        Ok(parse_save(bytes, tables.save_tables())
             .map_err(refusal)
             .and_then(|save| Self::prepare(save, game, expected_edition, tables)))
     }
@@ -292,6 +306,7 @@ impl NativeAdmission {
             portal_flags: tables.portal_flags,
             inventory,
             priming_at: None,
+            profile: tables.data_profile(),
         })
     }
 
@@ -377,6 +392,7 @@ impl NativeAdmission {
         let stat = |id| admitted_stat(&self.stats, id);
         let level = stat(save_file::STAT_LEVEL);
         let mut client = owner_client(
+            self.profile,
             OwnerIdentity {
                 guid: unit_id.get(),
                 class: header.class,

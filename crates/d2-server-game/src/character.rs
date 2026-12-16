@@ -2522,6 +2522,8 @@ fn next_clear_walk_subtile(
 }
 
 struct CharacterValidation {
+    /// The installed data's profile. The classic version-96 save path serves only profiles of 9-bit stat IDs.
+    data_profile: crate::DataProfile,
     stat_schema: SavedStatSchema,
     experience: experience_bin::SkillCapSource,
     owner_alignment_width: Option<SendWidth>,
@@ -3544,6 +3546,7 @@ impl CharacterAdmission {
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))?;
         let stat = |id| admitted_stat(&stats, id);
         let mut client = egress_client::owner_client(
+            self.validation.data_profile,
             egress_client::OwnerIdentity {
                 guid: unit_id.get(),
                 class: self.slot.save.class_id,
@@ -5102,6 +5105,7 @@ impl PreparedCharacterTables {
             stat_cost,
             skill_catalog: skill_catalog_bin::read(archives)?,
             validation: Arc::new(CharacterValidation {
+                data_profile: archives.data_profile(),
                 experience: experience_bin::read(archives)?,
                 stat_schema,
                 owner_alignment_width,
@@ -5386,6 +5390,12 @@ impl CharacterSlot {
         realm_ladder: Option<bool>,
         retain_items: bool,
     ) -> Result<ValidatedCharacter<'_>, CharacterLoadRefusal> {
+        if validation.data_profile.is_extended() {
+            return Err(CharacterLoadRefusal::new(
+                d2_gs::system_error::code::VERSION_MISMATCH,
+                "the extended profile refuses classic version-96 saves",
+            ));
+        }
         let save_bytes = &self.save.bytes;
         let saved_ladder = self.save.status & LADDER_STATUS != 0;
         if let Some(expected_ladder) = realm_ladder
@@ -6172,6 +6182,7 @@ impl Application for CharacterAdmission {
         // One player: its own room is the only update list the client reads.
         const OWNER_ROOM: u32 = 0;
         let mut client = egress_client::owner_client(
+            self.validation.data_profile,
             egress_client::OwnerIdentity {
                 guid: player.unit_id.get(),
                 class: self.slot.save.class_id,
@@ -6732,6 +6743,7 @@ impl MultiPeerApplication for PairedCharacterAdmission {
         );
         Some((
             egress_client::owner_client(
+                self.validation.data_profile,
                 egress_client::OwnerIdentity {
                     guid: player.unit_id.get(),
                     class: slot.save.class_id,

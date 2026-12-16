@@ -76,7 +76,7 @@ pub(in crate::character) fn trade_binding_fixture() -> (Loot, D2rSave, impl Save
 fn native_save_with_tables(item: &SavedItem, tables: &dyn SaveTables) -> D2rSave {
     let mut save = D2rSave::default();
     let h = &mut save.head.header;
-    h.version = VERSION;
+    h.version = 105;
     h.stats = 16;
     h.skills = 30;
     h.class = 7;

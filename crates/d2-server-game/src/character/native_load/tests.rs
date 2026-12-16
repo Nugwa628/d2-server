@@ -18,14 +18,25 @@ fn game() -> UploadGameSpec<'static> {
 }
 
 fn tables() -> NativeTables {
+    tables_for(DataProfile::D2r34Vanilla)
+}
+
+fn extended_tables() -> NativeTables {
+    tables_for(DataProfile::D2r34Extended)
+}
+
+fn tables_for(profile: DataProfile) -> NativeTables {
     let mut text = String::from("ID\tSaved\tCSvBits\tCSvParam\tCSvSigned\tSend Bits\tSend Param Bits\tSigned\n");
     for id in 0..16 {
         text.push_str(&format!("{id}\t1\t32\t0\t0\t32\t0\t0\n"));
     }
     text.push_str("172\t0\t0\t0\t0\t3\t0\t1\n255\t1\t8\t0\t0\t8\t0\t0\n");
+    if profile.is_extended() {
+        text.push_str("538\t1\t12\t0\t0\t12\t0\t0\n1022\t1\t9\t0\t0\t9\t0\t0\n");
+    }
     let costs = Table::parse("itemstatcost.txt", text.as_bytes());
     let empty = Table::parse("empty", b"");
-    let save = TxtSaveTables::from_tables(&costs, &empty, [&empty; 3]);
+    let save = TxtSaveTables::from_tables_with_profile(&costs, &empty, [&empty; 3], profile);
     let classes = (0..8u16)
         .map(|class| {
             let ranked = std::array::from_fn(|i| 100 + 40 * class + i as u16);
@@ -207,6 +218,75 @@ fn native_projection_and_bootstrap_keep_save_identity_and_difficulty_banks() {
     assert_eq!((hands.left_data.skill, hands.right_data.owner), (381, 9));
     assert_eq!((hands.switch_left.skill, hands.switch_right.owner), (-1, 5));
     assert_eq!(admission.save(), &save);
+}
+
+/// The initialized warlock as an extended save: its own version, a 538 record and the ten-bit terminator.
+fn extended_warlock() -> D2rSave {
+    let mut save = initialized_warlock();
+    save.head.header.version = d2_save::d2r::EXTENDED_VERSION;
+    let end = save.stats.stats.len() - 1;
+    save.stats.stats[end].id = 0x3ff;
+    save.stats.stats.insert(end, word(538, 777));
+    save
+}
+
+fn extended_upload() -> Vec<u8> {
+    extended_warlock().encode_extended(extended_tables().save_tables()).unwrap()
+}
+
+#[test]
+fn extended_admission_projects_wide_stats_and_checkpoints_them() {
+    use crate::character::{live_world::LiveSave, native_write::write_native};
+
+    let tables = extended_tables();
+    let bytes = extended_upload();
+    let admission = NativeAdmission::from_network_save(&bytes, &game(), 3, &tables).unwrap().unwrap();
+    let player = admission.live_player(NonZeroU32::new(73).unwrap()).unwrap();
+    assert_eq!(player.client.data_profile, DataProfile::D2r34Extended);
+    assert!(player.client.changed_stats.contains(&(538, 777)), "{:?}", player.client.changed_stats);
+
+    let original = LiveSave::default();
+    let live = LiveSave { stats: vec![(538, 4000), (1022, 3)], ..Default::default() };
+    let saved = write_native(admission.save(), &original, &live, 1, tables.save_tables()).unwrap();
+    assert_eq!(&saved[4..8], &d2_save::d2r::EXTENDED_VERSION.to_le_bytes());
+    let again = NativeAdmission::from_network_save(&saved, &game(), 3, &tables).unwrap().unwrap();
+    assert!(again.save().stats.stats.contains(&word(538, 4000)));
+    assert!(again.save().stats.stats.contains(&word(1022, 3)));
+    assert_eq!(again.save().stats.stats.last().map(|row| row.id), Some(0x3ff));
+    let reloaded = again.live_player(NonZeroU32::new(73).unwrap()).unwrap();
+    assert!(reloaded.client.changed_stats.contains(&(538, 4000)));
+}
+
+#[test]
+fn each_profile_refuses_the_others_uploads() {
+    let vanilla = tables();
+    let extended = extended_tables();
+    let realm_name = |mut save: D2rSave| {
+        save.head.header.preview_name = b"Rune".to_vec();
+        save.head.header.preview_name.resize(96, 0);
+        save
+    };
+    let vanilla_upload = realm_name(initialized_warlock()).encode_native(vanilla.save_tables()).unwrap();
+    let extended_upload = realm_name(extended_warlock()).encode_extended(extended.save_tables()).unwrap();
+    let game = UploadGameSpec { char_name: "Rune", ..game() };
+    assert!(NativeAdmission::from_network_save(&vanilla_upload, &game, 3, &vanilla).unwrap().is_ok());
+    assert!(NativeAdmission::from_network_save(&extended_upload, &game, 3, &extended).unwrap().is_ok());
+    assert!(NativeAdmission::from_network_save(&extended_upload, &game, 3, &vanilla).unwrap().is_err());
+    assert!(NativeAdmission::from_network_save(&vanilla_upload, &game, 3, &extended).unwrap().is_err());
+    assert!(vanilla.inspect_realm(&vanilla_upload).is_ok());
+    assert!(extended.inspect_realm(&extended_upload).is_ok());
+    assert!(extended.inspect_realm(&vanilla_upload).is_err());
+    assert!(vanilla.inspect_realm(&extended_upload).is_err());
+}
+
+#[test]
+fn extended_projection_admits_ids_past_the_one_byte_range_but_only_known_ones() {
+    let tables = extended_tables();
+    let mut save = extended_warlock();
+    save.stats.stats.insert(16, word(255, 1));
+    assert!(tables.project_stats(&save).is_ok(), "ids 255 and up are addressable");
+    save.stats.stats[16] = word(700, 1);
+    assert_eq!(tables.project_stats(&save).unwrap_err(), code::BAD_STATS, "an id the tables do not hold");
 }
 
 #[test]

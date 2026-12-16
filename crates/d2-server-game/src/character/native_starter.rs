@@ -17,6 +17,7 @@ use d2_save::{
 use super::{
     HARDCORE_STATUS, LADDER_STATUS, ItemSaveTables, appearance, native_items, read_excel, stat_cost_bin,
     native_load::{NativeAdmission, NativeTables},
+    native_write,
     new_character::{StarterMode, StarterTables, roll_starters},
     save_file::{InventoryImage, item_metadata},
 };
@@ -56,6 +57,7 @@ pub fn create(
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid new character name or class"));
     }
     let tables = NativeTables::read(source)?;
+    let profile = tables.data_profile();
     // The full classic admission reader also prepares town geometry and
     // announces it on stdout. Starters need only item and appearance data.
     let stat_cost = stat_cost_bin::read(source)?;
@@ -87,7 +89,7 @@ pub fn create(
     let mut save = D2rSave::default();
     let head = &mut save.head;
     let header = &mut head.header;
-    header.version = d2_gs::d2r::SAVE_VERSION;
+    header.version = if profile.is_extended() { d2_save::d2r::EXTENDED_VERSION } else { d2_gs::d2r::SAVE_VERSION };
     header.class = class;
     header.level = 1;
     header.stats = 16;
@@ -133,7 +135,7 @@ pub fn create(
     for (id, param, value) in base.act_one_stats() {
         save.stats.stats.push(CharStat { id: id as u16, param: Some(u64::from(param)), value: Some(value as u64) });
     }
-    save.stats.stats.push(CharStat { id: 0x1ff, ..Default::default() });
+    save.stats.stats.push(CharStat { id: profile.stat_id_terminator(), ..Default::default() });
 
     head.quests.version = 6;
     head.quests.size = 298;
@@ -147,8 +149,8 @@ pub fn create(
     save.items.player = native_items::list(&items, tables.save_tables())?;
     save.items.tail.get_or_insert_default().demon = Some(DemonSection { section_version: 1, ..Default::default() });
 
-    let bytes =
-        save.encode_native(tables.save_tables()).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    let bytes = native_write::encode_save(&save, tables.save_tables())
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
     let game = UploadGameSpec { char_name: name, expansion: true, hardcore, difficulty: 0, ladder, is_bnet: true };
     NativeAdmission::from_network_save(&bytes, &game, game_version::WARLOCK, &tables)?
         .map_err(|code| io::Error::new(io::ErrorKind::InvalidData, format!("native starter refused ({code})")))?;

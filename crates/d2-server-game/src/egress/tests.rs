@@ -11,7 +11,7 @@ use super::frame::{self, Client, Game, STATE_CHANGING_ACT, STATE_IN_GAME, STATE_
 use super::nearby::{self, NearUnit, UNIT_PLAYER, VisibilityEntry};
 use super::queue::{NODE_BYTES, PacketQueue};
 use super::vitals::{self, PlayerBasics, PlayerMode, PlayerVitals, PotionList};
-use super::writers::{self, BitBuffer, EventMessage, PlayerJoin};
+use super::writers::{self, BitBuffer, DataProfile, EventMessage, PlayerJoin};
 
 fn hex(text: &str) -> Vec<u8> {
     (0..text.len())
@@ -806,21 +806,90 @@ fn set_attribute_widths_match_the_reference_stats_and_boundaries() {
         "1f0fa0252600",
     ];
     for ((stat, value), expected) in stats.into_iter().zip(expected) {
-        assert_eq!(writers::set_attribute(stat, value).unwrap(), hex(expected));
+        assert_eq!(writers::set_attribute(DataProfile::D2r34Vanilla, stat, value).unwrap(), hex(expected));
     }
-    assert_eq!(writers::set_attribute(1, 0xFE).unwrap(), hex("1d01fe"));
-    assert_eq!(writers::set_attribute(1, 0xFF).unwrap(), hex("1e01ff00"));
-    assert_eq!(writers::set_attribute(1, 0xFFFE).unwrap(), hex("1e01feff"));
+    assert_eq!(writers::set_attribute(DataProfile::D2r34Vanilla, 1, 0xFE).unwrap(), hex("1d01fe"));
+    assert_eq!(writers::set_attribute(DataProfile::D2r34Vanilla, 1, 0xFF).unwrap(), hex("1e01ff00"));
+    assert_eq!(writers::set_attribute(DataProfile::D2r34Vanilla, 1, 0xFFFE).unwrap(), hex("1e01feff"));
     assert_eq!(
-        writers::set_attribute(1, 0xFFFF).unwrap(),
+        writers::set_attribute(DataProfile::D2r34Vanilla, 1, 0xFFFF).unwrap(),
         hex("1f01ffff0000")
     );
-    assert!(writers::set_attribute(0xFF, 1).is_err());
+    assert!(writers::set_attribute(DataProfile::D2r34Vanilla, 0xFF, 1).is_err());
     assert_eq!(
-        writers::stat_change_player(0x20, 1, 0x0c, 0x63).unwrap(),
+        writers::stat_change_player(DataProfile::D2r34Vanilla, 0x20, 1, 0x0c, 0x63).unwrap(),
         hex("20010000000c63000000")
     );
-    assert!(writers::stat_change_player(0x20, 1, 0x100, 0).is_err());
+    assert!(writers::stat_change_player(DataProfile::D2r34Vanilla, 0x20, 1, 0x100, 0).is_err());
+}
+
+#[test]
+fn extended_profile_attribute_writers_use_two_byte_stat_ids() {
+    let extended = DataProfile::D2r34Extended;
+    for (stat, value, expected) in [
+        (538, 0x12, "1d1a0212"),
+        (538, 0xFE, "1d1a02fe"),
+        (538, 0xFF, "1e1a02ff00"),
+        (538, 0xFFFE, "1e1a02feff"),
+        (538, 0xFFFF, "1f1a02ffff0000"),
+        (538, 0x123456, "1f1a02563412 00"),
+        (14, 0xFE, "1d0e00fe"),
+        (0x3FE, 7, "1dfe0307"),
+    ] {
+        assert_eq!(writers::set_attribute(extended, stat, value).unwrap(), hex(&expected.replace(' ', "")), "stat {stat}");
+    }
+    assert!(writers::set_attribute(extended, 0x3FF, 1).is_err());
+    assert!(writers::set_attribute(DataProfile::D2r34Vanilla, 538, 1).is_err());
+    assert!(writers::set_attribute(DataProfile::Legacy114d, 538, 1).is_err());
+    assert_eq!(
+        writers::stat_change_player(extended, 0x20, 1, 538, 0x63).unwrap(),
+        hex("20010000001a0263000000")
+    );
+    assert!(writers::stat_change_player(extended, 0x20, 1, 0x3FF, 0).is_err());
+    assert!(writers::stat_change_player(DataProfile::D2r34Vanilla, 0x20, 1, 538, 0).is_err());
+}
+
+#[test]
+fn owner_updates_send_changed_stats_with_the_clients_profile() {
+    for (profile, expected) in [
+        (DataProfile::D2r34Extended, hex("1d1a0209")),
+        (DataProfile::D2r34Vanilla, hex("1d0c09")),
+    ] {
+        let stat = if profile.is_extended() { 538 } else { 12 };
+        let mut client = placed(1, b"Wide");
+        client.data_profile = profile;
+        client.changed_stats.push((stat, 9));
+        let mut game = Game { clients: vec![client], application_room_updates: true, ..Game::default() };
+        frame::update_single_client(&mut game, 0).unwrap();
+        assert!(sent(&mut game, 0).starts_with(&expected), "{profile}");
+    }
+    let mut client = placed(1, b"Narrow");
+    client.changed_stats.push((538, 9));
+    let mut game = Game { clients: vec![client], application_room_updates: true, ..Game::default() };
+    assert!(frame::update_single_client(&mut game, 0).is_err(), "a vanilla client halts on a wide stat");
+}
+
+#[test]
+fn state_stat_lists_follow_the_profiles_id_width_and_terminator() {
+    let potion = |stat| PlayerVitals {
+        state_gfx: vitals::GFX_HEALTHPOT,
+        health_pot: Some(PotionList {
+            regen: 5,
+            expire_frame: 100,
+            send: vitals::StateStat { stat, send_bits: 8, send_param_bits: 0, signed: false },
+        }),
+        ..PlayerVitals::default()
+    };
+    let packet = |profile, stat| vitals::state_delta_packets(profile, UNIT_PLAYER, 1, &potion(stat));
+    // 511 and 0x3FF share 10-bit ids: 0x1FF | 5 << 10 | 0x3FF << 18.
+    assert_eq!(packet(DataProfile::D2r34Extended, 511), [hex("a800010000000c64ff15fc0f")]);
+    // Nine-bit ids end with 0x1FF: 0x1FE | 5 << 9 | 0x1FF << 17.
+    assert_eq!(packet(DataProfile::D2r34Vanilla, 510), [hex("a800010000000c64fe0bfe03")]);
+    assert_eq!(packet(DataProfile::Legacy114d, 510), packet(DataProfile::D2r34Vanilla, 510));
+    let cleared = PlayerVitals { state_gfx: vitals::GFX_HEALTHPOT, ..PlayerVitals::default() };
+    for profile in [DataProfile::D2r34Extended, DataProfile::D2r34Vanilla] {
+        assert_eq!(vitals::state_delta_packets(profile, UNIT_PLAYER, 1, &cleared), [hex("a9000100000064")]);
+    }
 }
 
 #[test]
@@ -1077,7 +1146,7 @@ fn gold_and_experience_follow_the_vitals_packet() {
 
 #[test]
 fn split_funded_purchase_reports_carried_gold_on_the_next_forced_status_pass() {
-    let stash = writers::set_attribute(15, 160_000).unwrap();
+    let stash = writers::set_attribute(DataProfile::D2r34Vanilla, 15, 160_000).unwrap();
     let carried = writers::gold(0, 10_000);
     for purchase_tick in [9, 10] {
         let mut buyer = placed(1, b"Buyer");
@@ -1091,7 +1160,7 @@ fn split_funded_purchase_reports_carried_gold_on_the_next_forced_status_pass() {
             assert_eq!(sent(&mut game, 0), stash);
             assert_eq!(game.clients[0].room_ticker, 9);
             // The next flush also has a dispatch head, now at ticker ten.
-            let update = writers::set_attribute(0, 25).unwrap();
+            let update = writers::set_attribute(DataProfile::D2r34Vanilla, 0, 25).unwrap();
             game.clients[0].changed_stats.push((0, 25));
             frame::update_single_client(&mut game, 0).unwrap();
             frame::send_player_vital_stats(&mut game.clients[0], 1);

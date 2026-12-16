@@ -504,7 +504,7 @@ fn the_live_world_heals_the_player_at_a_healing_well() {
     for (at, stat, allowed) in [(0, 6_u16, parm[3] & 2 != 0), (1, 8, parm[3] & 1 != 0), (2, 10, true)] {
         if allowed && low[at] < max[at] {
             after[at] = raised(at);
-            expected.push(set_attribute(stat, after[at] as u32).unwrap());
+            expected.push(set_attribute(crate::DataProfile::D2r34Vanilla, stat, after[at] as u32).unwrap());
         }
     }
     assert!(!expected.is_empty(), "the well {guid} changes nothing: parm {parm:?}, max {max:?}");

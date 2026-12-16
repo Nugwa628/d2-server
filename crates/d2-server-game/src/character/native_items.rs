@@ -18,7 +18,7 @@ use d2_save::{
 };
 use d2_tables::SaveTables;
 
-use super::live_world::{LivePlayer, LiveSave};
+use super::{live_world::{LivePlayer, LiveSave}, native_write::encode_save};
 use crate::{
     item::{
         generate::{Item, mode},
@@ -33,7 +33,10 @@ use crate::{
     },
 };
 
-const VERSION: u32 = 105;
+/// The save version the tables' profile reads and writes.
+fn version(tables: &dyn SaveTables) -> u32 {
+    if tables.data_profile().is_extended() { d2_save::d2r::EXTENDED_VERSION } else { 105 }
+}
 const MERC_DEAD: u32 = 1 << 16;
 
 fn invalid(reason: impl ToString) -> io::Error {
@@ -64,7 +67,7 @@ pub(super) fn read_record(record: &Record, filler: bool, tables: &dyn SaveTables
     if item.mode == MODE_STORED && !matches!(item.page, 1 | 4 | 5) {
         return Err(invalid("native item outside backpack, cube or stash"));
     }
-    if d2r_from_item(&item, &d2r, pad_bits, VERSION, tables).map_err(invalid)? != record.item {
+    if d2r_from_item(&item, &d2r, pad_bits, version(tables), tables).map_err(invalid)? != record.item {
         return Err(invalid("native item cannot be represented losslessly"));
     }
     let socketed = record.socketed.iter().map(|r| read_record(r, true, tables)).collect::<io::Result<_>>()?;
@@ -72,7 +75,7 @@ pub(super) fn read_record(record: &Record, filler: bool, tables: &dyn SaveTables
 }
 
 pub(crate) fn load(save: &D2rSave, tables: &dyn SaveTables) -> io::Result<NativeItems> {
-    if save.version() != VERSION
+    if save.version() != version(tables)
         || save.items.corpses.corpses.len() > 1
         || usize::from(save.items.corpses.count) != save.items.corpses.corpses.len()
     {
@@ -264,7 +267,7 @@ pub(super) fn capture(area: &Area, client: usize, player: &[Item], body: Option<
 }
 
 pub(super) fn record(saved: &SavedItem, tables: &dyn SaveTables) -> io::Result<Record> {
-    let item = d2r_from_item(&saved.item, &saved.d2r, saved.pad_bits, VERSION, tables).map_err(invalid)?;
+    let item = d2r_from_item(&saved.item, &saved.d2r, saved.pad_bits, version(tables), tables).map_err(invalid)?;
     let (decoded, data) = item_from_d2r(&item, tables).map_err(invalid)?;
     if decoded != saved.item || data != saved.d2r {
         return Err(invalid(format!("native item {} loses fields or exceeds a field width", saved.item.code_str())));
@@ -291,7 +294,7 @@ pub fn validate(live: &LiveSave) -> io::Result<()> {
 /// Write only changed sections. Preserve the loaded body's position and unknown word when
 /// it was relocated to town on admission, and retain every unrelated hireling flag.
 pub(crate) fn apply(save: &mut D2rSave, baseline: &LiveSave, live: &LiveSave, tables: &dyn SaveTables) -> io::Result<()> {
-    if save.version() != VERSION {
+    if save.version() != version(tables) {
         return Err(invalid("expected a v105 save"));
     }
     if live.carried.is_some() || live.corpse.is_some() || live.pets.is_some() {
@@ -351,7 +354,7 @@ pub(crate) fn apply(save: &mut D2rSave, baseline: &LiveSave, live: &LiveSave, ta
     } else if !now.equipment.is_empty() || now.golem.is_some() {
         return Err(invalid("expansion items without native expansion tail"));
     }
-    next.encode_native(tables).map_err(invalid)?;
+    encode_save(&next, tables).map_err(invalid)?;
     *save = next;
     Ok(())
 }

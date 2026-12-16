@@ -490,8 +490,9 @@ impl Ctx<'_> {
         u.set(cstat::MANA, mana);
         u.set(cstat::STAMINA, stamina);
         if let Some(client) = client {
+            let profile = self.st.rules.data_profile();
             for (id, value) in [(stat::HITPOINTS as u16, life), (cstat::MANA as u16, mana), (cstat::STAMINA as u16, stamina)] {
-                if let Ok(packet) = crate::egress::writers::set_attribute(id, value as u32) {
+                if let Ok(packet) = crate::egress::writers::set_attribute(profile, id, value as u32) {
                     self.st.combat.direct.push((client, packet));
                 }
             }

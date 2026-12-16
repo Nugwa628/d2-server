@@ -7,6 +7,8 @@ use d2_save::layout::{
 };
 use d2_tables::{BaseColumns, StatColumns};
 
+const STAT_END: u16 = 0x1ff;
+
 struct Tables;
 
 impl SaveTables for Tables {
@@ -28,11 +30,49 @@ impl SaveTables for Tables {
     }
 }
 
+const WIDE_STAT: u16 = 538;
+const LAST_WIDE_STAT: u16 = 1022;
+
+struct ExtendedTables;
+
+impl SaveTables for ExtendedTables {
+    fn base(&self, code: [u8; 4]) -> Option<BaseColumns> {
+        Tables.base(code)
+    }
+
+    fn stat(&self, id: u16) -> Option<StatColumns> {
+        match id {
+            WIDE_STAT => Some(StatColumns { csv_bits: 12, ..Default::default() }),
+            LAST_WIDE_STAT => Some(StatColumns { csv_bits: 9, ..Default::default() }),
+            _ => Tables.stat(id),
+        }
+    }
+
+    fn data_profile(&self) -> d2_tables::DataProfile {
+        d2_tables::DataProfile::D2r34Extended
+    }
+}
+
 fn row(id: u16, param: u64, value: u64) -> CharStat {
     CharStat { id, param: Some(param), value: Some(value) }
 }
 
 fn baseline() -> D2rSave {
+    D2rSave::parse_native(&unencoded_baseline().encode_native(&Tables).unwrap(), &Tables).unwrap()
+}
+
+fn extended_baseline() -> D2rSave {
+    let mut save = unencoded_baseline();
+    save.head.header.version = d2_save::d2r::EXTENDED_VERSION;
+    let end = save.stats.stats.len() - 1;
+    save.stats.stats[end].id = 0x3ff;
+    save.stats.stats.insert(end, row(WIDE_STAT, 0, 100));
+    // The bound demon's stat list ends with the same ten-bit terminator.
+    save.items.tail.as_mut().unwrap().demon.as_mut().unwrap().demon.as_mut().unwrap().stats = vec![b'g', b'f', 0xff, 0x03];
+    D2rSave::parse_extended(&save.encode_extended(&ExtendedTables).unwrap(), &ExtendedTables).unwrap()
+}
+
+fn unencoded_baseline() -> D2rSave {
     let mut save = D2rSave::default();
     let h = &mut save.head.header;
     h.version = 105;
@@ -105,7 +145,7 @@ fn baseline() -> D2rSave {
         ..Default::default()
     });
     save.items.trailing = vec![0x35, 0xad];
-    D2rSave::parse_native(&save.encode_native(&Tables).unwrap(), &Tables).unwrap()
+    save
 }
 
 fn checkpoint(save: &D2rSave, live: &LiveSave) -> io::Result<Vec<u8>> {
@@ -319,4 +359,54 @@ fn hand_indices_exclude_the_cursor_and_skill_ids_cannot_wrap() {
             LiveSave { hands: Some(SavedHands { swapped: false, selections: [binding; 4] }), ..Default::default() };
         assert!(checkpoint(&save, &live).is_err());
     }
+}
+
+#[test]
+fn extended_checkpoint_writes_wide_stats_with_the_ten_bit_terminator() {
+    let save = extended_baseline();
+    assert_eq!(save.head.header.version, d2_save::d2r::EXTENDED_VERSION);
+    let live = LiveSave { stats: vec![(u32::from(WIDE_STAT), 777), (u32::from(LAST_WIDE_STAT), 511), (12, 9)], ..Default::default() };
+    let bytes = write_native(&save, &LiveSave::default(), &live, 1, &ExtendedTables).unwrap();
+    let read = D2rSave::parse_extended(&bytes, &ExtendedTables).unwrap();
+    assert_eq!(read.head.header.version, d2_save::d2r::EXTENDED_VERSION);
+    assert_eq!(read.stats.stats.last(), Some(&CharStat { id: 0x3ff, ..Default::default() }));
+    for (id, value) in [(WIDE_STAT, 777), (LAST_WIDE_STAT, 511), (12, 9)] {
+        assert!(read.stats.stats.contains(&row(id, 0, value)), "stat {id}");
+    }
+    assert_eq!(read.level(), 9);
+    let unchanged = LiveSave { stats: vec![(4, 0)], ..Default::default() };
+    assert_eq!(
+        write_native(&save, &LiveSave::default(), &unchanged, 1, &ExtendedTables).unwrap(),
+        save.encode_extended(&ExtendedTables).unwrap()
+    );
+}
+
+#[test]
+fn extended_checkpoint_refuses_stats_past_the_ten_bit_terminator() {
+    let save = extended_baseline();
+    for id in [0x3ff_u32, 0x400] {
+        let live = LiveSave { stats: vec![(id, 1)], ..Default::default() };
+        let error = write_native(&save, &LiveSave::default(), &live, 1, &ExtendedTables).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData, "stat {id}");
+    }
+}
+
+#[test]
+fn vanilla_checkpoint_still_refuses_wide_stat_ids() {
+    let live = LiveSave { stats: vec![(u32::from(WIDE_STAT), 1)], ..Default::default() };
+    assert_eq!(checkpoint(&baseline(), &live).unwrap_err().kind(), io::ErrorKind::InvalidData);
+}
+
+#[test]
+fn each_profile_refuses_the_other_profiles_saves() {
+    use crate::character::native_load::parse_save;
+
+    let vanilla = baseline().encode_native(&Tables).unwrap();
+    let extended = extended_baseline().encode_extended(&ExtendedTables).unwrap();
+    assert!(parse_save(&vanilla, &Tables).is_ok());
+    assert!(parse_save(&extended, &ExtendedTables).is_ok());
+    assert!(parse_save(&extended, &Tables).is_err(), "vanilla tables refuse an extended save");
+    assert!(parse_save(&vanilla, &ExtendedTables).is_err(), "extended tables refuse a raw vanilla save");
+    assert!(baseline().encode_extended(&ExtendedTables).is_err(), "only an extended-version save is written as extended");
+    assert!(encode_save(&baseline(), &ExtendedTables).is_err());
 }

@@ -8,6 +8,7 @@ pub use d2_gs::d2gs_send::{
     vitals_medium, vitals_small, ChatStart, EventMessage, PlayerJoin, STAT_GOLD,
 };
 pub use d2_bits::fog::BitBuffer;
+pub use d2_tables::DataProfile;
 
 use super::Halt;
 
@@ -17,14 +18,14 @@ impl From<send::Halt> for Halt {
     }
 }
 
-/// Attribute packets 0x1D through 0x1F use a 16-bit stat ID but halt at IDs of 0xFF or higher.
-pub fn set_attribute(stat: u16, value: u32) -> Result<Vec<u8>, Halt> {
-    Ok(send::set_attribute(stat, value)?)
+/// Attribute packets 0x1D through 0x1F: a one-byte stat ID below 0xFF, or 16 bits under the extended profile.
+pub fn set_attribute(profile: DataProfile, stat: u16, value: u32) -> Result<Vec<u8>, Halt> {
+    Ok(send::set_attribute_for_profile(profile, stat, value)?)
 }
 
-/// Player stat change (0x20), 10 bytes. Halt at stat IDs of 0xFF or higher.
-pub fn stat_change_player(opcode: u8, guid: u32, stat: u16, value: u32) -> Result<Vec<u8>, Halt> {
-    Ok(send::stat_change_player(opcode, guid, stat, value)?)
+/// Player stat change (0x20): 10 bytes, or 11 bytes with a 16-bit stat ID under the extended profile.
+pub fn stat_change_player(profile: DataProfile, opcode: u8, guid: u32, stat: u16, value: u32) -> Result<Vec<u8>, Halt> {
+    Ok(send::stat_change_player_for_profile(profile, opcode, guid, stat, value)?)
 }
 
 /// System message (0x5A), 40 bytes. Halt if the first name reaches 16 bytes.

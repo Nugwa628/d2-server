@@ -403,7 +403,7 @@ fn apply_runtime_profile(
     if profile.uses_d2r_data() && !d2r_flag && mode.as_deref().is_some_and(|mode| NATIVE_FLAG_MODES.contains(&mode)) {
         remaining.insert(1, "--d2r".into());
     }
-    if mode.as_deref().is_some_and(|mode| mode.starts_with("serve-")) {
+    if profile != RuntimeProfile::default() && mode.as_deref().is_some_and(|mode| mode.starts_with("serve-")) {
         eprintln!("d2-server: runtime profile {profile}");
     }
     Ok(profile)

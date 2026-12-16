@@ -2428,6 +2428,7 @@ const DISPATCHED_STATS: [u32; 5] = [stat::VELOCITYPERCENT, stat::ATTACKRATE, sta
 /// others. A level gain counts before the owner's list is flushed.
 fn unchanged_stat_updates(st: &State, unit: &Unit, owner: bool, level: Option<i32>) -> Vec<Vec<u8>> {
     let changed = unit.client.and_then(|client| st.combat.frame_changed.get(&client));
+    let profile = st.rules.data_profile();
     let mut packets = Vec::new();
     for id in DISPATCHED_STATS {
         let value = match level {
@@ -2435,17 +2436,12 @@ fn unchanged_stat_updates(st: &State, unit: &Unit, owner: bool, level: Option<i3
             _ if changed.is_some_and(|list| list.contains(&(id as u16))) => unit.base_stats().get(&id).copied().unwrap_or(0),
             _ => continue,
         };
-        if owner {
-            if let Ok(packet) = crate::egress::writers::set_attribute(id as u16, value as u32) {
-                packets.push(packet);
-            }
+        let sent = if owner {
+            crate::egress::writers::set_attribute(profile, id as u16, value as u32)
         } else {
-            let mut p = vec![0x20];
-            p.extend_from_slice(&unit.guid.to_le_bytes());
-            p.push(id as u8);
-            p.extend_from_slice(&(value as u32).to_le_bytes());
-            packets.push(p);
-        }
+            crate::egress::writers::stat_change_player(profile, 0x20, unit.guid, id as u16, value as u32)
+        };
+        packets.extend(sent.ok());
     }
     packets
 }
@@ -2593,7 +2589,7 @@ fn mode_message(st: &State, game: &Game, unit: &Unit, recipient: usize, rooms: &
     let stop = player_mode_packet(unit.guid, byte, unit.pos, hit_class, hp, max);
     if owner && unit.mode == pmode::DEATH {
         // The death stop always reports the current loss, even when it is zero.
-        let loss = crate::egress::writers::set_attribute(cstat::GOLDLOST as u16, unit.stat(cstat::GOLDLOST) as u32)
+        let loss = crate::egress::writers::set_attribute(st.rules.data_profile(), cstat::GOLDLOST as u16, unit.stat(cstat::GOLDLOST) as u32)
             .expect("gold lost fits the attribute ID");
         return vec![stop, loss];
     }

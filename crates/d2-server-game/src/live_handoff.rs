@@ -193,7 +193,7 @@ impl ClassTables {
             experience: self.experience.clone(),
             monster_anims,
             player_attack,
-            states: StateRules::parse(&self.states, &self.itemstatcost)?,
+            states: StateRules::parse(&self.states, &self.itemstatcost)?.with_profile(runtime_profile.data_profile),
             cold_divisor: monster_cold_divisor(&self.difficultylevels, game.difficulty)?,
         })
     }

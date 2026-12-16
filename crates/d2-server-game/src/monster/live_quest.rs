@@ -1093,7 +1093,7 @@ impl Area {
         ] {
             if (*current as u32) < max as u32 {
                 *current = max;
-                packets.push(crate::item::pickup::set_attribute(id as u8, max as u32));
+                packets.push(crate::item::pickup::set_attribute(self.st.rules.data_profile(), id as u16, max as u32));
                 self.st.units[player as usize].set(id, max);
                 changed = true;
             }

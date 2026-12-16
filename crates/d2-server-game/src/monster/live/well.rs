@@ -102,8 +102,9 @@ impl Area {
     pub(crate) fn apply_well_healing(&mut self, game: &mut Game, client: usize, heal: WellHealing) -> Vec<Vec<u8>> {
         let Some((unit, mut vitals)) = self.well_player(game, client) else { return Vec::new() };
         let mut packets = Vec::new();
+        let profile = self.st.rules.data_profile();
         let update = |stat: u32, value: i32, packets: &mut Vec<Vec<u8>>| {
-            if let Ok(packet) = crate::egress::writers::set_attribute(stat as u16, value as u32) {
+            if let Ok(packet) = crate::egress::writers::set_attribute(profile, stat as u16, value as u32) {
                 packets.push(packet);
             }
             (stat, value)

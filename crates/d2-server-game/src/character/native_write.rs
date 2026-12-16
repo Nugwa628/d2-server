@@ -8,10 +8,13 @@ use d2_tables::SaveTables;
 use super::{live_world::LiveSave, native_items, persistence::advance_title};
 use crate::{item::generate::mode as item_mode, monster::live::stat, save_transfer::valid_d2r_save_size};
 
-const STAT_END: u16 = 0x1ff;
-
 fn invalid(message: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
+/// Write a D2R save under the tables' profile: extended tables write only extended saves.
+pub(super) fn encode_save(save: &D2rSave, tables: &dyn SaveTables) -> Result<Vec<u8>, d2_save::d2r::D2rError> {
+    if tables.data_profile().is_extended() { save.encode_extended(tables) } else { save.encode_native(tables) }
 }
 
 /// Write a checkpoint against the native save and live snapshot from admission.
@@ -44,7 +47,7 @@ pub fn write_native(
 
     // The native codec also checks that the encoded fields (including padding
     // after any newly inserted stats) read back exactly.
-    let bytes = save.encode_native(tables).map_err(invalid)?;
+    let bytes = encode_save(&save, tables).map_err(invalid)?;
     if !valid_d2r_save_size(bytes.len()) {
         return Err(invalid(format!("native save of {} bytes exceeds the negotiated limit", bytes.len())));
     }
@@ -56,19 +59,20 @@ fn patch_stats(save: &mut D2rSave, changes: &[(u32, i32)], tables: &dyn SaveTabl
     let Some((end, records)) = rows.split_last() else {
         return Err(invalid("missing native stat list"));
     };
-    if end.id != STAT_END || end.param.is_some() || end.value.is_some() {
+    let stat_end = tables.data_profile().stat_id_terminator();
+    if end.id != stat_end || end.param.is_some() || end.value.is_some() {
         return Err(invalid("missing native stat terminator"));
     }
     let mut seen = BTreeSet::new();
     for row in records {
-        if row.id >= STAT_END || row.param.is_none() || row.value.is_none() || !seen.insert((row.id, row.param)) {
+        if row.id >= stat_end || row.param.is_none() || row.value.is_none() || !seen.insert((row.id, row.param)) {
             return Err(invalid("invalid or duplicate native stat record"));
         }
     }
 
     let mut updated = BTreeSet::new();
     for &(id, raw) in changes {
-        if id >= u32::from(STAT_END) || !updated.insert(id) {
+        if id >= u32::from(stat_end) || !updated.insert(id) {
             return Err(invalid(format!("invalid or duplicate live stat {id}")));
         }
         // The simulation carries the unsigned experience word in an i32.

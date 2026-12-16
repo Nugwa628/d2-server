@@ -1,7 +1,10 @@
 //! Player vitals output and periodic regeneration. Cache the last sent values per client to
 //! suppress redundant updates.
 
-use super::{queue::PacketQueue, writers};
+use super::{
+    queue::PacketQueue,
+    writers::{self, DataProfile},
+};
 
 /// Last vitals sent to this client.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -407,11 +410,10 @@ pub fn remove_expired_stat_lists(unit: &mut PlayerVitals, frame: i32) {
     }
 }
 
-/// Send changed potion states in state order. Active states use 0xA8 with unit type, GUID, size
-/// and state, then each transmitted stat's 9-bit ID, parameter and clamped value, ending with
-/// 0x1FF. Cleared states use 0xA9 with unit type, GUID and state.
-pub fn state_delta_packets(unit_type: u8, guid: u32, unit: &PlayerVitals) -> Vec<Vec<u8>> {
+/// Send changed potion states in state order: 0xA8 with the profile's stat-ID width and terminator, 0xA9 when cleared.
+pub fn state_delta_packets(profile: DataProfile, unit_type: u8, guid: u32, unit: &PlayerVitals) -> Vec<Vec<u8>> {
     let mut packets = Vec::new();
+    let id_bits = u32::from(profile.stat_id_bits());
     for (bit, state, list) in [(GFX_HEALTHPOT, STATE_HEALTHPOT, unit.health_pot), (GFX_MANAPOT, STATE_MANAPOT, unit.mana_pot)] {
         if unit.state_gfx & bit == 0 {
             continue;
@@ -428,13 +430,13 @@ pub fn state_delta_packets(unit_type: u8, guid: u32, unit: &PlayerVitals) -> Vec
         // even for its ID.
         if list.regen != 0 && list.send.send_bits > 0 {
             let send = list.send;
-            bits.write(u32::from(send.stat), 9);
+            bits.write(u32::from(send.stat), id_bits);
             if send.send_param_bits != 0 {
                 bits.write(0, u32::from(send.send_param_bits));
             }
             bits.write(clamp_send_value(list.regen, send), u32::from(send.send_bits));
         }
-        bits.write(0x1FF, 9);
+        bits.write(u32::from(profile.stat_id_terminator()), id_bits);
         let body = bits.finish();
         let mut p = vec![0xA8, unit_type];
         p.extend_from_slice(&guid.to_le_bytes());

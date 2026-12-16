@@ -956,19 +956,10 @@ impl Loot {
     }
 }
 
-/// Select an attribute update width (0x1D, 0x1E or 0x1F).
-pub(crate) fn set_attribute(stat_id: u8, value: u32) -> Vec<u8> {
-    if value < 0xFF {
-        vec![0x1D, stat_id, value as u8]
-    } else if value < 0xFFFF {
-        let mut p = vec![0x1E, stat_id];
-        p.extend_from_slice(&(value as u16).to_le_bytes());
-        p
-    } else {
-        let mut p = vec![0x1F, stat_id];
-        p.extend_from_slice(&value.to_le_bytes());
-        p
-    }
+/// Select an attribute update width (0x1D, 0x1E or 0x1F). The stat ID is one byte, or two under the
+/// extended profile; the callers pass fixed vital and gold stats that fit either.
+pub(crate) fn set_attribute(profile: crate::DataProfile, stat_id: u16, value: u32) -> Vec<u8> {
+    crate::egress::writers::set_attribute(profile, stat_id, value).expect("attribute stat ID fits the profile")
 }
 
 #[cfg(test)]
@@ -995,8 +986,17 @@ mod tests {
 
     #[test]
     fn set_attribute_widths_follow_the_value() {
-        assert_eq!(set_attribute(14, 0xFE), [0x1D, 14, 0xFE]);
-        assert_eq!(set_attribute(14, 0xFF), [0x1E, 14, 0xFF, 0]);
-        assert_eq!(set_attribute(14, 0xFFFF), [0x1F, 14, 0xFF, 0xFF, 0, 0]);
+        let vanilla = crate::DataProfile::D2r34Vanilla;
+        assert_eq!(set_attribute(vanilla, 14, 0xFE), [0x1D, 14, 0xFE]);
+        assert_eq!(set_attribute(vanilla, 14, 0xFF), [0x1E, 14, 0xFF, 0]);
+        assert_eq!(set_attribute(vanilla, 14, 0xFFFF), [0x1F, 14, 0xFF, 0xFF, 0, 0]);
+    }
+
+    #[test]
+    fn set_attribute_uses_two_byte_stat_ids_under_the_extended_profile() {
+        let extended = crate::DataProfile::D2r34Extended;
+        assert_eq!(set_attribute(extended, 14, 0xFE), [0x1D, 14, 0, 0xFE]);
+        assert_eq!(set_attribute(extended, 538, 0xFF), [0x1E, 0x1A, 0x02, 0xFF, 0]);
+        assert_eq!(set_attribute(extended, 538, 0xFFFF), [0x1F, 0x1A, 0x02, 0xFF, 0xFF, 0, 0]);
     }
 }

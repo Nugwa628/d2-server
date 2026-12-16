@@ -87,7 +87,7 @@ fn akara_heals_the_player_of_her_interaction() {
     let sent = take_queued(&mut game);
     assert_eq!(
         sent,
-        vec![crate::item::pickup::set_attribute(6, max_life as u32), crate::item::pickup::set_attribute(8, max_mana as u32)],
+        vec![crate::item::pickup::set_attribute(crate::DataProfile::D2r34Vanilla, 6, max_life as u32), crate::item::pickup::set_attribute(crate::DataProfile::D2r34Vanilla, 8, max_mana as u32)],
         "{sent:02x?}"
     );
     let vitals = game.clients[0].unit.unwrap();
