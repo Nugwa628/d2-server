@@ -26,7 +26,7 @@
 //! origin: the archive filename, the file's path under its directory, or `storage:` and its path
 //! in the installed storage.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::fs;
 use std::io::{self, Read};
@@ -162,7 +162,12 @@ impl DataRoot {
     /// rules were not checked against is refused here, unless [`DataRoot::unverified_build`].
     /// Native data always requires a supported build.
     pub fn open(&self, expansion: bool) -> Result<DataSource, ArchiveError> {
-        let shared = self.shared_reads(expansion || self.kind != DataKind::Legacy);
+        let overlays = crate::mods::active_overlays();
+        let expansion_key = expansion || self.kind != DataKind::Legacy;
+        let mut shared = self.shared_reads(expansion_key);
+        if shared.is_some() && let Some(index) = &overlays {
+            shared = Some(lock(&index.shared).entry((self.clone(), expansion_key)).or_default().clone());
+        }
         // A source of a sharing root takes a store another source of the root opened and
         // gave back, when one is free.
         let pooled = shared.as_ref().and_then(|shared| lock(&shared.stores).pop());
@@ -178,6 +183,7 @@ impl DataRoot {
             source = source.with_mod_dir(mod_dir)?;
         }
         source.native_base = self.is_native_base();
+        source.overlays = overlays;
         source.shared = shared;
         source.data_build()?;
         Ok(source)
@@ -289,6 +295,11 @@ pub fn check_save_layout(save: &Path, kind: DataKind) -> io::Result<()> {
 /// directory. A store maps the game's member names (`data\global\excel\levels.txt`, any case,
 /// `\` or `/`) to its own paths.
 pub trait MemberStore: fmt::Debug + Send {
+    /// Enumerate known member names under a normalized folder. Hash-only stores may lack names.
+    fn list(&mut self, _folder: &str) -> Result<Vec<String>, ArchiveError> {
+        Ok(Vec::new())
+    }
+
     /// Read `member`, refusing it before decoding when its decoded size exceeds
     /// `max_decoded_bytes`. A member the store does not hold is `Ok(None)`.
     fn read_bounded(
@@ -299,6 +310,16 @@ pub trait MemberStore: fmt::Debug + Send {
 }
 
 impl MemberStore for LegacyArchives {
+    fn list(&mut self, folder: &str) -> Result<Vec<String>, ArchiveError> {
+        let Some(list) = self.read("(listfile)")? else {
+            return Ok(Vec::new());
+        };
+        Ok(String::from_utf8_lossy(&list.bytes).lines()
+            .filter_map(|name| asset_key(name).ok())
+            .filter(|name| name.starts_with(folder))
+            .collect())
+    }
+
     fn read_bounded(
         &mut self,
         member: &str,
@@ -309,6 +330,17 @@ impl MemberStore for LegacyArchives {
 }
 
 impl MemberStore for LooseDirectory {
+    fn list(&mut self, folder: &str) -> Result<Vec<String>, ArchiveError> {
+        let path = if folder.is_empty() {
+            self.root.clone()
+        } else if let Some((path, _)) = self.resolve(folder.trim_end_matches('/'))? {
+            path
+        } else {
+            return Ok(Vec::new());
+        };
+        discovery::loose_members(&path, folder)
+    }
+
     fn read_bounded(
         &mut self,
         member: &str,
@@ -323,6 +355,7 @@ impl MemberStore for LooseDirectory {
 pub struct DataSource {
     kind: DataKind,
     store: Box<dyn MemberStore>,
+    overlays: Option<Arc<AssetOverlays>>,
     mods: Option<LooseDirectory>,
     /// The rules that convert the later build's files for a 1.14d host.
     rules: &'static Rules,
@@ -380,7 +413,71 @@ const COMPILED_ORIGIN: &str = "compiled from the text tables";
 /// Put before the origin of each file read from the override directory.
 const MOD_ORIGIN: &str = "mod:";
 
+fn hooked(member: &str, mut found: ArchiveMember, limit: u32) -> Result<ArchiveMember, ArchiveError> {
+    let (bytes, modified) = crate::mods::apply_table_and_asset_hooks(member, found.bytes, is_text_table(member));
+    found.bytes = bytes;
+    if modified {
+        found.archive = format!("{MOD_ORIGIN}:hooks");
+    }
+    bounded(member, found, limit)
+}
+
+fn asset_key(member: &str) -> Result<String, ArchiveError> {
+    d2_mod::normalize_virtual_asset_path(member)
+        .map_err(|_| ArchiveError::InvalidMember { member: member.to_owned() })
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct AssetOverlays {
+    files: BTreeMap<String, (Arc<PathBuf>, PathBuf)>,
+    has_legacy_tables: bool,
+    shared: Mutex<HashMap<(DataRoot, bool), Arc<SharedReads>>>,
+}
+
+impl AssetOverlays {
+    fn read(&self, key: &str, limit: u32) -> Result<Option<ArchiveMember>, ArchiveError> {
+        let Some((root, path)) = self.files.get(key) else {
+            return Ok(None);
+        };
+        let path = discovery::checked_path(root, path).map_err(|source| ArchiveError::LooseRead {
+            path: path.clone(),
+            member: key.to_owned(),
+            source,
+        })?;
+        Ok(Some(ArchiveMember {
+            archive: format!("{MOD_ORIGIN}{}", path.display()),
+            bytes: read_file(&path, key, limit)?,
+        }))
+    }
+}
+
 impl DataSource {
+    /// Whether this source can supply a member, including converted and compiled members.
+    pub fn contains(&mut self, member: &str) -> Result<bool, ArchiveError> {
+        if let Some(index) = &self.overlays && index.files.contains_key(&asset_key(member)?) {
+            return Ok(true);
+        }
+        Ok(self.read(member)?.is_some())
+    }
+
+    /// Sorted recursive member paths under a folder, including overlay and available archive names.
+    pub fn list_prefix(&mut self, prefix: &str) -> Result<Vec<String>, ArchiveError> {
+        let folder = if prefix.trim_matches(['/', '\\']).is_empty() {
+            String::new()
+        } else {
+            format!("{}/", asset_key(prefix)?)
+        };
+        let mut names = self.store.list(&folder)?;
+        if let Some(index) = &self.overlays {
+            names.extend(index.files.range(folder.clone()..)
+                .take_while(|(key, _)| key.starts_with(&folder))
+                .map(|(key, _)| key.clone()));
+        }
+        names.sort_unstable();
+        names.dedup();
+        Ok(names)
+    }
+
     pub fn open_legacy(root: &Path, expansion: bool) -> Result<Self, ArchiveError> {
         Ok(Self::from_store(
             DataKind::Legacy,
@@ -408,6 +505,7 @@ impl DataSource {
         Self {
             kind,
             store,
+            overlays: crate::mods::active_overlays(),
             mods: None,
             rules: &d2_compat::LATER_BUILD,
             unverified_build: false,
@@ -555,11 +653,18 @@ impl DataSource {
         if self.is_native_d2r() && self.later.build.is_none() {
             self.data_build()?;
         }
+        let normalized = self.overlays.as_ref().map(|_| asset_key(member)).transpose()?;
+        let member = normalized.as_deref().unwrap_or(member);
         // Native raw members and gameplay records have separate caches.
-        if self.uses_classic_compiler() && is_compiled_table(member) {
+        if is_compiled_table(member) && self.uses_classic_compiler()
+            && !self.overlays.as_ref().is_some_and(|index| index.files.contains_key(member))
+        {
             return self.compiled_table(member, max_decoded_bytes);
         }
-        let (Some(shared), Ok(key)) = (self.shared.clone(), cache_key(member)) else {
+        let Some(shared) = self.shared.clone() else {
+            return self.read_own(member, max_decoded_bytes);
+        };
+        let Ok(key) = cache_key(member) else {
             return self.read_own(member, max_decoded_bytes);
         };
         if let Some(found) = lock(&shared.members).get(&key) {
@@ -577,6 +682,9 @@ impl DataSource {
         member: &str,
         max_decoded_bytes: u32,
     ) -> Result<Option<ArchiveMember>, ArchiveError> {
+        if let Some(index) = &self.overlays && let Some(found) = index.read(member, max_decoded_bytes)? {
+            return hooked(member, found, max_decoded_bytes).map(Some);
+        }
         if self.kind == DataKind::D2r {
             let converted = if is_text_table(member) {
                 self.later_table(member)?
@@ -587,18 +695,16 @@ impl DataSource {
             } else {
                 return self.store.read_bounded(member, max_decoded_bytes);
             };
-            let converted = converted.map(|mut found| {
-                let (bytes, modified) = crate::mods::apply_table_and_asset_hooks(member, found.bytes, is_text_table(member));
-                found.bytes = bytes;
-                if modified {
-                    found.archive = format!("{MOD_ORIGIN}:hooks");
-                }
-                found
-            });
-            return converted.map(|found| bounded(member, found, max_decoded_bytes)).transpose();
+            return converted.map(|found| hooked(member, found, max_decoded_bytes)).transpose();
         }
         let base_member = self.is_native_base().then(|| map_native_base_member(member)).flatten();
         let store_member = base_member.as_deref().unwrap_or(member);
+        if let Some(index) = &self.overlays
+            && base_member.is_some()
+            && let Some(found) = index.read(&asset_key(store_member)?, max_decoded_bytes)?
+        {
+            return hooked(member, found, max_decoded_bytes).map(Some);
+        }
         let found = if is_text_table(store_member)
             && let Some(mods) = &mut self.mods
             && let Some(found) = mods.read_bounded(store_member, max_decoded_bytes)?
@@ -607,17 +713,7 @@ impl DataSource {
         } else {
             self.store.read_bounded(store_member, max_decoded_bytes)?
         };
-        found
-            .map(|mut found| {
-                let (bytes, modified) =
-                    crate::mods::apply_table_and_asset_hooks(store_member, found.bytes, is_text_table(store_member));
-                found.bytes = bytes;
-                if modified {
-                    found.archive = format!("{MOD_ORIGIN}:hooks");
-                }
-                bounded(member, found, max_decoded_bytes)
-            })
-            .transpose()
+        found.map(|found| hooked(store_member, found, max_decoded_bytes)).transpose()
     }
 
     /// Build identity always comes from the store, never from an override.
@@ -696,7 +792,7 @@ impl DataSource {
             if failure.is_some() {
                 return None;
             }
-            match later_source(store, mods, &format!("{EXCEL}{table}.txt")) {
+            match later_source(store, mods, self.overlays.as_deref(), &format!("{EXCEL}{table}.txt")) {
                 Ok(Some((found, in_shared_folder))) => {
                     if in_shared_folder {
                         shared.push(table.to_owned());
@@ -749,6 +845,9 @@ impl DataSource {
         if self.is_native_d2r() {
             self.data_build()?;
             return strings::StringIds::native(|member| {
+                if let Some(index) = &self.overlays && index.files.contains_key(&asset_key(member)?) {
+                    return Ok(self.read(member)?.map(|found| found.bytes));
+                }
                 if let Some(mods) = self.mods.as_mut()
                     && let Some(found) = mods.read(member)?
                 {
@@ -771,7 +870,7 @@ impl DataSource {
             None => {
                 let mut files = Vec::new();
                 for file in self.rules.strings.files {
-                    if let Some(found) = self.store.read(&format!("{STRING_FOLDER}{file}"))? {
+                    if let Some(found) = self.read(&format!("{STRING_FOLDER}{file}"))? {
                         files.push((*file, found.bytes));
                     }
                 }
@@ -800,7 +899,8 @@ impl DataSource {
 
     fn uses_classic_compiler(&self) -> bool {
         match self.kind {
-            DataKind::Legacy => self.mods.is_some() || crate::mods::has_table_or_asset_hooks(),
+            DataKind::Legacy => self.mods.is_some() || crate::mods::has_table_or_asset_hooks()
+                || self.overlays.as_ref().is_some_and(|index| index.has_legacy_tables),
             DataKind::D2r => true,
             DataKind::D2rNative => false,
         }
@@ -878,8 +978,10 @@ impl DataSource {
         let native = self.is_native_d2r();
         // Whether the override directory holds a text table is known before the compile, which
         // may stop at a table that neither holds.
-        let mut legacy_override = false;
+        let mut legacy_override = self.kind == DataKind::Legacy
+            && self.overlays.as_ref().is_some_and(|index| index.has_legacy_tables);
         if self.kind == DataKind::Legacy
+            && !legacy_override
             && let Some(mods) = self.mods.as_mut()
         {
             for file in data_tables::source_files() {
@@ -902,27 +1004,15 @@ impl DataSource {
             // probes the override directory for conflicting replacement files.
             let found = match self.kind {
                 DataKind::D2rNative => self.read(&text),
-                DataKind::D2r if is_text_table(&text) => self.read(&text),
+                _ if is_text_table(&text) => self.read(&text),
                 DataKind::D2r => self.mods.as_mut().map(|mods| mods.read(&text)).transpose().map(Option::flatten),
                 DataKind::Legacy => {
-                    let base = match self.mods.as_mut().map(|mods| mods.read(&text)).transpose() {
+                    let found = match self.mods.as_mut().map(|mods| mods.read(&text)).transpose() {
                         Ok(Some(Some(found))) => Ok(Some(found)),
                         Ok(_) => self.store.read(&text),
                         Err(error) => Err(error),
                     };
-                    base.map(|opt| {
-                        opt.map(|mut found| {
-                            if has_mod_hooks {
-                                let (bytes, modified) =
-                                    crate::mods::apply_table_and_asset_hooks(&text, found.bytes, is_text_table(&text));
-                                found.bytes = bytes;
-                                if modified {
-                                    found.archive = format!("{MOD_ORIGIN}:hooks");
-                                }
-                            }
-                            found
-                        })
-                    })
+                    found.and_then(|found| found.map(|file| hooked(&text, file, u32::MAX)).transpose())
                 }
             };
             match found {
@@ -989,14 +1079,21 @@ impl dyn MemberStore {
 fn later_source(
     store: &mut Box<dyn MemberStore>,
     mods: &mut Option<LooseDirectory>,
+    overlays: Option<&AssetOverlays>,
     member: &str,
 ) -> Result<Option<(ArchiveMember, bool)>, ArchiveError> {
+    if let Some(index) = overlays && let Some(found) = index.read(&asset_key(member)?, u32::MAX)? {
+        return Ok(Some((found, false)));
+    }
     if let Some(mods) = mods
         && let Some(found) = mods.read(member)?
     {
         return Ok(Some((found, false)));
     }
     if let Some(folder) = d2r::table_member(member) {
+        if let Some(index) = overlays && let Some(found) = index.read(&asset_key(&folder)?, u32::MAX)? {
+            return Ok(Some((found, false)));
+        }
         if let Some(mods) = mods
             && let Some(found) = mods.read(&folder)?
         {
@@ -1076,6 +1173,19 @@ impl fmt::Debug for InstalledStorage {
 }
 
 impl MemberStore for InstalledStorage {
+    fn list(&mut self, folder: &str) -> Result<Vec<String>, ArchiveError> {
+        if !folder.is_ascii() {
+            return Ok(Vec::new());
+        }
+        self.storage.list(folder)
+            .map(|entries| entries.into_iter().map(|entry| entry.path).collect())
+            .map_err(|source| ArchiveError::StorageRead {
+                path: self.root.clone(),
+                member: folder.to_owned(),
+                source,
+            })
+    }
+
     fn read_bounded(
         &mut self,
         member: &str,
@@ -1271,43 +1381,7 @@ impl LooseDirectory {
         let Some((path, relative)) = self.resolve(member)? else {
             return Ok(None);
         };
-        let read_error = |source| ArchiveError::LooseRead {
-            path: path.clone(),
-            member: member.to_owned(),
-            source,
-        };
-        let mut file = fs::File::open(&path).map_err(read_error)?;
-        let metadata = file.metadata().map_err(read_error)?;
-        if !metadata.is_file() {
-            return Err(read_error(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "member is not a regular file",
-            )));
-        }
-        let declared = metadata.len();
-        if declared > u64::from(max_decoded_bytes) {
-            return Err(ArchiveError::ReadLimit {
-                path,
-                member: member.to_owned(),
-                declared_bytes: u32::try_from(declared).unwrap_or(u32::MAX),
-                max_decoded_bytes,
-            });
-        }
-        let mut bytes = Vec::with_capacity(declared as usize);
-        // One byte past the declared size shows a file that grew after the size check.
-        file.by_ref()
-            .take(declared + 1)
-            .read_to_end(&mut bytes)
-            .map_err(read_error)?;
-        if bytes.len() as u64 != declared {
-            return Err(read_error(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(
-                    "read {} bytes but the file size is {declared} bytes",
-                    bytes.len()
-                ),
-            )));
-        }
+        let bytes = read_file(&path, member, max_decoded_bytes)?;
         let found = ArchiveMember {
             archive: match self.layout {
                 LooseLayout::Data => relative,
@@ -1391,6 +1465,47 @@ impl LooseDirectory {
             .get(&component.to_ascii_lowercase())
             .cloned())
     }
+}
+
+fn read_file(path: &Path, member: &str, max_decoded_bytes: u32) -> Result<Vec<u8>, ArchiveError> {
+    let read_error = |source| ArchiveError::LooseRead {
+        path: path.to_owned(),
+        member: member.to_owned(),
+        source,
+    };
+    let mut file = fs::File::open(path).map_err(read_error)?;
+    let metadata = file.metadata().map_err(read_error)?;
+    if !metadata.is_file() {
+        return Err(read_error(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "member is not a regular file",
+        )));
+    }
+    let declared = metadata.len();
+    if declared > u64::from(max_decoded_bytes) {
+        return Err(ArchiveError::ReadLimit {
+            path: path.to_owned(),
+            member: member.to_owned(),
+            declared_bytes: u32::try_from(declared).unwrap_or(u32::MAX),
+            max_decoded_bytes,
+        });
+    }
+    let mut bytes = Vec::with_capacity(declared as usize);
+    // One byte past the declared size shows a file that grew after the size check.
+    file.by_ref()
+        .take(declared + 1)
+        .read_to_end(&mut bytes)
+        .map_err(read_error)?;
+    if bytes.len() as u64 != declared {
+        return Err(read_error(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "read {} bytes but the file size is {declared} bytes",
+                bytes.len()
+            ),
+        )));
+    }
+    Ok(bytes)
 }
 
 fn member_components(member: &str) -> Result<Vec<&str>, ArchiveError> {

@@ -12,6 +12,7 @@ use std::io;
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
+use crate::data_source::AssetOverlays;
 use d2_gs::d2gs_messages::{FrameLen, s2c_frame_len};
 use d2_gs::d2r::{ModManifest as WireModManifest, ModManifestEntry};
 use d2_gs::mod_packets;
@@ -335,7 +336,36 @@ impl ModWorldBridge for ServerWorldBridgeProxy {
     }
 }
 
+fn load_overlays(manager: &ModManager) -> io::Result<Option<Arc<AssetOverlays>>> {
+    let directories: std::collections::HashMap<_, _> = manager
+        .statuses()
+        .into_iter()
+        .filter_map(|status| match status.source {
+            d2_mod::ModSource::Directory(dir) if status.enabled => Some((status.id, dir)),
+            _ => None,
+        })
+        .collect();
+    // The manager retains package paths and activation order but discards parsed manifests.
+    let mut packages = Vec::new();
+    for id in manager.enabled_mods() {
+        if let Some(dir) = directories.get(id) {
+            let manifest = d2_mod::ModManifest::load_from_file(&dir.join("mod.toml"))
+                .map_err(io::Error::other)?;
+            if manifest.id != id.as_str() {
+                return Err(io::Error::other(format!("package {} changed during discovery", dir.display())));
+            }
+            packages.push((dir.as_path(), manifest));
+        }
+    }
+    AssetOverlays::mount(&packages)
+}
+
+pub(crate) fn active_overlays() -> Option<Arc<AssetOverlays>> {
+    current_runtime()?.overlays.clone()
+}
+
 struct ServerModRuntime {
+    overlays: Option<Arc<AssetOverlays>>,
     channels: ModChannelMap,
     manifest: WireModManifest,
     manager: Mutex<ModManager>,
@@ -365,7 +395,11 @@ impl ServerMods {
     /// Installs an already-enabled [`ModManager`] as the process-wide server mod runtime,
     /// assigning dynamic non-zero `u16` channel IDs, publishing the 256-bit packet opcode masks,
     /// and building the validated D2R `0xE9` [`WireModManifest`].
-    pub fn from_enabled_manager(mut manager: ModManager) -> io::Result<Self> {
+    pub fn from_enabled_manager(manager: ModManager) -> io::Result<Self> {
+        Self::install(manager, None)
+    }
+
+    fn install(mut manager: ModManager, overlays: Option<Arc<AssetOverlays>>) -> io::Result<Self> {
         let mut channels = ModChannelMap::new();
         let mut entries = Vec::new();
         for meta in manager.enabled_metadata() {
@@ -393,6 +427,7 @@ impl ServerMods {
         let s2c_mask = manager.s2c_opcode_mask();
 
         let runtime = Arc::new(ServerModRuntime {
+            overlays,
             channels,
             manifest,
             manager: Mutex::new(manager),
@@ -675,7 +710,8 @@ pub fn init_server_mods(
         .map_err(|err| io::Error::other(format!("failed to enable mods in {}: {err}", dir.display())))?;
 
     let enabled_names: Vec<String> = enabled.iter().map(|id| id.as_str().to_owned()).collect();
-    let server_mods = ServerMods::from_enabled_manager(manager)?;
+    let overlays = load_overlays(&manager).inspect_err(|_| manager.disable_all())?;
+    let server_mods = ServerMods::install(manager, overlays)?;
 
     if hooks.has_hooks(LifecycleStartup::ID) {
         let mut payload = LifecycleStartupPayload {
