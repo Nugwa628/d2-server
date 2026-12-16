@@ -899,17 +899,7 @@ impl DataSource {
     pub fn load_strings(&mut self) -> Result<strings::StringIds, ArchiveError> {
         if self.is_native_d2r() {
             self.data_build()?;
-            return strings::StringIds::native(|member| {
-                if let Some(index) = &self.overlays && index.files.contains_key(&asset_key(member)?) {
-                    return Ok(self.read(member)?.map(|found| found.bytes));
-                }
-                if let Some(mods) = self.mods.as_mut()
-                    && let Some(found) = mods.read(member)?
-                {
-                    return Ok(Some(found.bytes));
-                }
-                Ok(self.read(member)?.map(|found| found.bytes))
-            });
+            return strings::StringIds::native(|member| strings::read_member(self, member))?.layer_namespaced(self);
         }
         strings::StringIds::classic(|member| Ok(self.read(member)?.map(|found| found.bytes)))
     }
