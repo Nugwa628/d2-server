@@ -160,6 +160,7 @@ fn the_live_world_mirrors_the_path_target_into_the_vitals_sp1() {
         hireling_items: Vec::new(),
         waypoints: [0x0102, 1, 0, 0, 0, 0, 0, 0],
         created: false,
+        skill_spends: Default::default(),
         corpse: None,
     };
     let mut world = LiveWorld::create(&crate::data_source::DataRoot::legacy(&data), &player, crate::world::generated::COMMITTED_MAP_SEED).unwrap();

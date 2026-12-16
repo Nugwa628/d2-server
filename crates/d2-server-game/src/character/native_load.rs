@@ -1,7 +1,7 @@
 //! Admission for initialized retail characters on a native data source. Keep the parsed
 //! save intact. Only the live projection receives load-time fixes and runtime item IDs.
 
-use std::{io, num::NonZeroU32, sync::Arc};
+use std::{collections::BTreeMap, io, num::NonZeroU32, sync::Arc};
 
 use d2_gs::{
     d2gs_messages::{ServerMessage, s2c},
@@ -168,7 +168,7 @@ fn refusal(error: D2rError) -> u32 {
             "waypoints" => code::BAD_WAYPOINTS,
             "player intro" => code::BAD_INTRODUCTIONS,
             "character stats" => code::BAD_STATS,
-            "skills" => code::BAD_SKILLS,
+            "skills" | "skill spends" => code::BAD_SKILLS,
             "items" => code::BAD_INVENTORY,
             "corpses" => code::BAD_CORPSES,
             "golem" | "demon" | "demon stats" => code::BAD_HIRELINGS,
@@ -250,6 +250,7 @@ pub struct NativeAdmission {
     stats: SavedStats,
     bootstrap: Arc<CharacterBootstrap>,
     skills: Vec<s2c::SkillLevel>,
+    skill_spends: BTreeMap<i32, Vec<i32>>,
     portal_flags: u32,
     inventory: native_items::NativeItems,
     priming_at: Option<usize>,
@@ -293,6 +294,13 @@ impl NativeAdmission {
         {
             return Err(code::BAD_HIRELINGS);
         }
+        let skill_spends = save
+            .skill_spends()
+            .map_err(refusal)?
+            .into_iter()
+            .flatten()
+            .map(|(skill, costs)| (i32::from(skill), costs))
+            .collect();
         let inventory = native_items::load(&save, tables.save_tables()).map_err(|_| code::BAD_INVENTORY)?;
         let save = Arc::new(save);
         Ok(Self {
@@ -303,6 +311,7 @@ impl NativeAdmission {
             stats,
             bootstrap: Arc::clone(bootstrap),
             skills,
+            skill_spends,
             portal_flags: tables.portal_flags,
             inventory,
             priming_at: None,
@@ -483,6 +492,7 @@ impl NativeAdmission {
                 .iter()
                 .map(|row| (i32::from(row.skill), i32::from(row.level)))
                 .collect(),
+            skill_spends: self.skill_spends.clone(),
             created: false,
         })
     }

@@ -6,7 +6,7 @@ use d2_save::layout::{
 };
 use d2_tables::table::Table;
 
-fn game() -> UploadGameSpec<'static> {
+pub(in crate::character) fn game() -> UploadGameSpec<'static> {
     UploadGameSpec {
         char_name: "RúnE",
         expansion: true,
@@ -21,7 +21,7 @@ fn tables() -> NativeTables {
     tables_for(DataProfile::D2r34Vanilla)
 }
 
-fn extended_tables() -> NativeTables {
+pub(in crate::character) fn extended_tables() -> NativeTables {
     tables_for(DataProfile::D2r34Extended)
 }
 
@@ -221,7 +221,7 @@ fn native_projection_and_bootstrap_keep_save_identity_and_difficulty_banks() {
 }
 
 /// The initialized warlock as an extended save: its own version, a 538 record and the ten-bit terminator.
-fn extended_warlock() -> D2rSave {
+pub(in crate::character) fn extended_warlock() -> D2rSave {
     let mut save = initialized_warlock();
     save.head.header.version = d2_save::d2r::EXTENDED_VERSION;
     let end = save.stats.stats.len() - 1;
@@ -230,7 +230,7 @@ fn extended_warlock() -> D2rSave {
     save
 }
 
-fn extended_upload() -> Vec<u8> {
+pub(in crate::character) fn extended_upload() -> Vec<u8> {
     extended_warlock().encode_extended(extended_tables().save_tables()).unwrap()
 }
 
@@ -255,6 +255,27 @@ fn extended_admission_projects_wide_stats_and_checkpoints_them() {
     assert_eq!(again.save().stats.stats.last().map(|row| row.id), Some(0x3ff));
     let reloaded = again.live_player(NonZeroU32::new(73).unwrap()).unwrap();
     assert!(reloaded.client.changed_stats.contains(&(538, 4000)));
+}
+
+#[test]
+fn extended_admission_restores_saved_skill_spends_and_refuses_a_damaged_block() {
+    let tables = extended_tables();
+    let admit = |bytes: &[u8]| NativeAdmission::from_network_save(bytes, &game(), 3, &tables).unwrap();
+    let legacy = admit(&extended_upload()).unwrap();
+    assert!(legacy.live_player(NonZeroU32::MIN).unwrap().skill_spends.is_empty());
+
+    let mut save = extended_warlock();
+    save.set_skill_spends(&BTreeMap::from([(395u16, vec![4, 2]), (399, vec![0])])).unwrap();
+    let bytes = save.encode_extended(tables.save_tables()).unwrap();
+    let player = admit(&bytes).unwrap().live_player(NonZeroU32::MIN).unwrap();
+    assert_eq!(player.skill_spends, BTreeMap::from([(395, vec![4, 2]), (399, vec![0])]));
+
+    let mut damaged = bytes;
+    let footer = damaged.len() - 1;
+    damaged[footer] ^= 1;
+    let sum = d2_save::save_header::checksum(&damaged);
+    damaged[12..16].copy_from_slice(&sum.to_le_bytes());
+    assert_eq!(admit(&damaged).err(), Some(code::BAD_SKILLS));
 }
 
 #[test]

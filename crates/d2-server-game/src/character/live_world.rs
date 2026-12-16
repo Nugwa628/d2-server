@@ -147,6 +147,8 @@ pub struct LivePlayer {
     pub(crate) act: u8,
     /// Learned skills as `(skill, base level)`.
     pub(crate) skills: Vec<(i32, i32)>,
+    /// Exact points spent per skill rank, newest last, when the save recorded them.
+    pub(crate) skill_spends: BTreeMap<i32, Vec<i32>>,
     /// Saved Iron Golem item (0x666b), including socket contents.
     pub(crate) golem: Option<SavedItem>,
     /// Saved hireling items (0x666a), including socket contents.
@@ -289,6 +291,8 @@ pub struct LiveSave {
     pub(crate) hotkeys: Option<super::hotkeys::HotkeyImage>,
     /// Updated 30-byte class skill ranks after allocation or a respec.
     pub(crate) skills: Option<Vec<u8>>,
+    /// Exact points spent per skill rank, saved with `skills` so a respec refunds them after a reload.
+    pub(crate) skill_spends: Option<BTreeMap<u16, Vec<i32>>>,
     /// Current act (0 through 4), stored as `act
     ///
     ///  0x80` for this difficulty.
@@ -2845,6 +2849,9 @@ impl LiveWorld {
             }
         }
         self.area.set_learned_skills(index, &player.skills);
+        if !player.skill_spends.is_empty() {
+            self.area.st.combat.skill_spends.insert(unit, player.skill_spends.clone());
+        }
         let rechecked = sync_loaded_equipment(&mut self.area.st, unit, index);
         self.area.with_game_ctx(Some(&mut self.game), |ctx| ctx.sync_item_auras(unit, &BTreeMap::new()));
         // Initialize unarmed combat stats, then sync equipped and carried weapons for damage,
@@ -4745,6 +4752,18 @@ impl LiveWorld {
                     }
                 }
                 save.skills = Some(ranks);
+                save.skill_spends = Some(
+                    self.area
+                        .st
+                        .combat
+                        .skill_spends
+                        .get(&unit.id)
+                        .into_iter()
+                        .flatten()
+                        .filter(|(_, costs)| !costs.is_empty())
+                        .filter_map(|(&skill, costs)| Some((u16::try_from(skill).ok()?, costs.clone())))
+                        .collect(),
+                );
             }
         }
         if let Some(quests) = self.area.quests()

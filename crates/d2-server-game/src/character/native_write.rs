@@ -2,7 +2,7 @@
 
 use std::{collections::BTreeSet, io};
 
-use d2_save::{d2r::D2rSave, layout::char_stats::CharStat};
+use d2_save::{d2r::{D2rSave, EXTENDED_VERSION}, layout::char_stats::CharStat};
 use d2_tables::SaveTables;
 
 use super::{live_world::LiveSave, native_items, persistence::advance_title};
@@ -40,6 +40,11 @@ pub fn write_native(
             return Err(invalid("native class skill count mismatch"));
         }
         save.skills.ranks.copy_from_slice(ranks);
+    }
+    if save.version() == EXTENDED_VERSION
+        && let Some(spends) = &live.skill_spends
+    {
+        save.set_skill_spends(spends).map_err(invalid)?;
     }
     patch_progress(&mut save, live, difficulty)?;
     native_items::apply(&mut save, original, live, tables)?;

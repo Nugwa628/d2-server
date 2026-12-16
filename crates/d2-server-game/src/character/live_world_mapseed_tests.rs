@@ -52,6 +52,7 @@ fn player() -> (Client, LivePlayer) {
         hireling_items: Vec::new(),
         waypoints: crate::world::object_ops::new_waypoints(),
         created: false,
+        skill_spends: Default::default(),
         corpse: None,
     };
     (client, player)

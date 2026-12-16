@@ -7,7 +7,7 @@ use d2_gs::d2gs_messages::{FrameLen, ServerMessage, s2c_frame_len};
 use d2_save::save_header::{HEADER_LEN, MAGIC, VERSION, checksum};
 
 use crate::{
-    character::{CharacterAdmission, PreparedCharacterTables},
+    character::{CharacterAdmission, PreparedCharacterTables, live_world::LivePlayer},
     data_source::{DataRoot, DataSource},
     egress::frame::STATE_IN_GAME,
     item::{
@@ -24,6 +24,9 @@ use super::LiveWorld;
 
 #[path = "live_world_arm_save_tests.rs"]
 mod arm_save;
+
+#[path = "live_world_skill_spend_tests.rs"]
+mod skill_spend;
 
 #[path = "live_world_corpse_departure_tests.rs"]
 mod corpse_departure;
@@ -115,7 +118,7 @@ fn created_amazon_session(data: &std::path::Path) -> (LiveWorld, Peer, Vec<Serve
     created_session(data, AMAZON)
 }
 
-fn created_session(data: &std::path::Path, class: u8) -> (LiveWorld, Peer, Vec<ServerMessage>, CharacterAdmission) {
+fn created_player(data: &std::path::Path, class: u8) -> (CharacterAdmission, LivePlayer) {
     let mut archives = DataSource::open_legacy(data, true).unwrap();
     let tables = PreparedCharacterTables::read(&mut archives).unwrap();
     let spec = UploadGameSpec { char_name: NAME, expansion: true, hardcore: false, difficulty: 0, ladder: false, is_bnet: false };
@@ -126,18 +129,27 @@ fn created_session(data: &std::path::Path, class: u8) -> (LiveWorld, Peer, Vec<S
     admission.load_for_peer(unit_id).unwrap();
     let player = admission.live_player(unit_id).unwrap();
     assert!(player.created, "the load created the character");
+    (admission, player)
+}
 
-    let mut world = LiveWorld::create(&DataRoot::legacy(data), &player, 1).unwrap();
+fn admit_player(data: &std::path::Path, player: &LivePlayer) -> (LiveWorld, Peer, Vec<ServerMessage>) {
+    let mut world = LiveWorld::create(&DataRoot::legacy(data), player, 1).unwrap();
     let peer = Peer { identity: PeerIdentity(1), connection: ConnectionId(1) };
     let load = std::cell::RefCell::new(Vec::new());
     world
-        .admit(peer, player.client.clone(), &player, &[], None, &|_, messages, _| {
+        .admit(peer, player.client.clone(), player, &[], None, &|_, messages, _| {
             load.borrow_mut().extend_from_slice(messages);
             Ok(())
         })
         .unwrap();
     world.game.clients[0].connection_state = STATE_IN_GAME;
-    (world, peer, load.into_inner(), admission)
+    (world, peer, load.into_inner())
+}
+
+fn created_session(data: &std::path::Path, class: u8) -> (LiveWorld, Peer, Vec<ServerMessage>, CharacterAdmission) {
+    let (admission, player) = created_player(data, class);
+    let (world, peer, load) = admit_player(data, &player);
+    (world, peer, load, admission)
 }
 
 #[test]

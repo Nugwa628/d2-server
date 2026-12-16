@@ -84,6 +84,7 @@ pub(super) fn player(guid: u32, name: &[u8], class: u8, difficulty: u8) -> (Clie
         hireling_items: Vec::new(),
         waypoints: [0x0102, 1, 0, 0, 0, 0, 0, 0],
         created: false,
+        skill_spends: Default::default(),
         corpse: None,
     };
     (client, player)

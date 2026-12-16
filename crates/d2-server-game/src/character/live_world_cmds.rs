@@ -1110,6 +1110,7 @@ mod tests {
                 hireling_items: Vec::new(),
                 waypoints: [0x0102, 1, 0, 0, 0, 0, 0, 0],
                 created: false,
+                skill_spends: Default::default(),
                 corpse: None,
             };
             (client, player)
@@ -1497,6 +1498,7 @@ mod tests {
             hireling_items: Vec::new(),
             waypoints: [0x0102, 1, 0, 0, 0, 0, 0, 0],
             created: false,
+            skill_spends: Default::default(),
             corpse: None,
         };
 

@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use super::*;
 use crate::character::save_file::{NpcIntroBanks, SavedHands, SkillBinding};
 use d2_items::layout::d2r_item::{CompactBody, CompactCoded, D2rItem, StoredPos};
@@ -389,6 +391,34 @@ fn extended_checkpoint_refuses_stats_past_the_ten_bit_terminator() {
         let error = write_native(&save, &LiveSave::default(), &live, 1, &ExtendedTables).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidData, "stat {id}");
     }
+}
+
+#[test]
+fn extended_checkpoint_stores_replaces_and_strips_exact_skill_spends() {
+    let save = extended_baseline();
+    let write = |save: &D2rSave, spends: Option<BTreeMap<u16, Vec<i32>>>| {
+        let live = LiveSave { skills: Some(save.skills.ranks.clone()), skill_spends: spends, ..Default::default() };
+        let bytes = write_native(save, &LiveSave::default(), &live, 1, &ExtendedTables).unwrap();
+        D2rSave::parse_extended(&bytes, &ExtendedTables).unwrap()
+    };
+    let spends = BTreeMap::from([(36u16, vec![4, 2]), (40, vec![0, 0])]);
+    let stored = write(&save, Some(spends.clone()));
+    assert_eq!(stored.skill_spends().unwrap(), Some(spends.clone()));
+    assert_eq!(write(&stored, None).skill_spends().unwrap(), Some(spends), "an unchanged snapshot keeps the block");
+    let respecced = write(&stored, Some(BTreeMap::new()));
+    assert_eq!(respecced.skill_spends().unwrap(), None);
+    assert_eq!(respecced.items.trailing, save.items.trailing);
+}
+
+#[test]
+fn vanilla_checkpoint_leaves_the_retail_bytes_without_a_skill_spend_block() {
+    let save = baseline();
+    let live = LiveSave {
+        skills: Some(save.skills.ranks.clone()),
+        skill_spends: Some(BTreeMap::from([(36u16, vec![4])])),
+        ..Default::default()
+    };
+    assert_eq!(checkpoint(&save, &live).unwrap(), save.encode_native(&Tables).unwrap());
 }
 
 #[test]

@@ -159,6 +159,7 @@ fn the_live_world_hosts_the_quest_join_requests_save_and_leave() {
         hireling_items: Vec::new(),
         waypoints: [0x0102, 1, 0, 0, 0, 0, 0, 0],
         created: false,
+        skill_spends: Default::default(),
         corpse: None,
     };
     let mut world = LiveWorld::create(&crate::data_source::DataRoot::legacy(&data), &player, crate::world::generated::COMMITTED_MAP_SEED).unwrap();
@@ -264,6 +265,7 @@ fn the_live_world_moves_the_quest_player_into_the_blood_moor() {
         hireling_items: Vec::new(),
         waypoints: [0x0102, 1, 0, 0, 0, 0, 0, 0],
         created: false,
+        skill_spends: Default::default(),
         corpse: None,
     };
     let mut world = LiveWorld::create(&crate::data_source::DataRoot::legacy(&data), &player, crate::world::generated::COMMITTED_MAP_SEED).unwrap();
@@ -348,6 +350,7 @@ fn the_live_world_operates_an_object_for_telekinesis() {
         hireling_items: Vec::new(),
         waypoints: [0x0102, 1, 0, 0, 0, 0, 0, 0],
         created: false,
+        skill_spends: Default::default(),
         corpse: None,
     };
     let mut world = LiveWorld::create(&crate::data_source::DataRoot::legacy(&data), &player, crate::world::generated::COMMITTED_MAP_SEED).unwrap();
@@ -465,6 +468,7 @@ fn the_live_world_heals_the_player_at_a_healing_well() {
         hireling_items: Vec::new(),
         waypoints: [0x0102, 1, 0, 0, 0, 0, 0, 0],
         created: false,
+        skill_spends: Default::default(),
         corpse: None,
     };
     let mut world = LiveWorld::create(&crate::data_source::DataRoot::legacy(&data), &player, 1).unwrap();
@@ -570,6 +574,7 @@ fn the_live_world_drops_the_items_of_a_sparkly_chest() {
         hireling_items: Vec::new(),
         waypoints: [0x0102, 1, 0, 0, 0, 0, 0, 0],
         created: false,
+        skill_spends: Default::default(),
         corpse: None,
     };
     let mut world = LiveWorld::create(&crate::data_source::DataRoot::legacy(&data), &player, 1).unwrap();
@@ -660,6 +665,7 @@ fn the_live_world_sends_the_revive_cost_of_a_dead_saved_hireling() {
         hireling_items: Vec::new(),
         waypoints: [0x0102, 1, 0, 0, 0, 0, 0, 0],
         created: false,
+        skill_spends: Default::default(),
         corpse: None,
     };
     let mut world = LiveWorld::create(&crate::data_source::DataRoot::legacy(&data), &player, 1).unwrap();
@@ -808,6 +814,7 @@ fn the_live_world_installs_the_combat_arms_of_the_carried_items() {
         hireling_items: Vec::new(),
         waypoints: [0x0102, 1, 0, 0, 0, 0, 0, 0],
         created: false,
+        skill_spends: Default::default(),
         corpse: None,
     };
     let mut world = LiveWorld::create(&crate::data_source::DataRoot::legacy(&data), &player, 1).unwrap();
@@ -886,6 +893,7 @@ fn the_live_world_restores_the_saved_iron_golem_in_town() {
         hireling_items: Vec::new(),
         waypoints: [0x0102, 1, 0, 0, 0, 0, 0, 0],
         created: false,
+        skill_spends: Default::default(),
         corpse: None,
     };
     let mut world = LiveWorld::create(&crate::data_source::DataRoot::legacy(&data), &player, 1).unwrap();
@@ -1101,6 +1109,7 @@ fn the_live_world_trades_gold_between_two_players_in_town() {
             hireling_items: Vec::new(),
             waypoints: [0x0102, 1, 0, 0, 0, 0, 0, 0],
             created: false,
+            skill_spends: Default::default(),
             corpse: None,
         }
     };
@@ -1263,6 +1272,7 @@ fn the_live_world_announces_each_departure_to_the_remaining_players() {
             hireling_items: Vec::new(),
             waypoints: [0x0102, 1, 0, 0, 0, 0, 0, 0],
             created: false,
+            skill_spends: Default::default(),
             corpse: None,
         }
     };
@@ -1369,6 +1379,7 @@ fn the_live_world_join_carries_the_act_environment_time() {
         hireling_items: Vec::new(),
         waypoints: [0x0102, 1, 0, 0, 0, 0, 0, 0],
         created: false,
+        skill_spends: Default::default(),
         corpse: None,
     };
     let (first, second) = (player(1, b"First"), player(2, b"Second"));
@@ -1455,6 +1466,7 @@ fn the_live_world_walks_to_a_far_player_and_requests_the_trade() {
             hireling_items: Vec::new(),
             waypoints: [0x0102, 1, 0, 0, 0, 0, 0, 0],
             created: false,
+            skill_spends: Default::default(),
             corpse: None,
         }
     };
@@ -1638,6 +1650,7 @@ fn the_live_world_applies_item_modifiers_to_the_vital_maxima() {
         hireling_items: Vec::new(),
         waypoints: [0x0102, 1, 0, 0, 0, 0, 0, 0],
         created: false,
+        skill_spends: Default::default(),
         corpse: None,
     };
     let mut world = LiveWorld::create(&crate::data_source::DataRoot::legacy(&data), &player, 1).unwrap();
@@ -1737,6 +1750,7 @@ fn the_live_world_reveals_another_player_with_its_roster_and_state_list() {
             hireling_items: Vec::new(),
             waypoints: [0x0102, 1, 0, 0, 0, 0, 0, 0],
             created: false,
+            skill_spends: Default::default(),
             corpse: None,
         }
     };
@@ -1818,6 +1832,7 @@ fn the_live_world_announces_a_newcomer_before_its_unit() {
             hireling_items: Vec::new(),
             waypoints: [0x0102, 1, 0, 0, 0, 0, 0, 0],
             created: false,
+            skill_spends: Default::default(),
             corpse: None,
         }
     };
@@ -1908,6 +1923,7 @@ fn closed_non_ladder_flag_controls_cube_recipes_and_monlvl_scaling() {
         hireling_items: Vec::new(),
         waypoints: [0x0102, 1, 0, 0, 0, 0, 0, 0],
         created: false,
+        skill_spends: Default::default(),
         corpse: None,
     };
     let mut world = LiveWorld::create(
