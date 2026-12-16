@@ -4,7 +4,7 @@ use std::{collections::BTreeSet, io, sync::Arc};
 use d2_gs::stash::{Action, Slot, Tab};
 use d2_save::{
     layout::d2r_item_lists::Record,
-    stash::{GOLD_LIMIT, MATERIAL_LIMIT, Stash, item_code, set_stack_count, stack_count},
+    stash::{EXTENDED_GRID_WIDTH, GOLD_LIMIT, MATERIAL_LIMIT, Stash, item_code, set_stack_count, stack_count},
 };
 use d2_tables::TxtSaveTables;
 
@@ -57,16 +57,29 @@ fn place(r: &mut Record, tab: Tab, x: u8, y: u8) -> io::Result<()> {
     Ok(())
 }
 
-#[derive(Default)]
-struct Grid([u16; 10]);
+/// Occupancy rows; vanilla pages cap at 10x10, named tabs at the extended 16x16 grid.
+struct Grid {
+    rows: [u16; 16],
+    cap: u8,
+}
+
+impl Default for Grid {
+    fn default() -> Self {
+        Self { rows: [0; 16], cap: 10 }
+    }
+}
 
 impl Grid {
+    fn wide() -> Self {
+        Self { cap: EXTENDED_GRID_WIDTH, ..Self::default() }
+    }
+
     fn reserve(&mut self, (x, y): (u8, u8), (w, h): (u8, u8), (width, height): (u8, u8)) -> bool {
-        if width > 10 || height > 10 || x.saturating_add(w) > width || y.saturating_add(h) > height {
+        if width > self.cap || height > self.cap || x.saturating_add(w) > width || y.saturating_add(h) > height {
             return false;
         }
-        let mask = ((1u16 << w) - 1) << x;
-        let rows = &mut self.0[usize::from(y)..usize::from(y + h)];
+        let mask = (((1u32 << w) - 1) << x) as u16;
+        let rows = &mut self.rows[usize::from(y)..usize::from(y + h)];
         if rows.iter().any(|row| row & mask != 0) {
             return false;
         }
@@ -81,18 +94,20 @@ impl Grid {
     }
 
     fn load(tables: &ItemTables, items: &[Record], tab: Tab, bounds: (u8, u8)) -> io::Result<Self> {
-        let mut grid = Self::default();
+        Self::default().fill(tables, items, if tab == Tab::Backpack { 1 } else { 5 }, bounds)
+    }
+
+    fn fill(mut self, tables: &ItemTables, items: &[Record], page: u8, bounds: (u8, u8)) -> io::Result<Self> {
         for r in items {
-            let page = if tab == Tab::Backpack { 1 } else { 5 };
             if r.item.mode != 0
                 || r.item.stored.as_ref().is_none_or(|p| p.page != page)
                 || stack_count(&r.item)?.unwrap_or(0) != 0
-                || !grid.reserve(position(r)?, shape(tables, r)?, bounds)
+                || !self.reserve(position(r)?, shape(tables, r)?, bounds)
             {
                 return Err(invalid("invalid stash grid placement"));
             }
         }
-        Ok(grid)
+        Ok(self)
     }
 }
 
@@ -143,6 +158,309 @@ fn validate(tables: &ItemTables, save: &TxtSaveTables, stash: &Stash) -> io::Res
     }
     stash.encode_native(save)?;
     Ok(())
+}
+
+/// Named extra stash tabs of the extended profile, for the wiring lanes that expose them.
+#[allow(dead_code)]
+pub mod named_tabs {
+    use std::io;
+
+    use d2_save::{
+        layout::d2r_item_lists::Record,
+        stash::{
+            EXTENDED_GRID_HEIGHT, EXTENDED_GRID_WIDTH, ExtendedSection, ExtendedStash, GOLD_LIMIT, TAB_KIND_EXTENDED_GRID,
+            Tab as SavedTab, stack_count,
+        },
+    };
+
+    use super::{Grid, class, invalid, position, shape};
+    use crate::item::tables::ItemTables;
+
+    /// Allow and deny lists of `itemtypes.txt` codes. An empty allow list admits every type. Membership follows
+    /// the type hierarchy, so a parent code such as `weap` covers its children.
+    #[derive(Clone, Debug, Default, PartialEq, Eq)]
+    pub struct ItemFilter {
+        allow: Vec<[u8; 4]>,
+        deny: Vec<[u8; 4]>,
+    }
+
+    fn type_code(text: &str) -> io::Result<[u8; 4]> {
+        let text = text.trim();
+        if text.is_empty() || text.len() > 4 || !text.is_ascii() {
+            return Err(invalid("invalid item type code in stash tab filter"));
+        }
+        let mut code = [b' '; 4];
+        code[..text.len()].copy_from_slice(text.as_bytes());
+        Ok(code)
+    }
+
+    fn type_codes(list: &str) -> io::Result<Vec<[u8; 4]>> {
+        list.split(',').map(str::trim).filter(|code| !code.is_empty()).map(type_code).collect()
+    }
+
+    /// Type rows pad short codes with spaces or zero bytes depending on the table source.
+    fn normal_type_code(code: [u8; 4]) -> [u8; 4] {
+        code.map(|b| if b == 0 { b' ' } else { b })
+    }
+
+    impl ItemFilter {
+        /// Codes as written in config, comma separated (for example `"rune, gem"`).
+        pub fn parse(allow: &str, deny: &str) -> io::Result<Self> {
+            Ok(Self { allow: type_codes(allow)?, deny: type_codes(deny)? })
+        }
+
+        pub fn allow(&self) -> &[[u8; 4]] {
+            &self.allow
+        }
+
+        pub fn deny(&self) -> &[[u8; 4]] {
+            &self.deny
+        }
+
+        pub fn is_open(&self) -> bool {
+            self.allow.is_empty() && self.deny.is_empty()
+        }
+
+        fn type_index(tables: &ItemTables, code: [u8; 4]) -> io::Result<i32> {
+            // Row 0 is the catch-all `none` type that every class descends from, so it never names a filter.
+            (1..)
+                .map_while(|i| Some((i, tables.item_type_row(i)?)))
+                .find_map(|(i, row)| (normal_type_code(row.code()) == code).then_some(i))
+                .ok_or_else(|| invalid("unknown item type in stash tab filter"))
+        }
+
+        fn any(tables: &ItemTables, class: i32, codes: &[[u8; 4]]) -> io::Result<bool> {
+            for &code in codes {
+                if tables.is_a(class, Self::type_index(tables, code)?) {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+
+        /// Whether the base item class may be stored. An unknown type code is a configuration error.
+        pub fn permits_class(&self, tables: &ItemTables, class: i32) -> io::Result<bool> {
+            Ok((self.allow.is_empty() || Self::any(tables, class, &self.allow)?) && !Self::any(tables, class, &self.deny)?)
+        }
+    }
+
+    /// One configured extra stash tab: a unique name, its own grid size (at most 16x16) and an item filter.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct CustomTab {
+        name: String,
+        width: u8,
+        height: u8,
+        filter: ItemFilter,
+    }
+
+    impl CustomTab {
+        pub fn new(name: &str, width: u8, height: u8, filter: ItemFilter) -> io::Result<Self> {
+            let name = name.trim();
+            if name.is_empty() || name.len() > 32 || name.chars().any(char::is_control) {
+                return Err(invalid("invalid stash tab name"));
+            }
+            if !(1..=EXTENDED_GRID_WIDTH).contains(&width) || !(1..=EXTENDED_GRID_HEIGHT).contains(&height) {
+                return Err(invalid("stash tab grid must be within 16x16"));
+            }
+            Ok(Self { name: name.to_owned(), width, height, filter })
+        }
+
+        pub fn name(&self) -> &str {
+            &self.name
+        }
+
+        pub fn size(&self) -> (u8, u8) {
+            (self.width, self.height)
+        }
+
+        pub fn filter(&self) -> &ItemFilter {
+            &self.filter
+        }
+    }
+
+    /// A cell of an extra tab, addressed by its index in the layout rather than by the wire tab numbers.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct CustomSlot {
+        pub tab: u8,
+        pub x: u8,
+        pub y: u8,
+    }
+
+    /// The ordered extra tabs. Tab `i` is stored as the `i`-th extended grid section of an [`ExtendedStash`], so
+    /// the order is part of the save and only the names, filters and trailing additions may change in config.
+    #[derive(Clone, Debug, Default, PartialEq, Eq)]
+    pub struct TabLayout {
+        tabs: Vec<CustomTab>,
+    }
+
+    fn grid_tabs(stash: &mut ExtendedStash) -> impl Iterator<Item = &mut SavedTab> {
+        stash.sections.iter_mut().filter_map(|s| match s {
+            ExtendedSection::ExtendedGrid(tab) => Some(tab),
+            _ => None,
+        })
+    }
+
+    impl TabLayout {
+        pub fn new(tabs: Vec<CustomTab>) -> io::Result<Self> {
+            if tabs.len() > usize::from(u8::MAX) {
+                return Err(invalid("too many stash tabs"));
+            }
+            for (i, tab) in tabs.iter().enumerate() {
+                if tabs[..i].iter().any(|other| other.name.eq_ignore_ascii_case(&tab.name)) {
+                    return Err(invalid("duplicate stash tab name"));
+                }
+            }
+            Ok(Self { tabs })
+        }
+
+        pub fn tabs(&self) -> &[CustomTab] {
+            &self.tabs
+        }
+
+        pub fn is_empty(&self) -> bool {
+            self.tabs.is_empty()
+        }
+
+        pub fn tab(&self, index: u8) -> Option<&CustomTab> {
+            self.tabs.get(usize::from(index))
+        }
+
+        pub fn find(&self, name: &str) -> Option<u8> {
+            let at = self.tabs.iter().position(|tab| tab.name.eq_ignore_ascii_case(name.trim()))?;
+            u8::try_from(at).ok()
+        }
+
+        /// A tab filter check for a candidate base item class, without touching any stash.
+        pub fn permits(&self, tables: &ItemTables, tab: u8, class: i32) -> io::Result<bool> {
+            match self.tab(tab) {
+                Some(tab) => tab.filter.permits_class(tables, class),
+                None => Ok(false),
+            }
+        }
+
+        /// The records of one tab, in storage order.
+        pub fn items<'a>(&self, stash: &'a ExtendedStash, tab: u8) -> Option<&'a [Record]> {
+            self.tab(tab)?;
+            stash.extended_grid_tabs().nth(usize::from(tab)).map(|t| t.items.as_slice())
+        }
+
+        /// An empty extended stash holding this layout's tabs after the given vanilla-style pages.
+        pub fn empty_stash(&self, regular_pages: usize, extra_advanced_tabs: usize) -> ExtendedStash {
+            ExtendedStash::empty(regular_pages, extra_advanced_tabs, self.tabs.len())
+        }
+
+        /// Append empty grid sections for tabs newly added to the config, ahead of the Chronicle. Never removes.
+        pub fn ensure(&self, stash: &mut ExtendedStash) {
+            let have = stash.extended_grid_tabs().count();
+            let at = stash.sections.iter().position(|s| matches!(s, ExtendedSection::Chronicle(_))).unwrap_or(stash.sections.len());
+            for _ in have..self.tabs.len() {
+                stash.sections.insert(at, ExtendedSection::ExtendedGrid(SavedTab::empty_extended(TAB_KIND_EXTENDED_GRID)));
+            }
+        }
+
+        /// Check every extra tab of an admitted stash against the layout: the tab count, each grid placement and
+        /// the filters. A stash saved under a different layout is refused rather than reshaped.
+        pub fn validate(&self, tables: &ItemTables, stash: &ExtendedStash) -> io::Result<()> {
+            if stash.extended_grid_tabs().count() != self.tabs.len() {
+                return Err(invalid("stash tab count does not match the configured tabs"));
+            }
+            for (config, tab) in self.tabs.iter().zip(stash.extended_grid_tabs()) {
+                if tab.season() != 0 || tab.gold > GOLD_LIMIT {
+                    return Err(invalid("invalid stash tab header"));
+                }
+                Grid::wide().fill(tables, &tab.items, 5, config.size())?;
+                for r in &tab.items {
+                    if !config.filter.permits_class(tables, class(tables, r)?)? {
+                        return Err(invalid("stash item violates its tab filter"));
+                    }
+                }
+            }
+            Ok(())
+        }
+
+        fn occupied(&self, tables: &ItemTables, tab: &CustomTab, items: &[Record]) -> io::Result<Grid> {
+            Grid::wide().fill(tables, items, 5, tab.size())
+        }
+
+        /// Store `record` in an extra tab at `at`, or at the first free cell. `Ok(None)` is a refused request
+        /// (unknown or withdraw-only tab, filtered type, stacked unit, no room); the stash is then unchanged.
+        pub fn add(
+            &self,
+            tables: &ItemTables,
+            stash: &mut ExtendedStash,
+            tab: u8,
+            at: Option<(u8, u8)>,
+            mut record: Record,
+        ) -> io::Result<Option<(u8, u8)>> {
+            let Some(config) = self.tab(tab) else { return Ok(None) };
+            let Some(target) = grid_tabs(stash).nth(usize::from(tab)) else {
+                return Err(invalid("stash tab count does not match the configured tabs"));
+            };
+            if target.withdraw_only()
+                || record.item.mode != 0
+                || stack_count(&record.item)?.unwrap_or(0) != 0
+                || !config.filter.permits_class(tables, class(tables, &record)?)?
+            {
+                return Ok(None);
+            }
+            let mut grid = self.occupied(tables, config, &target.items)?;
+            let size = shape(tables, &record)?;
+            let cell = match at {
+                Some(cell) => grid.reserve(cell, size, config.size()).then_some(cell),
+                None => grid.first(size, config.size()),
+            };
+            let Some((x, y)) = cell else { return Ok(None) };
+            let p = record.item.stored.as_mut().ok_or_else(|| invalid("missing stored position"))?;
+            (p.page, p.x, p.y) = (5, x, y);
+            target.items.push(record);
+            Ok(Some((x, y)))
+        }
+
+        /// Remove and return the item anchored at `from`. Withdrawing is allowed from a withdraw-only tab.
+        pub fn take(&self, stash: &mut ExtendedStash, from: CustomSlot) -> io::Result<Option<Record>> {
+            if self.tab(from.tab).is_none() {
+                return Ok(None);
+            }
+            let Some(source) = grid_tabs(stash).nth(usize::from(from.tab)) else {
+                return Err(invalid("stash tab count does not match the configured tabs"));
+            };
+            let Some(index) = source.items.iter().position(|r| position(r).ok() == Some((from.x, from.y))) else {
+                return Ok(None);
+            };
+            Ok(Some(source.items.remove(index)))
+        }
+
+        /// Move one item between cells of the extra tabs, within a tab or across tabs. The destination tab's
+        /// filter and withdraw-only state are enforced; a refused move leaves the stash unchanged.
+        pub fn move_item(&self, tables: &ItemTables, stash: &mut ExtendedStash, from: CustomSlot, to: CustomSlot) -> io::Result<bool> {
+            let Some(dest) = self.tab(to.tab) else { return Ok(false) };
+            if from == to || self.tab(from.tab).is_none() {
+                return Ok(false);
+            }
+            let Some(record) = self.items(stash, from.tab).and_then(|items| items.iter().find(|r| position(r).ok() == Some((from.x, from.y)))) else {
+                return Ok(false);
+            };
+            // Stage the destination without the moving item, so a move within a tab may overlap its old cells.
+            let moving = record.clone();
+            let mut staged = self.items(stash, to.tab).map(<[Record]>::to_vec).ok_or_else(|| invalid("stash tab count does not match the configured tabs"))?;
+            if from.tab == to.tab {
+                staged.retain(|r| r != record);
+            }
+            let writable = stash.extended_grid_tabs().nth(usize::from(to.tab)).is_some_and(|t| !t.withdraw_only());
+            if !writable || !dest.filter.permits_class(tables, class(tables, &moving)?)? {
+                return Ok(false);
+            }
+            if !self.occupied(tables, dest, &staged)?.reserve((to.x, to.y), shape(tables, &moving)?, dest.size()) {
+                return Ok(false);
+            }
+            let Some(taken) = self.take(stash, from)? else { return Ok(false) };
+            let mut moved = taken;
+            let p = moved.item.stored.as_mut().ok_or_else(|| invalid("missing stored position"))?;
+            (p.page, p.x, p.y) = (5, to.x, to.y);
+            grid_tabs(stash).nth(usize::from(to.tab)).expect("checked tab").items.push(moved);
+            Ok(true)
+        }
+    }
 }
 
 struct Draft {
@@ -660,7 +978,7 @@ mod tests {
         tables
     }
 
-    fn stored(code: &[u8; 4], page: u8, x: u8) -> Record {
+    pub(super) fn stored(code: &[u8; 4], page: u8, x: u8) -> Record {
         use d2_items::layout::d2r_item::{CompactBody, CompactCoded, StoredPos};
         let mut r = Record::default();
         r.item.flags = 0x200010;
@@ -1032,5 +1350,257 @@ mod tests {
                 assert!(!world.apply_shared_stash(peer, &mut stash, Action::DepositAll).unwrap());
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod named_tab_tests {
+    use super::{named_tabs::*, *};
+    use crate::item::tables::{ITEMS_STRIDE, ITEMTYPES_STRIDE, ItemRow, ItemTypeRow};
+    use d2_save::{
+        layout::d2r_stash::D2rStash,
+        stash::{ExtendedSection, ExtendedStash, TAB_KIND_EXTENDED_GRID},
+    };
+    use d2_tables::{DataProfile, table::Table, txt_tables::TxtSaveTables};
+
+    const ISC: &str = "Stat\tID\tSave Bits\tSave Add\tSave Param Bits\tCSvBits\tCSvParam\tValShift\n\
+        strength\t0\t11\t32\t0\t12\t0\t0\nenergy\t1\t10\t32\t0\t12\t0\t0\n";
+    const TYPES: &str = "ItemType\tCode\tEquiv1\tEquiv2\nWeapon\tweap\t\t\nAxe\taxe\tweap\t\nMisc\tmisc\t\t\n\
+        Potion\tpoti\tmisc\t\nRune\trune\tmisc\t\n";
+    const WEAPONS: &str = "name\tcode\ttype\ttype2\tstackable\nHand Axe\thax\taxe\t\t0\n";
+    const ARMOR: &str = "name\tcode\ttype\ttype2\n";
+    const MISC: &str = "name\tcode\ttype\ttype2\tstackable\tquest\tquestdiffcheck\tAdvancedStashStackable\n\
+        Potion\thp1\tpoti\t\t0\t0\t0\t0\nEl Rune\tr01\trune\t\t0\t0\t0\t1\n";
+
+    fn save_tables() -> TxtSaveTables {
+        let t = |name: &str, text: &str| Table::parse(name, text.as_bytes());
+        TxtSaveTables::from_tables_with_profile(
+            &t("itemstatcost.txt", ISC),
+            &t("itemtypes.txt", TYPES),
+            [&t("weapons.txt", WEAPONS), &t("armor.txt", ARMOR), &t("misc.txt", MISC)],
+            DataProfile::D2r34Extended,
+        )
+    }
+
+    fn item_tables() -> ItemTables {
+        let item = |code: &[u8; 4], w, h, kind: i16| {
+            let mut bytes = vec![0; ITEMS_STRIDE];
+            bytes[0x80..0x84].copy_from_slice(code);
+            bytes[0x10f..=0x110].copy_from_slice(&[w, h]);
+            bytes[0x11e..0x120].copy_from_slice(&kind.to_le_bytes());
+            ItemRow(bytes)
+        };
+        let kind = |code: &[u8; 4], parent: i16| {
+            let mut bytes = vec![0; ITEMTYPES_STRIDE];
+            bytes[..4].copy_from_slice(code);
+            bytes[4..6].copy_from_slice(&parent.to_le_bytes());
+            ItemTypeRow(bytes)
+        };
+        let types = vec![kind(b"none", 0), kind(b"weap", 0), kind(b"axe\0", 1), kind(b"misc", 0), kind(b"poti", 3), kind(b"rune", 3)];
+        ItemTables::synthetic(vec![item(b"hax ", 2, 3, 2), item(b"hp1 ", 1, 1, 4), item(b"r01 ", 1, 1, 5)], types, vec![])
+    }
+
+    fn unit(code: &[u8; 4], x: u8, y: u8) -> Record {
+        let mut r = super::tests::stored(code, 5, x);
+        r.item.stored.as_mut().unwrap().y = y;
+        r.item.format_high = true;
+        r.item.format = 2;
+        r
+    }
+
+    fn layout() -> TabLayout {
+        TabLayout::new(vec![
+            CustomTab::new("Weapons", 4, 3, ItemFilter::parse("weap", "").unwrap()).unwrap(),
+            CustomTab::new("Odds", 16, 16, ItemFilter::parse("", "rune").unwrap()).unwrap(),
+        ])
+        .unwrap()
+    }
+
+    fn slot(tab: u8, x: u8, y: u8) -> CustomSlot {
+        CustomSlot { tab, x, y }
+    }
+
+    fn cells(layout: &TabLayout, stash: &ExtendedStash, tab: u8) -> Vec<(u8, u8)> {
+        layout.items(stash, tab).unwrap().iter().map(|r| position(r).unwrap()).collect()
+    }
+
+    fn withdraw_only(stash: &ExtendedStash, tab: usize, tables: &TxtSaveTables) -> ExtendedStash {
+        let bytes = stash.encode(tables).unwrap();
+        let mut out = Vec::new();
+        let mut grid = 0;
+        for part in ExtendedStash::sections(&bytes).unwrap() {
+            let mut section = D2rStash::decode(part).unwrap();
+            if section.header.kind == TAB_KIND_EXTENDED_GRID {
+                section.header.withdraw_only = u32::from(grid == tab);
+                grid += 1;
+            }
+            out.extend(section.encode());
+        }
+        ExtendedStash::parse(&out, tables).unwrap()
+    }
+
+    #[test]
+    fn named_tab_config_is_validated() {
+        let open = ItemFilter::default;
+        assert!(CustomTab::new("", 4, 4, open()).is_err());
+        assert!(CustomTab::new("a\tb", 4, 4, open()).is_err());
+        assert!(CustomTab::new("Wide", 17, 4, open()).is_err());
+        assert!(CustomTab::new("Flat", 4, 0, open()).is_err());
+        assert!(ItemFilter::parse("toolong", "").is_err());
+        assert!(ItemFilter::parse("rune,,gem", "").is_ok_and(|f| f.allow() == [*b"rune", *b"gem "]));
+        let a = CustomTab::new("Gems", 4, 4, open()).unwrap();
+        let b = CustomTab::new("gems", 5, 5, open()).unwrap();
+        assert!(TabLayout::new(vec![a, b]).is_err());
+        let layout = layout();
+        assert_eq!((layout.find("odds"), layout.find("none")), (Some(1), None));
+        assert_eq!(layout.tab(0).map(CustomTab::size), Some((4, 3)));
+        assert!(TabLayout::default().is_empty());
+    }
+
+    #[test]
+    fn named_tab_filter_follows_the_type_hierarchy() {
+        let tables = item_tables();
+        let (hax, hp1, r01) = (0, 1, 2);
+        let layout = layout();
+        assert!(layout.permits(&tables, 0, hax).unwrap());
+        assert!(!layout.permits(&tables, 0, hp1).unwrap() && !layout.permits(&tables, 0, r01).unwrap());
+        assert!(layout.permits(&tables, 1, hax).unwrap() && layout.permits(&tables, 1, hp1).unwrap());
+        assert!(!layout.permits(&tables, 1, r01).unwrap());
+        assert!(!layout.permits(&tables, 9, hax).unwrap());
+        assert!(ItemFilter::default().is_open());
+        for unknown in ["none", "gem"] {
+            let filter = ItemFilter::parse(unknown, "").unwrap();
+            assert!(filter.permits_class(&tables, hax).is_err());
+        }
+    }
+
+    #[test]
+    fn named_tab_add_take_and_move_are_filtered_and_staged() {
+        let tables = item_tables();
+        let layout = layout();
+        let mut stash = layout.empty_stash(1, 0);
+        assert_eq!(layout.add(&tables, &mut stash, 0, Some((0, 0)), unit(b"hax ", 9, 9)).unwrap(), Some((0, 0)));
+        let before = stash.clone();
+        assert_eq!(layout.add(&tables, &mut stash, 0, None, unit(b"hp1 ", 0, 0)).unwrap(), None);
+        assert_eq!(layout.add(&tables, &mut stash, 0, Some((1, 1)), unit(b"hax ", 0, 0)).unwrap(), None);
+        assert_eq!(layout.add(&tables, &mut stash, 0, Some((3, 0)), unit(b"hax ", 0, 0)).unwrap(), None);
+        assert_eq!(layout.add(&tables, &mut stash, 7, None, unit(b"hax ", 0, 0)).unwrap(), None);
+        let mut stacked = unit(b"hp1 ", 0, 0);
+        set_stack_count(&mut stacked.item, Some(3)).unwrap();
+        assert_eq!(layout.add(&tables, &mut stash, 1, None, stacked).unwrap(), None);
+        assert_eq!(stash, before);
+        assert_eq!(layout.add(&tables, &mut stash, 0, None, unit(b"hax ", 0, 0)).unwrap(), Some((2, 0)));
+        assert_eq!(layout.add(&tables, &mut stash, 0, None, unit(b"hax ", 0, 0)).unwrap(), None);
+        assert_eq!(cells(&layout, &stash, 0), [(0, 0), (2, 0)]);
+        assert_eq!(layout.add(&tables, &mut stash, 1, None, unit(b"r01 ", 0, 0)).unwrap(), None);
+        assert_eq!(layout.add(&tables, &mut stash, 1, Some((15, 15)), unit(b"hp1 ", 0, 0)).unwrap(), Some((15, 15)));
+
+        let before = stash.clone();
+        assert!(!layout.move_item(&tables, &mut stash, slot(1, 15, 15), slot(0, 0, 1)).unwrap());
+        assert!(!layout.move_item(&tables, &mut stash, slot(0, 0, 0), slot(0, 2, 0)).unwrap());
+        assert!(!layout.move_item(&tables, &mut stash, slot(0, 0, 0), slot(0, 0, 0)).unwrap());
+        assert!(!layout.move_item(&tables, &mut stash, slot(0, 1, 1), slot(1, 0, 0)).unwrap());
+        assert!(!layout.move_item(&tables, &mut stash, slot(0, 0, 0), slot(5, 0, 0)).unwrap());
+        assert_eq!(stash, before);
+        // The moving item may overlap its own old cells, and may cross to a tab whose filter admits it.
+        assert!(!layout.move_item(&tables, &mut stash, slot(0, 2, 0), slot(0, 3, 0)).unwrap());
+        assert!(!layout.move_item(&tables, &mut stash, slot(0, 0, 0), slot(0, 1, 0)).unwrap());
+        assert!(layout.move_item(&tables, &mut stash, slot(0, 2, 0), slot(1, 4, 4)).unwrap());
+        assert!(layout.move_item(&tables, &mut stash, slot(0, 0, 0), slot(0, 1, 0)).unwrap());
+        assert_eq!(cells(&layout, &stash, 0), [(1, 0)]);
+        assert_eq!(cells(&layout, &stash, 1), [(15, 15), (4, 4)]);
+        assert!(layout.take(&mut stash, slot(1, 0, 0)).unwrap().is_none());
+        let taken = layout.take(&mut stash, slot(1, 15, 15)).unwrap().unwrap();
+        assert_eq!(item_code(&taken.item).unwrap(), *b"hp1 ");
+        assert_eq!(cells(&layout, &stash, 1), [(4, 4)]);
+    }
+
+    #[test]
+    fn named_tab_withdraw_only_rejects_deposits_but_allows_removal() {
+        let (tables, saves, layout) = (item_tables(), save_tables(), layout());
+        let mut stash = layout.empty_stash(1, 0);
+        assert!(layout.add(&tables, &mut stash, 0, None, unit(b"hax ", 0, 0)).unwrap().is_some());
+        let mut stash = withdraw_only(&stash, 0, &saves);
+        assert_eq!(layout.add(&tables, &mut stash, 0, None, unit(b"hax ", 0, 0)).unwrap(), None);
+        assert_eq!(layout.add(&tables, &mut stash, 1, None, unit(b"hp1 ", 0, 0)).unwrap(), Some((0, 0)));
+        assert!(!layout.move_item(&tables, &mut stash, slot(1, 0, 0), slot(0, 2, 0)).unwrap());
+        assert!(layout.move_item(&tables, &mut stash, slot(0, 0, 0), slot(1, 8, 8)).unwrap());
+        assert!(layout.items(&stash, 0).unwrap().is_empty());
+    }
+
+    #[test]
+    fn named_tab_stash_round_trips_through_the_extended_codec() {
+        let (tables, saves, layout) = (item_tables(), save_tables(), layout());
+        let mut stash = layout.empty_stash(2, 1);
+        let mut rune = unit(b"r01 ", 0, 0);
+        set_stack_count(&mut rune.item, Some(42)).unwrap();
+        for section in &mut stash.sections {
+            if let ExtendedSection::Advanced(tab) = section {
+                tab.items.push(rune.clone());
+            }
+        }
+        let others = |stash: &ExtendedStash| {
+            stash.sections.iter().filter(|s| !matches!(s, ExtendedSection::ExtendedGrid(_))).cloned().collect::<Vec<_>>()
+        };
+        let untouched = others(&stash);
+        assert!(layout.add(&tables, &mut stash, 0, None, unit(b"hax ", 0, 0)).unwrap().is_some());
+        assert!(layout.add(&tables, &mut stash, 1, Some((15, 15)), unit(b"hp1 ", 0, 0)).unwrap().is_some());
+        assert!(layout.add(&tables, &mut stash, 1, Some((0, 0)), unit(b"hax ", 0, 0)).unwrap().is_some());
+        layout.validate(&tables, &stash).unwrap();
+        let bytes = stash.encode(&saves).unwrap();
+        let parsed = ExtendedStash::parse(&bytes, &saves).unwrap();
+        assert_eq!(parsed, stash);
+        layout.validate(&tables, &parsed).unwrap();
+        assert_eq!(parsed.encode(&saves).unwrap(), bytes);
+        // Vanilla, stackable and Chronicle sections are untouched by the named-tab operations.
+        assert_eq!(others(&parsed), untouched);
+        assert!(matches!(parsed.sections.last(), Some(ExtendedSection::Chronicle(_))));
+        assert_eq!(layout.items(&parsed, 1).map(<[Record]>::len), Some(2));
+
+        let mut grown = parsed.clone();
+        let more = CustomTab::new("More", 6, 6, ItemFilter::default()).unwrap();
+        let wider = TabLayout::new(layout.tabs().iter().cloned().chain([more]).collect()).unwrap();
+        assert!(wider.validate(&tables, &grown).is_err());
+        wider.ensure(&mut grown);
+        wider.validate(&tables, &grown).unwrap();
+        assert!(matches!(grown.sections.last(), Some(ExtendedSection::Chronicle(_))));
+        assert_eq!(ExtendedStash::parse(&grown.encode(&saves).unwrap(), &saves).unwrap(), grown);
+        assert!(layout.validate(&tables, &grown).is_err());
+    }
+
+    #[test]
+    fn named_tab_validation_rejects_stored_violations() {
+        let (tables, layout) = (item_tables(), layout());
+        let fresh = || layout.empty_stash(1, 0);
+        let put = |tab: usize, records: Vec<Record>, gold: u32| {
+            let mut stash = fresh();
+            let mut grids = stash.sections.iter_mut().filter_map(ExtendedSection::tab_mut).filter(|t| t.kind() == TAB_KIND_EXTENDED_GRID);
+            let target = grids.nth(tab).unwrap();
+            target.items = records;
+            target.gold = gold;
+            stash
+        };
+        assert!(layout.validate(&tables, &put(0, vec![unit(b"hp1 ", 0, 0)], 0)).is_err());
+        assert!(layout.validate(&tables, &put(0, vec![unit(b"hax ", 3, 0)], 0)).is_err());
+        assert!(layout.validate(&tables, &put(1, vec![unit(b"hp1 ", 2, 2), unit(b"hp1 ", 2, 2)], 0)).is_err());
+        assert!(layout.validate(&tables, &put(1, vec![], GOLD_LIMIT + 1)).is_err());
+        layout.validate(&tables, &put(1, vec![unit(b"hp1 ", 15, 15)], 5)).unwrap();
+        layout.validate(&tables, &fresh()).unwrap();
+    }
+
+    #[test]
+    fn vanilla_grids_stay_ten_wide_without_named_tabs() {
+        assert!(!Grid::default().reserve((0, 0), (1, 1), (11, 10)));
+        assert!(!Grid::default().reserve((0, 0), (1, 1), (16, 16)));
+        let mut wide = Grid::wide();
+        assert!(wide.reserve((10, 10), (6, 6), (16, 16)));
+        assert!(!wide.reserve((15, 15), (1, 1), (16, 16)));
+        let empty = TabLayout::default();
+        let mut stash = ExtendedStash::empty(5, 0, 0);
+        let before = stash.clone();
+        empty.ensure(&mut stash);
+        assert_eq!(stash, before);
+        empty.validate(&item_tables(), &stash).unwrap();
+        assert_eq!(empty.empty_stash(5, 0).extended_grid_tabs().count(), 0);
     }
 }
