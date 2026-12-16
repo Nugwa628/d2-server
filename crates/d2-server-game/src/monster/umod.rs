@@ -11,7 +11,7 @@ const MONUMOD_STRIDE: usize = 0x20;
 const DIFFICULTY_STRIDE: usize = 0x58;
 /// Champion damage bonus offset.
 const CHAMPION_DAMAGE_BONUS: usize = 0x34;
-/// Monster corpse explosion damage percentage offset.
+/// `MonsterCEDamagePercent`, not D2R's Fire Enchanted column; the classic 1.13c explosion skips it.
 const CE_DAMAGE_PERCENT: usize = 0x3C;
 /// Modifier constant offset.
 const UMOD_CONSTANTS: usize = 0x1C;
@@ -809,7 +809,16 @@ impl State {
 /// Apply the corpse explosion percentage to maximum life, then the difficulty adjustment and 60
 /// percent minimum. Preserve integer operation order in all three arithmetic branches.
 pub(crate) fn corpse_explode_range(max_hp: i32, ce_percent: i32, difficulty: u8) -> (i32, i32) {
-    let mut n = apply_percent(max_hp, ce_percent, 100);
+    fraction_range(apply_percent(max_hp, ce_percent, 100), difficulty)
+}
+
+/// Classic 1.13c Fire Enchanted explosion: the 3/4, 2/3 or 1/8 fraction of maximum life, never also the table percent.
+pub(crate) fn fire_enchanted_range(max_hp: i32, difficulty: u8) -> (i32, i32) {
+    fraction_range(max_hp, difficulty)
+}
+
+/// The difficulty fraction (3/4, 2/3, 1/8) and the 60 percent minimum of one explosion maximum.
+fn fraction_range(mut n: i32, difficulty: u8) -> (i32, i32) {
     match difficulty {
         0 => n = n.wrapping_sub(n / 4),
         1 => n = n.wrapping_add(n / -3),
@@ -827,7 +836,15 @@ pub(crate) fn corpse_explode_range(max_hp: i32, ce_percent: i32, difficulty: u8)
 /// Roll once in [`corpse_explode_range`] and shift by six. Physical and fire damage share the
 /// result.
 pub(crate) fn corpse_explode_damage(seed: &mut crate::seed::Seed, max_hp: i32, ce_percent: i32, difficulty: u8) -> i32 {
-    let (n, min) = corpse_explode_range(max_hp, ce_percent, difficulty);
+    roll_explosion(seed, corpse_explode_range(max_hp, ce_percent, difficulty))
+}
+
+/// [`corpse_explode_damage`] for the classic 1.13c rules, from [`fire_enchanted_range`].
+pub(crate) fn fire_enchanted_damage(seed: &mut crate::seed::Seed, max_hp: i32, difficulty: u8) -> i32 {
+    roll_explosion(seed, fire_enchanted_range(max_hp, difficulty))
+}
+
+fn roll_explosion(seed: &mut crate::seed::Seed, (n, min): (i32, i32)) -> i32 {
     let roll = seed.draw_below(n.wrapping_sub(min)) as i32;
     roll.wrapping_add(min) << 6
 }
@@ -1068,8 +1085,12 @@ impl Ctx<'_> {
         let rules = self.st.class_rules(unit);
         let (difficulty, multiplayer) = (rules.difficulty, rules.multiplayer);
         let scaled = crate::monster::live::level_scaled(rules, multiplayer, self.u(unit).stat(ustat::LEVEL), 1);
-        let Some(percent) = self.st.combat.rules.as_ref().and_then(|r| r.monskill.umod.ce_damage_percent) else { return };
-        let value = corpse_explode_damage(&mut self.um(unit).seed, scaled.max_hp, percent[usize::from(difficulty.min(2))], difficulty);
+        let value = if self.st.rules.uses_classic_113c_rules() {
+            fire_enchanted_damage(&mut self.um(unit).seed, scaled.max_hp, difficulty)
+        } else {
+            let Some(percent) = self.st.combat.rules.as_ref().and_then(|r| r.monskill.umod.ce_damage_percent) else { return };
+            corpse_explode_damage(&mut self.um(unit).seed, scaled.max_hp, percent[usize::from(difficulty.min(2))], difficulty)
+        };
         let damage = Damage { phys: value, fire: value, ..Damage::default() };
         self.missile_area_damage(guid, at, i32::from(difficulty) + 4, &damage, 0x581);
     }
