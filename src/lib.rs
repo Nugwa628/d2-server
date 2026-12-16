@@ -7,4 +7,5 @@ mod shared_stash;
 pub mod control;
 mod debug_commands;
 pub mod realm;
+pub mod runtime_profile;
 pub mod tcpip;

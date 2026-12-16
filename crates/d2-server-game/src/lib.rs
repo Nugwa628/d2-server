@@ -1,6 +1,7 @@
 #![deny(unsafe_code)]
 
 pub use d2_server_drlg::*;
+pub use d2_tables::DataProfile;
 
 pub mod accepted_frame;
 pub mod act_environment;
@@ -23,6 +24,7 @@ mod player_classes;
 pub mod quest;
 pub mod room_object;
 pub mod room_visibility;
+pub mod rules;
 pub mod save_transfer;
 pub mod serve;
 pub mod session;
@@ -30,6 +32,8 @@ pub mod stall_profile;
 pub mod tick;
 pub mod transport;
 pub mod world;
+
+pub use rules::{GameRules, RuntimeProfile};
 
 #[cfg(test)]
 #[path = "character/series_route_tests.rs"]

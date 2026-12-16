@@ -1,5 +1,7 @@
 #![deny(unsafe_code)]
 
+pub use d2_tables::DataProfile;
+
 pub mod archives;
 pub mod data_source;
 pub mod data_tables;

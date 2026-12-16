@@ -334,6 +334,7 @@ dependencies = [
  "d2-gs",
  "d2-mod",
  "d2-mpq",
+ "d2-tables",
  "serde",
  "serde_json",
  "sha1",

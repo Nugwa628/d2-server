@@ -9,13 +9,16 @@ use std::{
     net::{SocketAddr, TcpListener},
     num::NonZeroU16,
     ops::Range,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::ExitCode,
     time::Duration,
 };
 
 use d2_server::{
+    RuntimeProfile,
     data_source::{self, DataKind, DataRoot},
+    mods::ServerMods,
+    runtime_profile::{ProfileOverrides, extract_profile_flags, read_mod_declarations, resolve_runtime_profile},
     multi_peer,
     transport::{Compression, Connection},
 };
@@ -124,6 +127,11 @@ raw .txt tables. Maps, strings and animations come from the base data.
 --mods-dir PATH loads modular mod packages (<mod>/mod.toml with keyed table patches, wasmi Wasm
 plugins, and native Rust plugins) across all data layouts including --d2r. Pass --no-mods to
 disable modular mod loading even when --mods-dir is supplied.
+--data-profile legacy-114d|d2r34-vanilla|d2r34-extended and --game-rules legacy-114d|d2r34|classic-113c
+select the data profile and game rules for the process. Precedence: these flags, then the
+data_profile and game_rules of the enabled --mods-dir mods (two mods that disagree are an error),
+then --d2r (d2r34-vanilla with d2r34), else legacy-114d. Rules not named follow the data profile.
+A D2R data profile without --d2r acts as --d2r on serve-tcpip, serve-control and serve-realm.
 On serve-tcpip and serve-control, --d2r selects native D2R tables and requires native negotiation.
 There it implies --data d2r and excludes --data legacy, --mod-dir, --config-dir, --d2r-unverified-build
 and --classic. Without --d2r the protocol stays 1.14d, even with --data d2r or a detected D2R path.
@@ -371,23 +379,64 @@ fn extract_mod_flags(
     Ok((mods_dir, no_mods, remaining))
 }
 
+/// Modes that take `--d2r`, so a resolved D2R profile reaches them as that switch.
+const NATIVE_FLAG_MODES: [&str; 5] =
+    ["serve-tcpip", "serve-control", "serve-realm", "create-realm-character", "inspect-realm-character"];
+
+/// Resolves the startup profile and bridges it to the `--d2r` switch the host parsers still read.
+fn apply_runtime_profile(
+    overrides: ProfileOverrides,
+    mods_dir: Option<&Path>,
+    active_mods: Option<&ServerMods>,
+    remaining: &mut Vec<OsString>,
+) -> Result<RuntimeProfile, String> {
+    let enabled_ids: Vec<String> = active_mods
+        .map(|mods| mods.with_manager(|manager| manager.enabled_mods().iter().map(|id| id.as_str().to_owned()).collect()))
+        .unwrap_or_default();
+    let declarations = match mods_dir {
+        Some(dir) if !enabled_ids.is_empty() => read_mod_declarations(dir, &enabled_ids)?,
+        _ => Vec::new(),
+    };
+    let d2r_flag = remaining.iter().any(|arg| arg == "--d2r");
+    let profile = resolve_runtime_profile(overrides, &declarations, d2r_flag)?;
+    let mode = remaining.first().and_then(|mode| mode.to_str()).map(str::to_owned);
+    if profile.uses_d2r_data() && !d2r_flag && mode.as_deref().is_some_and(|mode| NATIVE_FLAG_MODES.contains(&mode)) {
+        remaining.insert(1, "--d2r".into());
+    }
+    if mode.as_deref().is_some_and(|mode| mode.starts_with("serve-")) {
+        eprintln!("d2-server: runtime profile {profile}");
+    }
+    Ok(profile)
+}
+
 fn main() -> ExitCode {
     let raw_args: Vec<OsString> = env::args_os().skip(1).collect();
     let is_control = raw_args.first().is_some_and(|mode| mode == "serve-control");
-    let (mods_dir, no_mods, remaining) = match extract_mod_flags(raw_args.into_iter()) {
+    let (overrides, raw_args) = match extract_profile_flags(raw_args.into_iter()) {
         Ok(parsed) => parsed,
         Err(error) => {
             eprintln!("{error}");
             return if is_control { ExitCode::from(2) } else { ExitCode::FAILURE };
         }
     };
-    let _active_mods = match d2_server::mods::init_server_mods(mods_dir.as_deref(), no_mods, None) {
+    let (mods_dir, no_mods, mut remaining) = match extract_mod_flags(raw_args.into_iter()) {
+        Ok(parsed) => parsed,
+        Err(error) => {
+            eprintln!("{error}");
+            return if is_control { ExitCode::from(2) } else { ExitCode::FAILURE };
+        }
+    };
+    let active_mods = match d2_server::mods::init_server_mods(mods_dir.as_deref(), no_mods, None) {
         Ok(guard) => guard,
         Err(error) => {
             eprintln!("{error}");
             return ExitCode::FAILURE;
         }
     };
+    if let Err(error) = apply_runtime_profile(overrides, mods_dir.as_deref(), active_mods.as_ref(), &mut remaining) {
+        eprintln!("{error}");
+        return if is_control { ExitCode::from(2) } else { ExitCode::FAILURE };
+    }
     if remaining.first().is_some_and(|mode| mode == "serve-control") {
         return serve_control(remaining.into_iter().skip(1));
     }
@@ -1751,6 +1800,7 @@ fn parse_realm_options(
 mod tests {
     mod d2r_native_cli_tests;
     mod latch_sound_cli_tests;
+    mod runtime_profile_cli_tests;
     use super::serve_application;
     use std::ffi::OsString;
 
