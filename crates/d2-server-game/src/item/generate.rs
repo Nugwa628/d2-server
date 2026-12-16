@@ -490,7 +490,7 @@ fn apply_quality_and_affixes_forced(tables: &ItemTables, item: &mut Item, ctx: &
         }
         quality::UNIQUE => {
             item.file_index = -1;
-            if !affix::roll_unique(tables, item, &ctx, units.unique_spawn()) {
+            if !apply_always_unique(tables, item, &ctx) && !affix::roll_unique(tables, item, &ctx, units.unique_spawn()) {
                 scale_durability(tables, item, 3);
                 fallback_chain(tables, item, &mut ctx, forced, &mut seed, &[quality::RARE, quality::MAGIC, quality::SUPERIOR, quality::NORMAL], units);
             }
@@ -536,6 +536,26 @@ fn apply_quality_and_affixes_forced(tables: &ItemTables, item: &mut Item, ctx: &
     if item.version >= 100 && group != 0 && matches!(item.quality, 1 | 2 | 3 | 4 | 6 | 8 | 9) {
         affix::roll_auto_prefix(tables, item, group);
     }
+    true
+}
+
+/// Classic 1.13c: a miscellaneous base with the always-unique flag takes the unique row of its code
+/// whatever the spawn filters say. Without such a row it returns false and the ordinary roll runs.
+fn apply_always_unique(tables: &ItemTables, item: &mut Item, ctx: &GenContext) -> bool {
+    if !tables.runtime_profile().uses_classic_113c_rules() || !tables.is_a(item.class_id, item_type::MISCELLANEOUS) {
+        return false;
+    }
+    let Some(code) = tables.item(item.class_id).filter(|row| row.unique()).map(|row| row.code()) else { return false };
+    let matches = |index: usize| {
+        tables.uniques.get(index).is_some_and(|unique| {
+            unique.code == code && (item.version >= 100 || super::tables::u16_at(&unique.row, 0x24) < 100)
+        })
+    };
+    let requested = usize::try_from(ctx.file_index.wrapping_sub(1)).ok().filter(|&index| ctx.file_index > 0 && matches(index));
+    let Some(index) = requested.or_else(|| (0..tables.uniques.len()).find(|&index| matches(index))) else { return false };
+    item.file_index = index as i32;
+    item.flags &= !flag::IDENTIFIED;
+    affix::apply_affix_stats(tables, item, 3, None);
     true
 }
 
@@ -772,4 +792,93 @@ pub(crate) fn despawn_frame(tables: &ItemTables, item: &Item, frame: u32) -> u32
         return frame.wrapping_add(30000);
     }
     frame.wrapping_add(15000)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::RuntimeProfile;
+    use crate::item::tables::{ITEMS_STRIDE, ITEMTYPES_STRIDE, ItemRatio, ItemRow, ItemTypeRow, NamedItem, UNIQUEITEMS_STRIDE};
+
+    const STATUE: u32 = 0x2030_3061;
+    const ORPHAN: u32 = 0x2030_3062;
+
+    struct Units(u32);
+
+    impl ItemUnits for Units {
+        fn create_item_unit(&mut self) -> (u32, Seed, Seed) {
+            self.0 += 1;
+            (self.0, Seed::from_words(0x1234_5678 ^ self.0, 0x9ABC_DEF0), Seed::from_words(0x2468_ACE0 ^ self.0, 0x1357_9BDF))
+        }
+    }
+
+    /// Two always-unique miscellaneous bases; only the first has a unique row, and that row is not spawnable.
+    fn tables(profile: RuntimeProfile) -> ItemTables {
+        let mut types = vec![ItemTypeRow(vec![0; ITEMTYPES_STRIDE]); 80];
+        for row in &mut types {
+            row.0[0x21] = 0xFF;
+        }
+        types[60].0[4..6].copy_from_slice(&(item_type::MISCELLANEOUS as i16).to_le_bytes());
+        let items = [STATUE, ORPHAN]
+            .into_iter()
+            .map(|code| {
+                let mut row = ItemRow(vec![0; ITEMS_STRIDE]);
+                row.0[0x80..0x84].copy_from_slice(&code.to_le_bytes());
+                row.0[0x11E..0x120].copy_from_slice(&60i16.to_le_bytes());
+                row.0[0x129] = 1;
+                row
+            })
+            .collect();
+        let ratio = ItemRatio { unique: [1, 1, 1], rare: [1, 1, 1], set: [1, 1, 1], magic: [1, 1, 1], hi_quality: [1, 1], normal: [1, 1], ..ItemRatio::default() };
+        let ratios = (0..4u8).map(|k| ItemRatio { uber: k & 1, class_specific: k >> 1, ..ratio }).collect();
+        let mut tables = ItemTables::synthetic(items, types, ratios);
+        tables.uniques.push(NamedItem { name: b"Statue".to_vec(), code: STATUE, row: vec![0; UNIQUEITEMS_STRIDE] });
+        tables.set_runtime_profile(profile);
+        tables
+    }
+
+    fn context(class_id: i32, quality: i32) -> GenContext {
+        GenContext {
+            class_id,
+            quality,
+            file_index: 0,
+            flags: 0,
+            item_level: 1,
+            pos: (0, 0),
+            item_format: 2,
+            expansion: true,
+            difficulty: 0,
+            closed_non_ladder: false,
+            source_class: None,
+            source_is_player: true,
+        }
+    }
+
+    #[test]
+    fn classic_always_unique_base_takes_its_unique_row() {
+        let t = tables(RuntimeProfile::d2r34_classic_113c());
+        for requested in [quality::INVALID, quality::UNIQUE] {
+            let item = create_item_instance(&t, &mut Units(0), &context(0, requested)).expect("item");
+            assert_eq!((item.quality, item.file_index), (quality::UNIQUE, 0), "requested quality {requested}");
+            assert_eq!(item.flags & flag::IDENTIFIED, 0);
+        }
+    }
+
+    #[test]
+    fn always_unique_base_without_a_unique_row_stays_unique_and_never_panics() {
+        for profile in [RuntimeProfile::d2r34_classic_113c(), RuntimeProfile::d2r34_vanilla(), RuntimeProfile::legacy_114d()] {
+            let t = tables(profile);
+            for requested in [quality::INVALID, quality::UNIQUE, quality::NORMAL] {
+                let item = create_item_instance(&t, &mut Units(0), &context(1, requested)).expect("item");
+                assert_eq!((item.quality, item.file_index), (quality::UNIQUE, -1), "requested quality {requested}");
+            }
+        }
+    }
+
+    #[test]
+    fn other_profiles_keep_the_spawn_filters_for_always_unique_bases() {
+        let t = tables(RuntimeProfile::legacy_114d());
+        let item = create_item_instance(&t, &mut Units(0), &context(0, quality::UNIQUE)).expect("item");
+        assert_eq!((item.quality, item.file_index), (quality::UNIQUE, -1), "the unspawnable row is not picked");
+    }
 }

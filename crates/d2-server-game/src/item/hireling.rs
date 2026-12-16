@@ -17,7 +17,7 @@ use super::pickup::{Inventory, Status, UPDATE_EQUIPPED, Update};
 use super::serialize::action;
 use super::statlist::{UnitRef, unit_type};
 use super::stats::monster_item_stats;
-use super::tables::ItemTables;
+use super::tables::{ItemTables, item_type};
 use d2_gs::d2gs_messages::{ServerMessage, s2c};
 use d2_items::item_codec::Item as SavedItem;
 
@@ -83,10 +83,46 @@ pub(crate) struct MercEquipOutcome {
     pub(crate) fed_potion: Option<Item>,
 }
 
+/// Weapon and shield item types per hire class (`WType1`, `WType2`, -1 = none) in the classic 1.13c rules.
+const CLASSIC_WTYPES: [(i32, [i32; 2]); 4] = [
+    (merc_class::ROGUE, [mtype::BOW, -1]),
+    (merc_class::DESERT, [mtype::POLEARM, mtype::SPEAR]),
+    (merc_class::IRON_WOLF, [mtype::SWORD, mtype::SHIELD]),
+    (merc_class::BARB_SWORD, [mtype::SWORD, -1]),
+];
+
+/// The weapon and shield item types of a classic 1.13c hire class; `None` for any other monster class.
+pub(crate) fn classic_wtypes(class_id: i32) -> Option<[i32; 2]> {
+    CLASSIC_WTYPES.iter().find(|(class, _)| *class == class_id).map(|(_, types)| *types)
+}
+
+/// Weapons and shields need one of the class's types; armor, helms and everything else are not limited.
+pub(crate) fn classic_may_wear(wtypes: [i32; 2], is_a: impl Fn(i32) -> bool) -> bool {
+    if !is_a(item_type::WEAPON) && !is_a(item_type::ANY_SHIELD) {
+        return true;
+    }
+    wtypes.iter().any(|&ty| ty >= 0 && is_a(ty))
+}
+
+/// The classic 1.13c rule: the hire class's weapon and shield types, no class items, and no weapon
+/// or shield for a monster class without a hireling row.
+fn classic_merc_can_equip(tables: &ItemTables, class_id: i32, item_class: i32) -> bool {
+    let Some(row) = tables.item(item_class) else { return false };
+    if tables.restricted_class(row.item_type()).is_some() {
+        return false;
+    }
+    let is_a = |ty: i32| tables.is_a(item_class, ty);
+    classic_may_wear(classic_wtypes(class_id).unwrap_or([-1, -1]), is_a)
+}
+
 /// All hirelings accept armor and helms. Rogues use bows, desert guards spears or polearms and Iron
 /// Wolves shields or one-handed swords. Act V barbarians accept primal helms and either one-handed
-/// axes (0x230) or swords (0x231).
+/// axes (0x230) or swords (0x231). The classic 1.13c rules use the hireling table's weapon types
+/// and refuse class items.
 pub(crate) fn merc_can_equip_type(tables: &ItemTables, class_id: i32, item: &Item) -> bool {
+    if tables.runtime_profile().uses_classic_113c_rules() {
+        return classic_merc_can_equip(tables, class_id, item.class_id);
+    }
     let is_a = |ty: i32| tables.is_a(item.class_id, ty);
     let two_handed = tables.item(item.class_id).is_some_and(|r| r.two_handed());
     let armor_or_helm = is_a(mtype::ARMOR) || is_a(mtype::HELM);
