@@ -2417,7 +2417,7 @@ impl Ctx<'_> {
 
     fn mon_has_state_flag(&self, unit: UnitId, bit: u32) -> bool {
         let u = self.u(unit);
-        (0..0x100).any(|s| u.states.get(s) && self.st.rules.states.flag(s, bit))
+        (0..self.st.rules.states.flags.len() as u32).any(|s| u.states.get(s) && self.st.rules.states.flag(s, bit))
     }
 
     /// Start 1 initializes the attack frame from the frame bonus and checks state flag 0x26.

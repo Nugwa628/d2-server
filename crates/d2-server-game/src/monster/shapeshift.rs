@@ -135,7 +135,7 @@ impl Ctx<'_> {
     /// Check the requested flag across active states.
     pub(crate) fn any_state_flag(&self, unit: UnitId, bit: u32) -> bool {
         let rules = &self.st.rules.states;
-        (0..0x100).any(|s| rules.valid(s) && rules.flag(s, bit) && self.u(unit).state(s))
+        (0..rules.flags.len() as u32).any(|s| rules.flag(s, bit) && self.u(unit).state(s))
     }
 
     /// Restriction 0 requires no restricting state. Value 1 always passes. Value 2 requires a

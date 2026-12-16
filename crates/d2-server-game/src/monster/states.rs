@@ -15,8 +15,10 @@ pub(crate) const DIFFICULTYLEVELS_MEMBER: &str = r"data\global\excel\difficultyl
 pub(crate) const STATES_STRIDE: usize = 0x3C;
 const DIFFICULTYLEVELS_STRIDE: usize = 0x58;
 const ITEMSTATCOST_STRIDE: usize = 0x144;
-/// Eight words hold up to 256 states.
-const WORDS: usize = 8;
+/// Sixteen words hold up to 512 states.
+const WORDS: usize = 16;
+/// The 0xA7-0xAA wire carries `u8` state ids and ends a 0xAA list with 0xFF.
+const WIRE_STATE_LIMIT: u32 = 0xFF;
 pub(crate) type StateMask = [u32; WORDS];
 /// Number of indexed state flags.
 const FLAG_BITS: u32 = 44;
@@ -68,8 +70,8 @@ impl StateRules {
             .chunks_exact(STATES_STRIDE)
             .map(|row| row[0x10..0x16].iter().rev().fold(0u64, |acc, &b| acc << 8 | u64::from(b)))
             .collect();
-        if flags.len() >= WORDS * 32 {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "states.bin holds 0x100 or more states"));
+        if flags.len() > WORDS * 32 {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "states.bin holds more than 512 states"));
         }
         let (_, rows) = table_records(itemstatcost, "itemstatcost.bin", ITEMSTATCOST_STRIDE)?;
         let stats = rows
@@ -423,6 +425,11 @@ fn encode(message: &StateMessage, rules: &StateRules) -> Vec<u8> {
         .encode()
 }
 
+/// The wire id of `state`, or `None` for states the `u8` opcodes cannot name.
+fn wire_state(state: u32) -> Option<u8> {
+    (state < WIRE_STATE_LIMIT).then_some(state as u8)
+}
+
 /// Send changed states in ID order, skipping hidden states. Use 0xA8 with stats, 0xA7 without
 /// stats and 0xA9 for removal.
 pub(crate) fn delta_packets(unit_type: u8, guid: u32, states: &UnitStates, rules: &StateRules) -> Vec<Vec<u8>> {
@@ -436,7 +443,8 @@ pub(crate) fn delta_packets(unit_type: u8, guid: u32, states: &UnitStates, rules
             if !rules.valid(state) || rules.flag(state, flag::NOSEND) {
                 continue;
             }
-            let (unit_id, state_id) = (guid, state as u8);
+            let Some(state_id) = wire_state(state) else { continue };
+            let unit_id = guid;
             let message = if !states.get(state) {
                 StateMessage::Off { unit_type, unit_id, state: state_id }
             } else {
@@ -465,6 +473,7 @@ pub(crate) fn list_packet(unit_type: u8, guid: u32, states: &UnitStates, rules: 
             if !rules.valid(state) || rules.flag(state, flag::NOSEND) {
                 continue;
             }
+            let Some(state_id) = wire_state(state) else { continue };
             if position.div_ceil(8) + 7 >= 0xDB {
                 // Only the inner loop stops. Continue with the next word.
                 continue 'words;
@@ -472,7 +481,7 @@ pub(crate) fn list_packet(unit_type: u8, guid: u32, states: &UnitStates, rules: 
             let stats = states.by_state(state).map(|i| &states.lists[i]).filter(|l| !l.stats.is_empty()).map(|list| wire_stats(rules, list));
             position +=
                 9 + stats.as_ref().map_or(0, |s| s.iter().map(|stat| stat_bits(stat, rules)).sum::<usize>() + id_bits(rules));
-            entries.push((state as u8, stats));
+            entries.push((state_id, stats));
         }
     }
     encode(&StateMessage::All { unit_type, unit_id: guid, states: entries }, rules)
@@ -686,6 +695,84 @@ mod tests {
         assert_eq!(list.stats, vec![(67 << 16, -5)]);
         s.attach(list);
         assert_eq!(s.stat(67), -5);
+    }
+
+    fn wide_rules(count: usize) -> StateRules {
+        StateRules { flags: vec![0; count], ..rules() }
+    }
+
+    fn tables(state_count: usize) -> (Vec<u8>, Vec<u8>) {
+        let mut bin = Vec::new();
+        bin.extend_from_slice(&(state_count as u32).to_le_bytes());
+        bin.resize(4 + state_count * STATES_STRIDE, 0);
+        let mut isc = Vec::new();
+        isc.extend_from_slice(&1u32.to_le_bytes());
+        isc.resize(4 + ITEMSTATCOST_STRIDE, 0);
+        (bin, isc)
+    }
+
+    #[test]
+    fn parse_accepts_314_states_and_rejects_past_capacity() {
+        let (bin, isc) = tables(314);
+        assert_eq!(StateRules::parse(&bin, &isc).unwrap().flags.len(), 314);
+        let (bin, isc) = tables(WORDS * 32);
+        assert_eq!(StateRules::parse(&bin, &isc).unwrap().flags.len(), WORDS * 32);
+        let (bin, isc) = tables(WORDS * 32 + 1);
+        assert!(StateRules::parse(&bin, &isc).is_err());
+    }
+
+    #[test]
+    fn states_above_255_set_get_filter_and_expire() {
+        let mut rules = wide_rules(314);
+        rules.flags[300] |= 1 << flag::MON_STAY_DEATH;
+        rules.flags[299] |= 1 << flag::MON_STAY_DEATH;
+        let mut s = UnitStates::default();
+        let mut list = StatList::new(2, 10, 0, 1);
+        list.state = 300;
+        s.attach(list);
+        s.set(&rules, 300, true);
+        s.set(&rules, 299, true);
+        s.set(&rules, 313, true);
+        s.set(&rules, 314, true);
+        assert!(s.get(300) && s.get(313) && !s.get(314));
+        assert_eq!(s.by_state(300), Some(0));
+        assert_eq!(s.active_mask()[300 / 32] >> (300 % 32) & 1, 1);
+        s.clear_changes();
+        s.filter_by_context(&rules, flag::MON_STAY_DEATH);
+        assert!(s.get(300) && s.get(299) && !s.get(313));
+        assert!(s.has_changes());
+        assert_eq!(s.take_expired(10).map(|l| l.state), Some(300));
+    }
+
+    #[test]
+    fn wire_packets_skip_states_the_u8_opcodes_cannot_name() {
+        let rules = wide_rules(314);
+        let mut s = UnitStates::default();
+        for state in [44, 254, 255, 256, 300] {
+            s.set(&rules, state, true);
+        }
+        let ids = |packets: &[Vec<u8>]| packets.iter().map(|p| *p.last().unwrap()).collect::<Vec<_>>();
+        let delta = delta_packets(1, 7, &s, &rules);
+        assert_eq!(delta, vec![vec![0xA7, 1, 7, 0, 0, 0, 44], vec![0xA7, 1, 7, 0, 0, 0, 254]]);
+        assert_eq!(ids(&delta), [44, 254]);
+        s.clear_changes();
+        for state in [255, 256, 300] {
+            s.set(&rules, state, false);
+        }
+        assert!(delta_packets(1, 7, &s, &rules).is_empty());
+        for state in [255, 256, 300] {
+            s.set(&rules, state, true);
+        }
+        let mut bits = Bits::new(8);
+        for state in [44, 254] {
+            bits.write(state, 8);
+            bits.write(0, 1);
+        }
+        bits.write(0xff, 8);
+        let body = bits.finish();
+        let mut expected = vec![0xAA, 1, 7, 0, 0, 0, (body.len() + 7) as u8];
+        expected.extend_from_slice(&body);
+        assert_eq!(list_packet(1, 7, &s, &rules), expected);
     }
 
     /// Flags above 31 include both legacy and native states.

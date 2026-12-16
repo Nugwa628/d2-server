@@ -77,7 +77,7 @@ impl Ctx<'_> {
     /// Check whether any active state carries the specified flag.
     fn has_state_flag(&self, unit: UnitId, bit: u32) -> bool {
         let u = self.u(unit);
-        (0..0x100).any(|s| u.states.get(s) && self.st.rules.states.flag(s, bit))
+        (0..self.st.rules.states.flags.len() as u32).any(|s| u.states.get(s) && self.st.rules.states.flag(s, bit))
     }
 
     /// Tick net regeneration each frame until it stops or life is full. Life states suppress base

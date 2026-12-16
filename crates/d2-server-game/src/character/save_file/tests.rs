@@ -63,7 +63,7 @@ impl Fixture {
 }
 
 const GAME: GameSaveFacts = GameSaveFacts {
-    active_states: [0; 8],
+    active_states: [0; 16],
     expansion: true,
     ladder: false,
     difficulty: 0,
