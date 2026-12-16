@@ -13,7 +13,7 @@ pub(crate) mod death_penalty;
 mod cube;
 mod merc_equip;
 mod runeword;
-mod carry1;
+pub(crate) mod carry1;
 mod apple_use;
 mod item_guards;
 mod skill_gates;

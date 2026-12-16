@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use super::affix::ModList;
 use super::equip::{Wearer, check_equip_requirements};
 use super::generate::{Item, flag, mode};
-use super::pickup::{Inventory, PAGE_INVENTORY};
+use super::pickup::{Inventory, PAGE_INVENTORY, item_footprint};
 use super::skill_select::{OWN, equipment_skills};
 use super::statlist::{Env, Graph, StatCost, UnitRef, unit_type};
 use super::tables::{ItemTables, Property, i16_at, item_type};
@@ -14,6 +14,7 @@ use crate::monster::ai::UnitId;
 use crate::monster::live::combat::{CombatState, cstat, item_charges, layer, skill_cast, skill_hex};
 use crate::monster::live::{Event, State, stat};
 use crate::monster::states::StateRules;
+use crate::ruleset::classic_113c::carry1;
 
 /// Set quality.
 const QUALITY_SET: i32 = 5;
@@ -276,13 +277,23 @@ fn add_stats_list(g: &mut Graph, tables: &ItemTables, items: &[Item], player: Un
     g.set_item_stat_active(costs, player, item_unit(item), active, swap);
 }
 
-/// Only usable backpack charms meeting the wearer's requirements grant bonuses.
+/// Only usable charms in the backpack or an extra page's charm rectangle that meet the wearer's
+/// requirements grant bonuses.
 pub(crate) fn active_charm(tables: &ItemTables, item: &Item, wearer: &Wearer) -> bool {
+    let (w, h) = item_footprint(tables, item.class_id).unwrap_or((1, 1));
     item.mode == mode::CONTAINER
-        && item.page == PAGE_INVENTORY
+        && (item.page == PAGE_INVENTORY || tables.inventory_grids.in_charm_rect(item.page, item.pos.0, item.pos.1, w, h))
         && usable(item)
         && tables.is_charm(item.class_id)
         && check_equip_requirements(tables, item, &item.socketed, wearer, false)
+}
+
+/// Equipment outside the swap slots and active charms attach, except the carry1 copies that are not the active one.
+fn attaches(tables: &ItemTables, item: &Item, wearer: &Wearer, duplicates: &[u32]) -> bool {
+    match item.mode {
+        mode::EQUIPMENT => usable(item) && !matches!(item.body_loc, SWAP_RIGHT | SWAP_LEFT),
+        _ => !duplicates.contains(&item.guid) && active_charm(tables, item, wearer),
+    }
 }
 
 /// The player's stat graph: its extended list seeded with `base` (`stat -> value`, layer 0)
@@ -295,12 +306,9 @@ pub(crate) fn player_graph(tables: &ItemTables, items: &[Item], primary: Option<
         g.set_stat(costs, root, id, value, 0);
     }
     let equipped = equipped_weapon(tables, items, primary).map(|w| w.guid);
+    let duplicates = carry1::inactive_copies(tables, items);
     for item in items {
-        let attached = match item.mode {
-            mode::EQUIPMENT => usable(item) && !matches!(item.body_loc, SWAP_RIGHT | SWAP_LEFT),
-            _ => active_charm(tables, item, wearer),
-        };
-        if !attached {
+        if !attaches(tables, item, wearer, &duplicates) {
             continue;
         }
         let active = !(can_dual_wield(wearer.class_id) && Some(item.guid) != equipped && tables.is_a(item.class_id, WEAPON));
@@ -974,5 +982,94 @@ mod tests {
             checked += 1;
         }
         assert!(checked > 0, "a set with constant bonus properties");
+    }
+}
+
+#[cfg(test)]
+mod carry1_tests {
+    use super::*;
+    use crate::{
+        RuntimeProfile,
+        item::{
+            drop::quality,
+            inventory_grid::extra_page_tests::{CHARM, extra_config, extra_grids},
+            item_save_replenish_tests::make_item,
+            statlist::build_stat_costs,
+            tables::{ITEMS_STRIDE, ITEMTYPES_STRIDE, ItemRow, ItemTypeRow, NamedItem},
+        },
+    };
+
+    const STAT: u32 = 20;
+    const CHARM_PAGE: u8 = 6;
+
+    fn tables(rules: RuntimeProfile) -> ItemTables {
+        let mut row = vec![0; ITEMS_STRIDE];
+        row[0x80..0x84].copy_from_slice(CHARM);
+        row[0x10f..=0x110].copy_from_slice(&[1, 1]);
+        row[0x11e..0x120].copy_from_slice(&13i16.to_le_bytes());
+        let mut tables = ItemTables::synthetic(vec![ItemRow(row)], vec![ItemTypeRow(vec![0; ITEMTYPES_STRIDE]); 14], vec![]);
+        tables.inventory_grids = extra_grids(extra_config());
+        tables.uniques = vec![NamedItem { name: b"carry1".to_vec(), code: 0, row: { let mut r = vec![0; 0x40]; r[0x2C] = 4; r } }];
+        tables.stat_costs = build_stat_costs(&vec![vec![0; 0x140]; 32]);
+        tables.set_runtime_profile(rules);
+        tables
+    }
+
+    fn wearer() -> Wearer {
+        Wearer { class_id: 0, level: 99, strength: 500, dexterity: 500, weapon_req_percent: 0, expansion: true }
+    }
+
+    /// A carry1 unique charm giving `value` of `STAT`.
+    fn copy(tables: &ItemTables, guid: u32, page: u8, pos: (i32, i32), value: i32) -> Item {
+        let mut item = make_item(tables, guid, CHARM, mode::CONTAINER, page, 0);
+        item.quality = quality::UNIQUE;
+        item.file_index = 0;
+        item.pos = pos;
+        item.stats.insert(STAT, value);
+        item
+    }
+
+    fn bonus(tables: &ItemTables, items: &[Item]) -> i32 {
+        player_item_stats(tables, items, None, &wearer()).get(&(STAT << 16)).copied().unwrap_or(0)
+    }
+
+    #[test]
+    fn extended_rules_count_one_copy_and_prefer_the_charm_rect_then_the_top_left() {
+        let tables = tables(RuntimeProfile::d2r34_classic_113c());
+        let (backpack, rect) = (copy(&tables, 1, PAGE_INVENTORY, (0, 0), 3), copy(&tables, 2, CHARM_PAGE, (5, 3), 7));
+        assert_eq!(bonus(&tables, &[backpack.clone()]), 3);
+        assert_eq!(bonus(&tables, &[backpack.clone(), rect.clone()]), 7, "the charm rect beats the backpack's top-left cell");
+        assert_eq!(carry1::inactive_copies(&tables, &[backpack.clone(), rect.clone()]), [1]);
+        let (left, right) = (copy(&tables, 3, PAGE_INVENTORY, (4, 1), 11), copy(&tables, 4, PAGE_INVENTORY, (6, 0), 13));
+        assert_eq!(bonus(&tables, &[left.clone(), right.clone()]), 13, "the top row wins");
+        let same_row = copy(&tables, 5, PAGE_INVENTORY, (1, 1), 17);
+        assert_eq!(bonus(&tables, &[left, same_row]), 17, "then the left column");
+    }
+
+    #[test]
+    fn the_active_copy_follows_moves_pickups_and_drops() {
+        let tables = tables(RuntimeProfile::d2r34_classic_113c());
+        let backpack = copy(&tables, 1, PAGE_INVENTORY, (0, 0), 3);
+        let mut rect = copy(&tables, 2, CHARM_PAGE, (5, 3), 7);
+        assert_eq!(bonus(&tables, &[backpack.clone(), rect.clone()]), 7);
+        rect.pos = (12, 0);
+        assert_eq!(bonus(&tables, &[backpack.clone(), rect.clone()]), 3, "moved off the charm rect, the backpack copy takes over");
+        assert!(carry1::inactive_copies(&tables, &[backpack.clone(), rect.clone()]).is_empty(), "outside the rect is no copy of the rule");
+        rect.pos = (5, 3);
+        assert_eq!(bonus(&tables, &[rect.clone()]), 7, "the backpack copy dropped");
+        let mut dropped = rect;
+        dropped.mode = mode::GROUND;
+        assert_eq!(bonus(&tables, &[backpack, dropped]), 3, "the rect copy dropped");
+    }
+
+    #[test]
+    fn vanilla_rules_keep_every_copy_but_charm_rects_still_count() {
+        let tables = tables(RuntimeProfile::legacy_114d());
+        let (backpack, rect) = (copy(&tables, 1, PAGE_INVENTORY, (0, 0), 3), copy(&tables, 2, CHARM_PAGE, (5, 3), 7));
+        assert!(carry1::inactive_copies(&tables, &[backpack.clone(), rect.clone()]).is_empty());
+        assert_eq!(bonus(&tables, &[backpack, rect]), 10);
+        assert_eq!(bonus(&tables, &[copy(&tables, 3, CHARM_PAGE, (12, 0), 5)]), 0, "outside the charm rect an extra page gives nothing");
+        let plain = ItemTables::synthetic(Vec::new(), Vec::new(), Vec::new());
+        assert!(carry1::inactive_copies(&plain, &[]).is_empty() && !carry1::duplicates_allowed(&plain));
     }
 }
