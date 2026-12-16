@@ -245,6 +245,9 @@ pub(crate) trait AiHost {
     fn uses_d2r34_rules(&self) -> bool {
         false
     }
+    fn runs_d2r_added_content(&self) -> bool {
+        false
+    }
     fn colossal_status(&self, _index: usize) -> ColossalStatus {
         ColossalStatus::default()
     }

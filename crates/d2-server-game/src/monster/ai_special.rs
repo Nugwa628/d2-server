@@ -43,6 +43,15 @@ const SKILL_MON_TELEPORT: i32 = 184;
 /// Throw mode used by the Bat Demon.
 const PLAYER_MODE_THROW: u32 = 11;
 
+/// The D2R-added AI table entries (ids 148-154), present only when D2R content runs.
+fn added_ai_entry(ai: i16, runs_added: bool) -> Option<&'static AiListEntry> {
+    match ai {
+        148 if runs_added => Some(&AiListEntry { kind: super::ai::TargetKind::Default, init: "", main: "ThinkGenericPet", secondary: "" }),
+        149..=154 if runs_added => Some(&super::ai_act5::colossal::ENTRIES[(ai - 149) as usize]),
+        _ => None,
+    }
+}
+
 /// Select the general entry when the special-state ID is zero or out of range.
 pub(crate) fn ai_function_from_table<H: AiHost>(h: &mut H, m: &AiMonster, function_id: i32) -> &'static AiListEntry {
     if function_id != 0 {
@@ -55,11 +64,8 @@ pub(crate) fn ai_function_from_table<H: AiHost>(h: &mut H, m: &AiMonster, functi
         }
     }
     // The native table extends the classic ordinals. Keep special-state overrides above it.
-    if m.stats.ai == 148 && h.uses_d2r34_rules() {
-        return &AiListEntry { kind: super::ai::TargetKind::Default, init: "", main: "ThinkGenericPet", secondary: "" };
-    }
-    if (149..=154).contains(&m.stats.ai) && h.uses_d2r34_rules() {
-        return &super::ai_act5::colossal::ENTRIES[(m.stats.ai - 149) as usize];
+    if let Some(entry) = added_ai_entry(m.stats.ai, h.runs_d2r_added_content()) {
+        return entry;
     }
     let index = usize::try_from(m.stats.ai).ok().filter(|&i| i < GENERAL_AI.len()).unwrap_or(0);
     &GENERAL_AI[index]
@@ -220,4 +226,25 @@ fn reset_inferno_and_reattach<H: AiHost>(h: &mut H, m: &mut AiMonster, _p: &AiPa
         h.call(B::CreateAiCmdAndFill, &[m.id as i32, 10, x, y]);
     }
     plan_next_ai_move(h, m, 1);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::added_ai_entry;
+    use crate::RuntimeProfile;
+
+    #[test]
+    fn added_ai_entries_follow_the_data_profile() {
+        for profile in [RuntimeProfile::d2r34_classic_113c(), RuntimeProfile::d2r34_vanilla()] {
+            assert_eq!(added_ai_entry(148, profile.uses_d2r_data()).map(|e| e.main), Some("ThinkGenericPet"));
+            for ai in 149..=154 {
+                assert!(added_ai_entry(ai, profile.uses_d2r_data()).is_some(), "ai {ai}");
+            }
+        }
+        let legacy = RuntimeProfile::legacy_114d();
+        for ai in 148..=154 {
+            assert!(added_ai_entry(ai, legacy.uses_d2r_data()).is_none(), "ai {ai}");
+        }
+        assert!(added_ai_entry(147, true).is_none() && added_ai_entry(155, true).is_none());
+    }
 }

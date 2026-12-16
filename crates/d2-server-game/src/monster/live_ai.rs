@@ -1235,6 +1235,9 @@ impl AiHost for AiView<'_, '_> {
     fn uses_d2r34_rules(&self) -> bool {
         self.st().rules.uses_d2r34_rules()
     }
+    fn runs_d2r_added_content(&self) -> bool {
+        self.st().rules.runs_d2r_added_content()
+    }
     fn colossal_status(&self, index: usize) -> ai::ColossalStatus {
         let summit = &self.st().colossal;
         ai::ColossalStatus {
