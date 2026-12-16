@@ -570,6 +570,7 @@ pub(crate) fn spawn_world_builder_for<'scope>(
                 prebuilt,
                 None,
                 false,
+                d2_mod::SessionPolicy::ServerManaged,
                 published,
                 created,
                 built,
@@ -582,7 +583,7 @@ pub(crate) fn spawn_world_builder_for<'scope>(
 /// before for `prebuilt` by [`LiveWorld::create_game`] with `forced_seed`; it stands in for
 /// the first build. `diablo_clone_trigger` selects whether local vendor sales of a Stone of
 /// Jordan trigger the standalone Diablo Clone event (`false` for realm games, `true` for
-/// direct TCP/IP games).
+/// direct TCP/IP games). `session_policy` tells mods who owns the game (`ServerManaged` for realms).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_world_for(
     data: crate::character::live_world::LiveData,
@@ -593,6 +594,7 @@ pub(crate) fn build_world_for(
     prebuilt: LiveGameSettings,
     prepared: Option<LiveWorld>,
     diablo_clone_trigger: bool,
+    session_policy: d2_mod::SessionPolicy,
     published: SyncSender<()>,
     created: Receiver<LiveGameSettings>,
     built: SyncSender<io::Result<LiveWorld>>,
@@ -652,6 +654,7 @@ pub(crate) fn build_world_for(
     };
     let world = world.map(|mut world| {
         world.set_diablo_clone_trigger(diablo_clone_trigger);
+        world.set_session_policy(session_policy);
         world
     });
     // The frame thread may have stopped first; then the world is dropped here.
@@ -5019,7 +5022,7 @@ mod tests {
         let (create, created) = sync_channel(1);
         let (built, building) = sync_channel(1);
         create.send(settings).unwrap();
-        build_world_for(data, None, &root, RuntimeProfile::from_data_profile(root.data_profile()), 1, settings, Some(prepared), false, published, created, built);
+        build_world_for(data, None, &root, RuntimeProfile::from_data_profile(root.data_profile()), 1, settings, Some(prepared), false, d2_mod::SessionPolicy::ServerManaged, published, created, built);
         let world = building.recv().unwrap().unwrap();
         assert!(world.built_for(&root, true, 0));
         assert!(!world.built_for(&other, true, 0));

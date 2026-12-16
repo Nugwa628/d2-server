@@ -346,6 +346,11 @@ pub(crate) fn set_charged_skill_charges(bits: u32, mask: u32, item: &mut Item, s
     item.socketed.iter_mut().any(|socketed| set_charged_skill_charges(bits, mask, socketed, skill, level, count))
 }
 
+/// Reroll the stock of vendor `npc_unit_id` for a player. Seam stub until the vendor lane lands.
+pub(crate) fn reroll_stock(_player_unit_id: u32, _npc_unit_id: u32) -> Result<d2_mod::VendorRerollOutcome, d2_mod::BridgeError> {
+    Err(d2_mod::BridgeError::Unsupported)
+}
+
 /// The NPC store uses inventory grid record 5.
 pub(crate) fn store_grid(t: &ItemTables) -> Option<(usize, usize)> {
     t.inventory_grids.dimensions(NPC_INVENTORY_RECORD).map(|(w, h)| (usize::from(w), usize::from(h)))

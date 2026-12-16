@@ -48,6 +48,8 @@ pub(crate) mod combat;
 pub(crate) mod ai_view;
 
 mod herald;
+mod mod_bridge;
+pub(crate) use mod_bridge::BridgeHost;
 mod monster_status;
 
 #[cfg(test)]
@@ -4782,74 +4784,6 @@ pub(crate) fn snap_walkable_tile(
     (fallback.0, fallback.1, room_hint)
 }
 
-enum CorpseBridgeOp {
-    SetAirborne { unit_id: u32, airborne: bool },
-    Land { unit_id: u32, x: i32, y: i32, room: Option<usize> },
-}
-
-struct LiveAreaBridgeState {
-    units: Vec<d2_mod::WorldUnitSnapshot>,
-    rooms: BTreeMap<u32, Option<usize>>,
-    map: CollisionMap,
-    ops: Vec<CorpseBridgeOp>,
-}
-
-struct LiveAreaWorldBridge {
-    inner: std::sync::Mutex<LiveAreaBridgeState>,
-}
-
-impl d2_mod::ModWorldBridge for LiveAreaWorldBridge {
-    fn query_monsters_and_corpses(&self) -> Result<Vec<d2_mod::WorldUnitSnapshot>, String> {
-        let st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        Ok(st.units.clone())
-    }
-
-    fn set_corpse_airborne(&self, unit_id: u32, airborne: bool) -> Result<bool, String> {
-        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(unit) = st
-            .units
-            .iter_mut()
-            .find(|u| u.unit_id == unit_id && u.is_corpse)
-        else {
-            return Ok(false);
-        };
-        unit.airborne = airborne;
-        st.ops.push(CorpseBridgeOp::SetAirborne { unit_id, airborne });
-        Ok(true)
-    }
-
-    fn land_corpse(
-        &self,
-        unit_id: u32,
-        target_x: i32,
-        target_y: i32,
-    ) -> Result<Option<(i32, i32)>, String> {
-        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(idx) = st
-            .units
-            .iter()
-            .position(|u| u.unit_id == unit_id && u.is_corpse)
-        else {
-            return Ok(None);
-        };
-        let fallback = (st.units[idx].x, st.units[idx].y);
-        let room_hint = st.rooms.get(&unit_id).copied().flatten();
-        let (lx, ly, lroom) =
-            snap_walkable_tile(&st.map, room_hint, fallback, target_x, target_y);
-        st.units[idx].x = lx;
-        st.units[idx].y = ly;
-        st.units[idx].airborne = false;
-        st.rooms.insert(unit_id, lroom);
-        st.ops.push(CorpseBridgeOp::Land {
-            unit_id,
-            x: lx,
-            y: ly,
-            room: lroom,
-        });
-        Ok(Some((lx, ly)))
-    }
-}
-
 impl Area {
     fn monster_rarity(&self, id: UnitId) -> u8 {
         let mt = self.st.combat.summon.mon_type.get(&id).copied().unwrap_or(0);
@@ -4948,59 +4882,6 @@ impl Area {
             ctx.is_selectable_corpse(uid)
         });
         Some(selectable)
-    }
-
-    /// Run `f` with a live, safe [`d2_mod::ModWorldBridge`] backed by this area's real collision
-    /// map (moved via `std::mem::take` and restored immediately), applying any corpse state or
-    /// landing mutations back onto `self.st.units`.
-    pub(crate) fn with_live_world_bridge<R>(
-        &mut self,
-        f: impl FnOnce(std::sync::Arc<dyn d2_mod::ModWorldBridge>) -> R,
-    ) -> R {
-        let units = self.query_monsters_and_corpses();
-        let mut rooms = BTreeMap::new();
-        for u in &self.st.units {
-            if u.kind == UNIT_MONSTER {
-                rooms.insert(u.guid, u.room.map(|r| r as usize));
-            }
-        }
-        let map = std::mem::take(&mut self.st.map);
-        let bridge = std::sync::Arc::new(LiveAreaWorldBridge {
-            inner: std::sync::Mutex::new(LiveAreaBridgeState {
-                units,
-                rooms,
-                map,
-                ops: Vec::new(),
-            }),
-        });
-        let bridge_dyn: std::sync::Arc<dyn d2_mod::ModWorldBridge> = bridge.clone();
-        let res = f(bridge_dyn);
-        let mut st = bridge.inner.lock().unwrap_or_else(|e| e.into_inner());
-        self.st.map = std::mem::take(&mut st.map);
-        let ops = std::mem::take(&mut st.ops);
-        drop(st);
-        for op in ops {
-            match op {
-                CorpseBridgeOp::SetAirborne { unit_id, airborne } => {
-                    let _ = self.set_corpse_airborne(unit_id, airborne);
-                }
-                CorpseBridgeOp::Land { unit_id, x, y, room } => {
-                    if let Some(u) = self
-                        .st
-                        .units
-                        .iter_mut()
-                        .find(|u| u.kind == UNIT_MONSTER && u.guid == unit_id && u.mode == mode::DEAD)
-                    {
-                        u.pos = (x, y);
-                        if let Some(r) = room {
-                            u.room = Some(r as u32);
-                        }
-                        u.airborne = false;
-                    }
-                }
-            }
-        }
-        res
     }
 }
 

@@ -2126,6 +2126,8 @@ pub struct LiveWorld {
     /// Data root and expansion mode used to load additional acts.
     data_root: DataRoot,
     runtime_profile: RuntimeProfile,
+    /// Who authorises the game; the hosting server sets it, and it fails closed.
+    session_policy: d2_mod::SessionPolicy,
     expansion: bool,
     /// Per-client rate limit history for position sync (0x5F).
     sync_warp: live_world_points::SyncWarpState,
@@ -2239,6 +2241,7 @@ impl LiveWorld {
         area.st.resist_penalty = world.resist_penalty;
         let mut combat_rules = (*world.combat).clone();
         combat_rules.runtime_profile = profile;
+        crate::ruleset::classic_113c::slot_contract::validate(&combat_rules)?;
         area.st.combat.rules = Some(combat_rules);
         area.st.combat.ordered_object_casts = !area.st.rules.uses_d2r34_rules();
         area.set_hireling_tables(hirelings);
@@ -2303,6 +2306,7 @@ impl LiveWorld {
             npc: live_world_npc::NpcHost::new(Some(npc_tables)),
             data_root: loaded_root,
             runtime_profile: profile,
+            session_policy: d2_mod::SessionPolicy::default(),
             expansion,
             sync_warp: live_world_points::SyncWarpState::default(),
             save_file_requests: VecDeque::new(),
@@ -2319,6 +2323,28 @@ impl LiveWorld {
 
     pub const fn runtime_profile(&self) -> RuntimeProfile {
         self.runtime_profile
+    }
+
+    pub const fn session_policy(&self) -> d2_mod::SessionPolicy {
+        self.session_policy
+    }
+
+    /// Set by the hosting server before players join; a world never set stays server-managed.
+    pub fn set_session_policy(&mut self, policy: d2_mod::SessionPolicy) {
+        self.session_policy = policy;
+    }
+
+    /// The host facts a mod frame's world bridge reports: the session policy and the players
+    /// whose shared stash is bound.
+    fn mod_bridge_host(&self) -> crate::monster::live::BridgeHost {
+        let stash_players = self
+            .slots
+            .iter()
+            .enumerate()
+            .filter(|(_, slot)| slot.as_ref().is_some_and(|slot| slot.stash_source.is_some()))
+            .map(|(index, _)| self.game.clients[index].guid)
+            .collect();
+        crate::monster::live::BridgeHost { policy: self.session_policy, stash_players }
     }
 
     /// Ladder status can change before admission. The source and mode determine the built world.
@@ -3158,7 +3184,8 @@ impl LiveWorld {
         let sender_id = self.game.clients[index].guid;
         let mut outbox = std::mem::take(&mut self.mod_outbox);
         let mut injections = std::mem::take(&mut self.packet_injections);
-        let result = self.area.with_live_world_bridge(|bridge| {
+        let host = self.mod_bridge_host();
+        let result = self.area.with_live_world_bridge(host, |bridge| {
             crate::mods::with_mod_frame_io(&mut outbox, &mut injections, Some(bridge), || {
                 crate::mods::dispatch_mod_net_message(sender_id, channel_id, payload)
             })
@@ -4243,7 +4270,8 @@ impl LiveWorld {
             // Run `lifecycle.frame_tick` with the live authoritative world bridge bound so
             // corpse transport / world-query mods can synchronously inspect and land corpses
             // before this frame's skills, combat, and AI run.
-            self.area.with_live_world_bridge(|bridge| {
+            let host = self.mod_bridge_host();
+            self.area.with_live_world_bridge(host, |bridge| {
                 crate::mods::with_mod_frame_io(&mut outbox, &mut injections, Some(bridge), || {
                     crate::mod_hooks::dispatch_frame_tick(u64::from(game_frame));
                 });

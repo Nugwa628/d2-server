@@ -3,6 +3,7 @@
 pub use d2_tables::DataProfile;
 
 pub mod archives;
+pub mod builtins;
 pub mod data_source;
 pub mod data_tables;
 pub mod diablo_clone;

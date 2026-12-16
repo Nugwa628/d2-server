@@ -805,6 +805,16 @@ pub(crate) fn native_profile_for(build: Option<u32>, shared_stash: bool, data_pr
     Ok(profile)
 }
 
+/// A game that listens only on loopback is single-player; any other address is a LAN host. A
+/// listener without an address stays server-managed.
+fn listener_session_policy(listener: &TcpListener) -> d2_mod::SessionPolicy {
+    match listener.local_addr() {
+        Ok(addr) if addr.ip().is_loopback() => d2_mod::SessionPolicy::SinglePlayer,
+        Ok(_) => d2_mod::SessionPolicy::LanHost,
+        Err(_) => d2_mod::SessionPolicy::ServerManaged,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn serve_profile(
     loading: &Loading<Preloaded>,
@@ -830,6 +840,7 @@ fn serve_profile(
     // A game the host creates has its world built for its own settings; a game a client
     // creates has it built for the preloaded settings, and rebuilt at the 0x67 for others.
     let prebuilt = prebuilt_settings(&session);
+    let session_policy = listener_session_policy(&listener);
     let allow_prepared = session.game_seed.is_none();
 
     thread::scope(|scope| {
@@ -858,6 +869,7 @@ fn serve_profile(
                     prebuilt,
                     prepared,
                     true,
+                    session_policy,
                     published,
                     created,
                     built,

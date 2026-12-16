@@ -17,12 +17,13 @@ use d2_gs::d2gs_messages::{FrameLen, s2c_frame_len};
 use d2_gs::d2r::{ModManifest as WireModManifest, ModManifestEntry};
 use d2_gs::mod_packets;
 use d2_mod::{
-    AssetReadRaw, AssetReadRawPayload, AssetReader, AtomicOpcodeMask, HookPoint,
-    LifecycleShutdown, LifecycleShutdownPayload, LifecycleStartup, LifecycleStartupPayload,
-    ModChannelMap, ModManager, ModNetSender, ModNetTarget, ModWorldBridge, OpcodeMask,
-    OutboundModMessage, OutboundPacketInjection, PacketDirection, PacketVerdict, TableParseTsv,
-    TableParseTsvPayload, TsvTable, WorldUnitSnapshot, MAX_MOD_MESSAGE_PAYLOAD,
-    MAX_MOD_PACKET_BIN,
+    AssetReadRaw, AssetReadRawPayload, AssetReader, AtomicOpcodeMask, BeltSlotInfo, BridgeError,
+    BridgeItem, HookPoint, LifecycleShutdown, LifecycleShutdownPayload, LifecycleStartup,
+    LifecycleStartupPayload, ModChannelMap, ModManager, ModNetSender, ModNetTarget,
+    ModWorldBridge, MoveItemOutcome, MoveItemRequest, OpcodeMask, OutboundModMessage,
+    OutboundPacketInjection, PacketDirection, PacketVerdict, SessionPolicy, StashPageInfo,
+    TableParseTsv, TableParseTsvPayload, TsvTable, UnitResists, VendorRerollOutcome,
+    WorldUnitSnapshot, MAX_MOD_MESSAGE_PAYLOAD, MAX_MOD_PACKET_BIN,
 };
 
 /// Result of running on-demand decoded packet hooks on a C2S or S2C frame.
@@ -334,6 +335,70 @@ impl ModWorldBridge for ServerWorldBridgeProxy {
     ) -> Result<Option<(i32, i32)>, String> {
         land_active_corpse(unit_id, target_x, target_y)
     }
+
+    fn player_items(&self, player_unit_id: u32) -> Result<Vec<BridgeItem>, BridgeError> {
+        with_active_bridge(|b| b.player_items(player_unit_id))
+    }
+
+    fn move_item(&self, req: MoveItemRequest) -> Result<MoveItemOutcome, BridgeError> {
+        with_active_bridge(|b| b.move_item(req))
+    }
+
+    fn stash_page_info(&self, player_unit_id: u32) -> Result<StashPageInfo, BridgeError> {
+        with_active_bridge(|b| b.stash_page_info(player_unit_id))
+    }
+
+    fn vendor_reroll(
+        &self,
+        player_unit_id: u32,
+        npc_unit_id: u32,
+    ) -> Result<VendorRerollOutcome, BridgeError> {
+        with_active_bridge(|b| b.vendor_reroll(player_unit_id, npc_unit_id))
+    }
+
+    fn belt_slots(&self, player_unit_id: u32) -> Result<Vec<BeltSlotInfo>, BridgeError> {
+        with_active_bridge(|b| b.belt_slots(player_unit_id))
+    }
+
+    fn unit_states(&self, unit_kind: u8, unit_id: u32) -> Result<Vec<u16>, BridgeError> {
+        with_active_bridge(|b| b.unit_states(unit_kind, unit_id))
+    }
+
+    fn unit_resists(&self, unit_kind: u8, unit_id: u32) -> Result<UnitResists, BridgeError> {
+        with_active_bridge(|b| b.unit_resists(unit_kind, unit_id))
+    }
+
+    fn session_policy(&self) -> SessionPolicy {
+        ACTIVE_WORLD_BRIDGE
+            .with(|cell| cell.borrow().clone())
+            .map_or_else(SessionPolicy::default, |bridge| bridge.session_policy())
+    }
+}
+
+/// Run `f` on the world bridge bound on the current thread; a missing bridge is `Unsupported`.
+fn with_active_bridge<R>(
+    f: impl FnOnce(&dyn ModWorldBridge) -> Result<R, BridgeError>,
+) -> Result<R, BridgeError> {
+    let bridge = ACTIVE_WORLD_BRIDGE.with(|cell| cell.borrow().clone());
+    match bridge {
+        Some(bridge) => f(bridge.as_ref()),
+        None => Err(BridgeError::Unsupported),
+    }
+}
+
+/// Hands each enabled package's `[config]` table to the builtins before they are enabled.
+fn load_builtin_config(
+    manager: &ModManager,
+    store: &crate::builtins::BuiltinConfigStore,
+) -> io::Result<()> {
+    for status in manager.statuses() {
+        if let d2_mod::ModSource::Directory(dir) = status.source {
+            let manifest = d2_mod::ModManifest::load_from_file(&dir.join("mod.toml"))
+                .map_err(io::Error::other)?;
+            store.set(status.id.as_str(), manifest.config);
+        }
+    }
+    Ok(())
 }
 
 fn load_overlays(manager: &ModManager) -> io::Result<Option<Arc<AssetOverlays>>> {
@@ -699,12 +764,15 @@ pub fn init_server_mods(
         .register(crate::ragdoll_mod::RAGDOLL_BUILTIN_NAME, || {
             Box::new(crate::ragdoll_mod::RagdollPhysicsPlugin::new())
         });
+    let builtin_config = crate::builtins::BuiltinConfigStore::new();
+    crate::builtins::register_all(manager.builtins_mut(), &builtin_config);
     if let Some(reader) = asset_reader {
         manager.set_asset_reader(reader);
     }
     let discovered = manager
         .discover_dir(dir)
         .map_err(|err| io::Error::other(format!("failed to discover mods in {}: {err}", dir.display())))?;
+    load_builtin_config(&manager, &builtin_config).inspect_err(|_| manager.disable_all())?;
     let enabled = manager
         .enable_all()
         .map_err(|err| io::Error::other(format!("failed to enable mods in {}: {err}", dir.display())))?;
@@ -823,4 +891,73 @@ fn normalize_virtual_path(member: &str) -> String {
         .trim_start_matches(['\\', '/'])
         .replace('\\', "/")
         .to_ascii_lowercase()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use d2_mod::ItemLocation;
+
+    struct MockWorld;
+
+    impl ModWorldBridge for MockWorld {
+        fn query_monsters_and_corpses(&self) -> Result<Vec<WorldUnitSnapshot>, String> {
+            Ok(Vec::new())
+        }
+
+        fn set_corpse_airborne(&self, _: u32, _: bool) -> Result<bool, String> {
+            Ok(false)
+        }
+
+        fn land_corpse(&self, _: u32, _: i32, _: i32) -> Result<Option<(i32, i32)>, String> {
+            Ok(None)
+        }
+
+        fn player_items(&self, player_unit_id: u32) -> Result<Vec<BridgeItem>, BridgeError> {
+            Err(BridgeError::UnknownUnit(player_unit_id))
+        }
+
+        fn move_item(&self, req: MoveItemRequest) -> Result<MoveItemOutcome, BridgeError> {
+            Ok(MoveItemOutcome::Moved { from: ItemLocation::Inventory, to: req.to })
+        }
+
+        fn vendor_reroll(&self, _: u32, npc: u32) -> Result<VendorRerollOutcome, BridgeError> {
+            Ok(VendorRerollOutcome { item_count: 3, generation: npc })
+        }
+
+        fn session_policy(&self) -> SessionPolicy {
+            SessionPolicy::LanHost
+        }
+    }
+
+    #[test]
+    fn proxy_without_a_bound_bridge_fails_closed() {
+        let proxy = ServerWorldBridgeProxy;
+        assert_eq!(proxy.player_items(1), Err(BridgeError::Unsupported));
+        assert_eq!(proxy.stash_page_info(1), Err(BridgeError::Unsupported));
+        assert_eq!(proxy.session_policy(), SessionPolicy::ServerManaged);
+    }
+
+    #[test]
+    fn proxy_forwards_new_calls_to_the_bound_bridge() {
+        let proxy = ServerWorldBridgeProxy;
+        with_world_bridge(Arc::new(MockWorld), || {
+            assert_eq!(proxy.player_items(9), Err(BridgeError::UnknownUnit(9)));
+            let req = MoveItemRequest {
+                player_unit_id: 1,
+                item_unit_id: 2,
+                to: ItemLocation::Stash,
+                x: 0,
+                y: 0,
+            };
+            assert_eq!(
+                proxy.move_item(req),
+                Ok(MoveItemOutcome::Moved { from: ItemLocation::Inventory, to: ItemLocation::Stash })
+            );
+            assert_eq!(proxy.vendor_reroll(1, 5).unwrap().generation, 5);
+            assert_eq!(proxy.belt_slots(1), Err(BridgeError::Unsupported));
+            assert_eq!(proxy.session_policy(), SessionPolicy::LanHost);
+        });
+        assert_eq!(proxy.session_policy(), SessionPolicy::ServerManaged);
+    }
 }
