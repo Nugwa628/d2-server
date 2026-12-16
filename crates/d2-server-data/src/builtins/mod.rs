@@ -7,9 +7,7 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, RwLock};
 
-use d2_mod::{
-    BuiltinPluginRegistry, LogLevel, ModConfig, ModContext, ModPlugin, ModResult, PluginMetadata,
-};
+use d2_mod::{BuiltinPluginRegistry, ModConfig, ModPlugin};
 
 pub mod belt_refill;
 pub mod combat_telemetry;
@@ -56,38 +54,6 @@ impl BuiltinConfigStore {
             .get(mod_id)
             .and_then(|config| config.get_bool(&format!("{builtin}.enabled")))
             .unwrap_or(false)
-    }
-}
-
-/// Placeholder plugin of a builtin whose feature has not landed: registers no hooks.
-pub(crate) struct StubPlugin {
-    name: &'static str,
-    title: &'static str,
-    store: Arc<BuiltinConfigStore>,
-}
-
-impl StubPlugin {
-    pub(crate) fn new(name: &'static str, title: &'static str, store: Arc<BuiltinConfigStore>) -> Self {
-        Self { name, title, store }
-    }
-}
-
-impl ModPlugin for StubPlugin {
-    fn metadata(&self) -> PluginMetadata {
-        let mut meta = PluginMetadata::new(self.name, self.title, "0.0.0");
-        meta.required = false;
-        meta
-    }
-
-    fn on_enable(&mut self, ctx: &mut ModContext) -> ModResult<()> {
-        if self.store.is_enabled(ctx.plugin_id().as_str(), self.name) {
-            ctx.logger().log(
-                ctx.plugin_id().as_str(),
-                LogLevel::Warn,
-                &format!("builtin '{}' is enabled but not implemented yet", self.name),
-            );
-        }
-        Ok(())
     }
 }
 
