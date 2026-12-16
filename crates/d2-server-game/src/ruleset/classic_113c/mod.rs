@@ -9,7 +9,7 @@ mod state_trails;
 mod dodge;
 mod block_rate;
 mod fire_enchanted;
-mod death_penalty;
+pub(crate) mod death_penalty;
 mod cube;
 mod merc_equip;
 mod runeword;
