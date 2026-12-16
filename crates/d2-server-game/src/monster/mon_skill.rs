@@ -20,6 +20,40 @@ pub(crate) fn direction_octant(dir: u8) -> usize {
     ((usize::from(dir) & 0x3F) + 4) / 8 % 8
 }
 
+const STATE_BLAZE: u32 = 13;
+const STATE_SPIDERLAY: u32 = 22;
+pub(crate) const MELT_MISSILE: i32 = 143;
+pub(crate) const MELT_SKILL: i32 = 173;
+/// Step direction slot per octant, the table both original games build on the stack.
+const MELT_STEP_SLOTS: [u8; 8] = [0x0a, 0x08, 0x16, 0x14, 0x12, 0x10, 0x0e, 0x0c];
+
+/// The state-22 trail missile: spawned one step on, aimed two steps further.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct MeltTrail {
+    pub(crate) origin: (i32, i32),
+    pub(crate) aim: (i32, i32),
+}
+
+/// The trails a unit lays on one walk step.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct WalkTrails {
+    /// State 13: read the Blaze list and spawn its missile.
+    pub(crate) blaze: bool,
+    /// State 22: the fixed melt trail, read from no stat list.
+    pub(crate) melt: Option<MeltTrail>,
+}
+
+/// Classic 1.13c rules take 1.14d's exit for state 13 (no list, no missile) and the fixed melt trail for state 22.
+pub(crate) fn plan_walk_trails(classic_113c: bool, blaze_state: bool, melt_state: bool, moved: bool, new_direction: u8, at: (i32, i32)) -> WalkTrails {
+    let blaze = blaze_state && moved && !classic_113c;
+    let melt = (melt_state && moved).then(|| {
+        let (dx, dy) = crate::monster::ai_act4::composite_dimensions(MELT_STEP_SLOTS[direction_octant(new_direction)]);
+        let origin = (at.0 + dx, at.1 + dy);
+        MeltTrail { origin, aim: (origin.0 + dx * 2, origin.1 + dy * 2) }
+    });
+    WalkTrails { blaze, melt }
+}
+
 /// Diablo's prison skill has no sequence.
 const SKILL_DIAB_PRISON: i32 = 199;
 /// Skill execution flag on the AI copy.
@@ -721,34 +755,31 @@ impl Ctx<'_> {
 
     /// Apply walking trails before advancing movement.
     pub(crate) fn mon_walk_trails(&mut self, unit: UnitId) {
-        const STATE_BLAZE: u32 = 13;
-        const STATE_SPIDERLAY: u32 = 22;
         let Some(path) = self.u(unit).path.dynamic.as_ref() else { return };
-        let moved = path.flags & PATH_FLAG_MOVED != 0;
-        let (new_direction, at) = (path.new_direction, self.u(unit).pos);
-        if self.u(unit).state(STATE_BLAZE) && moved {
+        let (moved, new_direction, at) = (path.flags & PATH_FLAG_MOVED != 0, path.new_direction, self.u(unit).pos);
+        let plan = plan_walk_trails(
+            self.st.rules.uses_classic_113c_rules(),
+            self.u(unit).state(STATE_BLAZE),
+            self.u(unit).state(STATE_SPIDERLAY),
+            moved,
+            new_direction,
+            at,
+        );
+        if plan.blaze {
             self.blaze_path(unit, at);
         }
-        if self.u(unit).state(STATE_SPIDERLAY) && moved {
-            self.mon_spider_lay_trail(unit, new_direction, at);
+        if let Some(trail) = plan.melt {
+            self.mon_spider_lay_trail(unit, trail);
         }
     }
 
-    /// The spider's direction selects the offset for spawning one step away and aiming three steps
-    /// away. Missile 143 uses the adjusted skill level. Flags 0x21 omit the velocity override.
-    fn mon_spider_lay_trail(&mut self, unit: UnitId, new_direction: u8, at: (i32, i32)) {
-        const DIR_LOOKUP: [u8; 8] = [0x0a, 0x08, 0x16, 0x14, 0x12, 0x10, 0x0e, 0x0c];
-        const SKILL_SPIDER_LAY: i32 = 173;
-        const MISSILE_SPIDERGOOLAY: i32 = 143;
-        let slot = DIR_LOOKUP[direction_octant(new_direction)];
-        let (ox, oy) = crate::monster::ai_act4::composite_dimensions(slot);
-        let level = self.mon_skill_level(unit, SKILL_SPIDER_LAY, true);
-        let origin = (at.0 + ox, at.1 + oy);
-        let aim = (origin.0 + ox * 2, origin.1 + oy * 2);
-        if self.missile_row(MISSILE_SPIDERGOOLAY as usize).is_none() {
+    /// Missile 143 at the level of the unit's own skill 173, flags 0x21 without the velocity override.
+    fn mon_spider_lay_trail(&mut self, unit: UnitId, trail: MeltTrail) {
+        let level = self.mon_skill_level(unit, MELT_SKILL, true);
+        if self.missile_row(MELT_MISSILE as usize).is_none() {
             return;
         }
-        let args = skill_sor::missile_args(MISSILE_SPIDERGOOLAY, SKILL_SPIDER_LAY, level, Some(origin), aim);
+        let args = skill_sor::missile_args(MELT_MISSILE, MELT_SKILL, level, Some(trail.origin), trail.aim);
         self.creating_missile(unit, &args);
     }
 
