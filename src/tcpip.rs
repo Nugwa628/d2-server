@@ -278,7 +278,7 @@ impl Preloaded {
         runtime_profile: RuntimeProfile,
         shared_stash: bool,
     ) -> io::Result<Self> {
-        let data_root = data_root.clone().with_data_profile(runtime_profile.data_profile);
+        let data_root = data_root.clone().with_data_profile(runtime_profile.data_profile)?;
         let data_root = &data_root;
         if data_root.is_native_d2r() {
             let rotw_root = data_root.for_native_edition(3);
@@ -675,7 +675,7 @@ fn serve_on_with_stash(
     };
     session.check()?;
     let runtime_profile = config.runtime_profile;
-    let data_root = config.data_root.with_data_profile(runtime_profile.data_profile);
+    let data_root = config.data_root.with_data_profile(runtime_profile.data_profile)?;
     // Data that cannot be opened fail the host before it listens. The opened store goes back
     // to the shared root, where the load takes it.
     data_root.share_reads();

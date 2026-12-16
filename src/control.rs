@@ -321,7 +321,6 @@ pub fn run_with_stash(
     shared_stash: bool,
 ) -> u8 {
     let runtime_profile = control.runtime_profile;
-    control.data_root = control.data_root.with_data_profile(runtime_profile.data_profile);
     let (notify, inbox) = mpsc::channel();
     let (event_sender, event_receiver) = mpsc::channel();
     let writer = match spawn_writer(out, event_receiver, notify.clone()) {
@@ -336,6 +335,13 @@ pub fn run_with_stash(
         drop(events);
         let _ = writer.join();
         status
+    };
+    control.data_root = match control.data_root.clone().with_data_profile(runtime_profile.data_profile) {
+        Ok(data_root) => data_root,
+        Err(error) => {
+            events.emit(failure(None, "internal", error.to_string()));
+            return finish(events, EXIT_PRELOAD);
+        }
     };
     if let Err(error) = spawn_reader(input, notify.clone()) {
         events.emit(failure(None, "internal", format!("command input thread: {error}")));

@@ -2,7 +2,7 @@ use super::super::{
     DataKind, DataRoot, apply_realm_runtime_profile, apply_runtime_profile,
     apply_tcpip_runtime_profile, parse_realm_config, parse_tcpip_config,
 };
-use d2_server::runtime_profile::{ProfileOverrides, extract_profile_flags};
+use d2_server::runtime_profile::{ProfileOverrides, extract_profile_flags, read_mod_declarations, resolve_runtime_profile};
 use d2_server::{DataProfile, GameRules, RuntimeProfile};
 use std::ffi::OsString;
 
@@ -61,6 +61,40 @@ fn legacy_profile_conflicts_with_d2r() {
 }
 
 #[test]
+fn d2r_flag_conflicts_with_a_legacy_profile_declared_by_an_enabled_mod() {
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::create_dir(tmp.path().join("old")).unwrap();
+    std::fs::write(
+        tmp.path().join("old").join("mod.toml"),
+        "id = 'old'\nname = 'Old'\nversion = '1.0.0'\ndata_profile = 'legacy-114d'\n",
+    )
+    .unwrap();
+    let declarations = read_mod_declarations(tmp.path(), &["old".to_owned()]).unwrap();
+    let (overrides, _) = extract_profile_flags(["serve-tcpip", "--d2r"].map(OsString::from).into_iter()).unwrap();
+    let error = resolve_runtime_profile(overrides, &declarations, true).unwrap_err();
+    assert!(error.contains("--d2r cannot be combined with data profile legacy-114d declared by mod old"), "{error}");
+    // An explicit D2R profile on the command line outranks the mod, so the conflict is gone.
+    let cli = ProfileOverrides { data_profile: Some(DataProfile::D2r34Extended), game_rules: None };
+    assert_eq!(resolve_runtime_profile(cli, &declarations, true), Ok(RuntimeProfile::d2r34_classic_113c()));
+}
+
+#[test]
+fn a_data_root_refuses_a_profile_its_layout_cannot_hold() {
+    let tmp = tempfile::tempdir().unwrap();
+    let parse = || {
+        let args = ["-ip", "127.0.0.1", "--data", "legacy", "--data-dir"].map(OsString::from);
+        parse_tcpip_config(args.into_iter().chain([tmp.path().as_os_str().to_owned()])).unwrap().0
+    };
+    let config = parse();
+    assert_eq!(config.data_root.kind, DataKind::Legacy);
+    let error = apply_tcpip_runtime_profile(config, RuntimeProfile::d2r34_classic_113c()).err().unwrap();
+    assert_eq!((error.kind, error.data_profile), (DataKind::Legacy, DataProfile::D2r34Extended));
+    let mut config = parse();
+    config.data_root = DataRoot::native_d2r(tmp.path());
+    assert!(apply_tcpip_runtime_profile(config, RuntimeProfile::legacy_114d()).is_err());
+}
+
+#[test]
 fn extended_profile_with_classic_rules_propagates_into_host_configs_and_data_root() {
     let (profile, remaining) = startup(&[
         "serve-tcpip",
@@ -77,12 +111,12 @@ fn extended_profile_with_classic_rules_propagates_into_host_configs_and_data_roo
     let mut parse_args = remaining.into_iter().skip(1).collect::<Vec<_>>();
     parse_args.extend(["--data-dir".into(), tmp.path().as_os_str().to_owned()]);
     let (config, _, _) = parse_tcpip_config(parse_args.into_iter()).unwrap();
-    let config = apply_tcpip_runtime_profile(config, profile);
+    let config = apply_tcpip_runtime_profile(config, profile).unwrap();
     assert_eq!(config.runtime_profile, profile);
     assert_eq!(config.data_root.data_profile(), DataProfile::D2r34Extended);
     assert_eq!(
         config.data_root,
-        DataRoot::native_d2r(tmp.path()).with_data_profile(DataProfile::D2r34Extended)
+        DataRoot::native_d2r(tmp.path()).with_data_profile(DataProfile::D2r34Extended).unwrap()
     );
 
     let (realm_profile, realm_remaining) = startup(&[
@@ -103,12 +137,12 @@ fn extended_profile_with_classic_rules_propagates_into_host_configs_and_data_roo
     let mut realm_args = realm_remaining.into_iter().skip(1).collect::<Vec<_>>();
     realm_args.extend(["--data-dir".into(), tmp.path().as_os_str().to_owned()]);
     let realm_config = parse_realm_config(realm_args.into_iter()).unwrap();
-    let realm_config = apply_realm_runtime_profile(realm_config, realm_profile);
+    let realm_config = apply_realm_runtime_profile(realm_config, realm_profile).unwrap();
     assert_eq!(realm_config.runtime_profile, profile);
     assert_eq!(realm_config.data_root.data_profile(), DataProfile::D2r34Extended);
     assert_eq!(
         realm_config.data_root,
-        DataRoot::native_d2r(tmp.path()).with_data_profile(DataProfile::D2r34Extended)
+        DataRoot::native_d2r(tmp.path()).with_data_profile(DataProfile::D2r34Extended).unwrap()
     );
 }
 

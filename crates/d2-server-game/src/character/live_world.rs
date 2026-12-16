@@ -169,6 +169,11 @@ impl LivePlayer {
 }
 
 /// Present restored roots to the join callbacks in the same order used for live quest lookups.
+/// Classic rules validate a point cast's coordinates against the last accepted frame; the D2R 3.4 rules accept it as sent.
+pub(crate) fn point_cast_needs_coordinate_check(rules: &crate::monster::live::Rules) -> bool {
+    !rules.uses_d2r34_rules()
+}
+
 fn restored_quest_items(tables: &crate::item::tables::ItemTables, inventory: &crate::item::pickup::Inventory, difficulty: u8) -> Vec<QuestItem> {
     crate::item::trade::quest_item_candidates(tables, inventory, difficulty)
         .map(|(_, item)| QuestItem {
@@ -3824,7 +3829,7 @@ impl LiveWorld {
             0x05 | 0x08 | 0x0C | 0x0F if packet.len() == 5 => {
                 use d2_gs::skill_casts::{CastCommand, CastHand, CastTarget};
                 let Some(CastCommand { hand, target: CastTarget::Point { x, y }, .. }) = CastCommand::decode(packet) else { return };
-                if !self.area.st.rules.uses_d2r_data() && !self.accept_point(index, Position { x, y }) {
+                if point_cast_needs_coordinate_check(&self.area.st.rules) && !self.accept_point(index, Position { x, y }) {
                     return;
                 }
                 self.area.player_skill_at_hand(&self.game, index, hand == CastHand::Left, i32::from(x), i32::from(y));

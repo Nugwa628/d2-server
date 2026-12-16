@@ -60,7 +60,7 @@ pub(super) fn run(
     action: Action,
     runtime_profile: RuntimeProfile,
 ) -> Result<(), Box<dyn Error>> {
-    let root = options(args)?.with_data_profile(runtime_profile.data_profile);
+    let root = options(args)?.with_data_profile(runtime_profile.data_profile)?;
     let limit = match action {
         Action::Create => 4097,
         Action::Inspect => u64::from(D2R_UPLOAD_LIMIT),

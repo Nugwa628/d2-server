@@ -1154,3 +1154,27 @@ fn installed_storage_reads_what_its_extracted_files_hold() {
         }
     }
 }
+
+#[test]
+fn a_data_root_only_takes_profiles_its_layout_can_hold() {
+    use crate::DataProfile::{D2r34Extended, D2r34Vanilla, Legacy114d};
+    for kind in [DataKind::Legacy, DataKind::D2r] {
+        let root = DataRoot::new(kind, "data");
+        assert_eq!(root.data_profile(), Legacy114d);
+        assert_eq!(root.clone().with_data_profile(Legacy114d).unwrap().data_profile(), Legacy114d);
+        for profile in [D2r34Vanilla, D2r34Extended] {
+            let error = root.clone().with_data_profile(profile).unwrap_err();
+            assert_eq!(error, DataProfileMismatch { kind, data_profile: profile });
+            assert!(error.to_string().contains(profile.to_string().as_str()), "{error}");
+        }
+    }
+    let native = DataRoot::native_d2r("data");
+    assert_eq!(native.data_profile(), D2r34Vanilla);
+    assert_eq!(native.clone().with_data_profile(D2r34Extended).unwrap().data_profile(), D2r34Extended);
+    assert_eq!(
+        native.with_data_profile(Legacy114d),
+        Err(DataProfileMismatch { kind: DataKind::D2rNative, data_profile: Legacy114d })
+    );
+    let io_error = io::Error::from(DataProfileMismatch { kind: DataKind::D2r, data_profile: D2r34Vanilla });
+    assert_eq!(io_error.kind(), io::ErrorKind::InvalidInput);
+}

@@ -68,6 +68,27 @@ impl DataKind {
     }
 }
 
+/// A data root's storage layout cannot hold the requested table profile.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DataProfileMismatch {
+    pub kind: DataKind,
+    pub data_profile: DataProfile,
+}
+
+impl fmt::Display for DataProfileMismatch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "data profile {} does not match the {} data layout", self.data_profile, self.kind)
+    }
+}
+
+impl std::error::Error for DataProfileMismatch {}
+
+impl From<DataProfileMismatch> for io::Error {
+    fn from(error: DataProfileMismatch) -> Self {
+        io::Error::new(io::ErrorKind::InvalidInput, error)
+    }
+}
+
 impl fmt::Display for DataKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.name())
@@ -136,9 +157,14 @@ impl DataRoot {
         self.data_profile
     }
 
-    pub fn with_data_profile(mut self, data_profile: DataProfile) -> Self {
+    /// Tags the root with a table profile; native D2R storage takes only D2R profiles and the
+    /// classic layouts (MPQ archives, converted later build) take only the classic profile.
+    pub fn with_data_profile(mut self, data_profile: DataProfile) -> Result<Self, DataProfileMismatch> {
+        if (self.kind == DataKind::D2rNative) != data_profile.is_d2r_schema() {
+            return Err(DataProfileMismatch { kind: self.kind, data_profile });
+        }
         self.data_profile = data_profile;
-        self
+        Ok(self)
     }
 
     pub fn is_native_d2r(&self) -> bool {

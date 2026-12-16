@@ -721,7 +721,7 @@ pub fn serve(config: Config) -> io::Result<()> {
 /// Serve an explicitly negotiated 3.4 private realm with paired account storage.
 pub fn serve_with_stash(config: Config, shared_stash: bool) -> io::Result<()> {
     let runtime_profile = config.runtime_profile;
-    let data_root = config.data_root.with_data_profile(runtime_profile.data_profile);
+    let data_root = config.data_root.with_data_profile(runtime_profile.data_profile)?;
     if shared_stash && (!data_root.is_native_d2r() || !config.live_world || !config.write_saves) {
         return Err(invalid_input("shared stash requires a writable native realm"));
     }

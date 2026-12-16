@@ -1233,21 +1233,27 @@ mod stop_signals {
     }
 }
 
-fn apply_tcpip_runtime_profile(mut config: tcpip::Config, runtime_profile: RuntimeProfile) -> tcpip::Config {
+fn apply_tcpip_runtime_profile(
+    mut config: tcpip::Config,
+    runtime_profile: RuntimeProfile,
+) -> Result<tcpip::Config, data_source::DataProfileMismatch> {
     config.runtime_profile = runtime_profile;
-    config.data_root = config.data_root.with_data_profile(runtime_profile.data_profile);
-    config
+    config.data_root = config.data_root.with_data_profile(runtime_profile.data_profile)?;
+    Ok(config)
 }
 
-fn apply_realm_runtime_profile(mut config: realm::Config, runtime_profile: RuntimeProfile) -> realm::Config {
+fn apply_realm_runtime_profile(
+    mut config: realm::Config,
+    runtime_profile: RuntimeProfile,
+) -> Result<realm::Config, data_source::DataProfileMismatch> {
     config.runtime_profile = runtime_profile;
-    config.data_root = config.data_root.with_data_profile(runtime_profile.data_profile);
-    config
+    config.data_root = config.data_root.with_data_profile(runtime_profile.data_profile)?;
+    Ok(config)
 }
 
 fn serve_tcpip(args: impl Iterator<Item = OsString>, runtime_profile: RuntimeProfile) -> Result<(), Box<dyn Error>> {
     let (config, exit_on_input_end, shared_stash) = parse_tcpip_config(args)?;
-    let config = apply_tcpip_runtime_profile(config, runtime_profile);
+    let config = apply_tcpip_runtime_profile(config, runtime_profile)?;
     let stop = d2_server::host::StopHandle::default();
     install_stop_handlers(&stop)?;
     if exit_on_input_end {
@@ -1272,7 +1278,13 @@ fn serve_control(args: impl Iterator<Item = OsString>, runtime_profile: RuntimeP
             return ExitCode::from(control::EXIT_USAGE);
         }
     };
-    let data_root = data_root.with_data_profile(runtime_profile.data_profile);
+    let data_root = match data_root.with_data_profile(runtime_profile.data_profile) {
+        Ok(data_root) => data_root,
+        Err(error) => {
+            eprintln!("{error}");
+            return ExitCode::from(control::EXIT_USAGE);
+        }
+    };
     d2_server::frame_pacing::raise_priority();
     let started = (|| -> Result<_, Box<dyn Error>> {
         let interrupt = d2_server::host::StopHandle::default();
@@ -1621,7 +1633,7 @@ fn parse_tcpip_config(
 
 fn serve_realm(args: impl Iterator<Item = OsString>, runtime_profile: RuntimeProfile) -> Result<(), Box<dyn Error>> {
     let (config, shared_stash) = parse_realm_options(args)?;
-    let config = apply_realm_runtime_profile(config, runtime_profile);
+    let config = apply_realm_runtime_profile(config, runtime_profile)?;
     if shared_stash {
         realm::serve_with_stash(config, true)?;
     } else {

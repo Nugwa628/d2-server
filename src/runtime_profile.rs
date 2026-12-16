@@ -129,12 +129,18 @@ pub fn resolve_runtime_profile(
     let mod_rules = single_declared("game rules", mod_rules.into_iter())?;
 
     let base = RuntimeProfile::from_native_flag(d2r_flag);
-    if d2r_flag {
-        if let Some(explicit) = cli.data_profile.filter(|profile| !profile.is_d2r_schema()) {
-            return Err(format!("--d2r cannot be combined with --data-profile {explicit}"));
-        }
-    }
     let data_profile = cli.data_profile.or(mod_profile).unwrap_or(base.data_profile);
+    if d2r_flag && !data_profile.is_d2r_schema() {
+        let declaring_mod = mods.iter().find(|decl| decl.data_profile == Some(data_profile));
+        return Err(match (cli.data_profile, declaring_mod) {
+            (Some(_), _) => format!("--d2r cannot be combined with --data-profile {data_profile}"),
+            (None, Some(decl)) => format!(
+                "--d2r cannot be combined with data profile {data_profile} declared by mod {}",
+                decl.mod_id
+            ),
+            (None, None) => format!("--d2r cannot be combined with data profile {data_profile}"),
+        });
+    }
     let game_rules = cli.game_rules.or(mod_rules).unwrap_or(GameRules::default_for_profile(data_profile));
     Ok(RuntimeProfile::new(data_profile, game_rules))
 }
@@ -210,6 +216,20 @@ mod tests {
         let cli = ProfileOverrides { data_profile: Some(DataProfile::Legacy114d), game_rules: None };
         let error = resolve_runtime_profile(cli, &[], true).unwrap_err();
         assert!(error.contains("--d2r cannot be combined with --data-profile legacy-114d"), "{error}");
+    }
+
+    #[test]
+    fn d2r_flag_conflicts_with_a_legacy_profile_declared_by_a_mod() {
+        let mods = [decl("m", Some(DataProfile::Legacy114d), None)];
+        let error = resolve_runtime_profile(ProfileOverrides::default(), &mods, true).unwrap_err();
+        assert!(error.contains("--d2r cannot be combined with data profile legacy-114d declared by mod m"), "{error}");
+        assert!(resolve_runtime_profile(ProfileOverrides::default(), &mods, false).is_ok());
+        // Rules-only declarations name no data profile and leave --d2r alone.
+        let rules_only = [decl("m", None, Some("classic-113c"))];
+        assert!(resolve_runtime_profile(ProfileOverrides::default(), &rules_only, true).is_ok());
+        // A D2R profile from the command line replaces the mod's legacy one.
+        let cli = ProfileOverrides { data_profile: Some(DataProfile::D2r34Vanilla), game_rules: None };
+        assert_eq!(resolve_runtime_profile(cli, &mods, true), Ok(RuntimeProfile::d2r34_vanilla()));
     }
 
     #[test]

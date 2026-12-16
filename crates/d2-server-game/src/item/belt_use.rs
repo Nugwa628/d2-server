@@ -1020,6 +1020,13 @@ pub(crate) fn use_on_item_in_area(
     use_in_area_with(st, game, client, in_town, town_portal, |loot, drinker| loot.use_item_on_item(client, drinker, packet))
 }
 
+/// The classic rules refuse item use while a trade partner is attached; the D2R 3.4 rules do not.
+pub(crate) fn trade_blocks_use(rules: &crate::monster::live::Rules, units: &[Unit], interact: Option<(u8, u32)>) -> bool {
+    !rules.uses_d2r34_rules()
+        && matches!(interact, Some((UNIT_PLAYER, guid))
+            if units.iter().any(|u| u.kind == u32::from(UNIT_PLAYER) && u.guid == guid && u.client.is_some()))
+}
+
 fn use_in_area_with(
     st: &mut crate::monster::live::State,
     game: &mut Game,
@@ -1078,9 +1085,7 @@ fn use_in_area_with(
         })
     });
     // Resolve the legacy trade partner at use time, including casts started before the request.
-    let trade_blocks_use = !st.rules.uses_d2r_data()
-        && matches!(loot.inventory(client).interact, Some((UNIT_PLAYER, guid))
-            if st.units.iter().any(|u| u.kind == u32::from(UNIT_PLAYER) && u.guid == guid && u.client.is_some()));
+    let trade_blocks_use = trade_blocks_use(&st.rules, &st.units, loot.inventory(client).interact);
     let (player, merc, golem) = triple_mut(&mut st.units, index, merc_index, golem_index);
     let blood_golem = golem.zip(blood_golem_param5);
     let unit = player.id;

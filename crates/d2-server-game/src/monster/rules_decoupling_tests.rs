@@ -247,3 +247,30 @@ fn loot_and_inventories_take_the_game_profile_over_the_shared_bank() {
         assert_eq!(inventory.runtime_profile(), profile);
     }
 }
+
+#[test]
+fn trade_use_restriction_follows_the_game_rules_not_the_table_layout() {
+    use crate::item::belt_use::trade_blocks_use;
+    use crate::item::pickup::UNIT_PLAYER;
+    for (profile, d2r34) in profiles() {
+        let area = field(CombatRules::default(), profile);
+        let rules = area.st.rules.clone();
+        let player = area.st.units.iter().find(|u| u.client.is_some()).expect("a connected player");
+        assert_eq!(player.kind, u32::from(UNIT_PLAYER));
+        let partner = Some((UNIT_PLAYER, player.guid));
+        assert!(rules.uses_d2r_data());
+        assert_eq!(trade_blocks_use(&rules, &area.st.units, partner), !d2r34, "{profile}");
+        assert!(!trade_blocks_use(&rules, &area.st.units, None), "{profile}");
+        assert!(!trade_blocks_use(&rules, &area.st.units, Some((UNIT_PLAYER, player.guid.wrapping_add(1)))), "{profile}");
+    }
+}
+
+#[test]
+fn point_cast_coordinate_validation_follows_the_game_rules_not_the_table_layout() {
+    use crate::character::live_world::point_cast_needs_coordinate_check;
+    for (profile, d2r34) in profiles() {
+        let rules = field(CombatRules::default(), profile).st.rules.clone();
+        assert!(rules.uses_d2r_data());
+        assert_eq!(point_cast_needs_coordinate_check(&rules), !d2r34, "{profile}");
+    }
+}
