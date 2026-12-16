@@ -71,6 +71,9 @@ pub(super) mod spell {
     pub(crate) const FIREBALL: i32 = 10;
     pub(crate) const EXPLOSIVE_POTION: i32 = 11;
 }
+/// The skill and level the 1.13c item spell 10 casts.
+pub(crate) const CLASSIC_ITEM_SKILL: i32 = 47;
+pub(crate) const CLASSIC_ITEM_SKILL_LEVEL: i32 = 1;
 /// Skill points, stamina, stamina recovery and item value stats.
 const STAT_NEWSKILLS: u32 = 5;
 const STAMINA: u32 = 10;
@@ -191,6 +194,8 @@ pub(crate) struct BeltUse {
     pub(crate) merc_regen: Option<u32>,
     /// Mark the player's current skill action as executed.
     pub(crate) do_done: bool,
+    /// A skill and level the use casts through the area.
+    pub(crate) cast_skill: Option<(i32, i32)>,
 }
 
 /// Scale life restoration by player class (`charstats.txt` `HealthPotionPercent`).
@@ -577,7 +582,7 @@ impl Loot {
                     let item = &self.inventory(client).items[index];
                     Ok(add_item_value_to_stat(tables, item, out))
                 }
-                spell::FIREBALL => Err("ItemCastFireballOnTarget"),
+                spell::FIREBALL => classic_item_spell(tables, row, out),
                 _ => Err("ItemSkillCastExplosivePotionSkill"),
             }
         };
@@ -616,6 +621,16 @@ impl Loot {
         self.unported.extend(unported);
         false
     }
+}
+
+/// Spell 10 under the classic 1.13c rules casts skill 47 for every item but the Book of Skill.
+pub(crate) fn classic_item_spell(tables: &super::tables::ItemTables, row: &super::tables::ItemRow, out: &mut BeltUse) -> Result<bool, &'static str> {
+    let code = row.code_bytes();
+    if tables.game_rules().is_classic_113c_extended() && code != [0; 4] && code != *b"ass " {
+        out.cast_skill = Some((CLASSIC_ITEM_SKILL, CLASSIC_ITEM_SKILL_LEVEL));
+        return Ok(true);
+    }
+    Err("ItemCastFireballOnTarget")
 }
 
 /// Add the item's nonzero value to the player's base stat selected by the item's file index.
@@ -1224,7 +1239,7 @@ fn use_in_area_with(
         merc_state_event: outcome.merc_state_event,
         merc_regen: outcome.merc_regen,
         respec: outcome.respec,
-        cast_skill: None,
+        cast_skill: outcome.cast_skill,
     })
 }
 
