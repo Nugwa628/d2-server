@@ -71,7 +71,11 @@ impl SharedStash {
     pub(crate) fn load(tables: &NativeTables, bytes: Vec<u8>, revision: Option<u64>) -> io::Result<Self> {
         let realm = revision.is_some();
         let data = if bytes.is_empty() && revision == Some(0) {
-            Stash::empty_bytes()
+            if tables.data_profile().is_extended() {
+                Stash::empty_extended_bytes()
+            } else {
+                Stash::empty_bytes()
+            }
         } else {
             bytes.clone()
         };
