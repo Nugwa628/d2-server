@@ -1071,11 +1071,9 @@ pub(crate) fn roll_forced_magic_affix(t: &ItemTables, item: &mut Item, forced: F
         suffix = roll_magic_affix(t, item, true, exclude, true, false, forced.prefix[0], 0);
         item.suffixes[0] = suffix;
     }
-    if prefix == 0 && suffix == 0 {
-        // No eligible affix remains.
-        item.unported.push("ItemRollForcedMagicAffix halt (no affix)");
+    if prefix != 0 || suffix != 0 {
+        item.flags &= !flag::IDENTIFIED;
     }
-    item.flags &= !flag::IDENTIFIED;
 }
 
 /// Check affix eligibility for the base item.

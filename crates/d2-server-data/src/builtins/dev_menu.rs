@@ -7,8 +7,8 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use d2_mod::net::builtin_wire::dev_menu as wire;
 use d2_mod::{
-    BridgeError, HookFlow, LifecycleFrameTick, LogLevel, ModContext, ModNetTarget, ModPlugin, ModResult, Phase,
-    PluginMetadata, SessionPolicy,
+    BridgeError, HookFlow, LifecycleFrameTick, LifecycleWorldEnter, LifecycleWorldLeave, LogLevel, ModContext, ModNetTarget, ModPlugin,
+    ModResult, Phase, PluginMetadata, SessionPolicy,
 };
 
 use super::BuiltinConfigStore;
@@ -125,23 +125,23 @@ struct DevMenuPlugin {
     store: Arc<BuiltinConfigStore>,
     host: DevMenuHostSlot,
     frame: Arc<AtomicU64>,
-    last_request: Mutex<BTreeMap<u32, u64>>,
+    last_request: Arc<Mutex<BTreeMap<u32, u64>>>,
     catalog: Catalog,
 }
 
 impl DevMenuPlugin {
     fn new(store: Arc<BuiltinConfigStore>, host: DevMenuHostSlot) -> Self {
-        Self { store, host, frame: Arc::default(), last_request: Mutex::default(), catalog: Catalog::default() }
+        Self { store, host, frame: Arc::default(), last_request: Arc::default(), catalog: Catalog::default() }
     }
 
     fn rate_limited(&self, player: u32) -> bool {
         let now = self.frame.load(Ordering::Relaxed);
         let mut last = self.last_request.lock().unwrap_or_else(|e| e.into_inner());
-        if last.get(&player).is_some_and(|&at| now.saturating_sub(at) < COOLDOWN_FRAMES) {
+        if last.get(&player).is_some_and(|&at| now >= at && now - at < COOLDOWN_FRAMES) {
             return true;
         }
         if last.len() >= PRUNE_ABOVE {
-            last.retain(|_, &mut at| now.saturating_sub(at) < COOLDOWN_FRAMES);
+            last.retain(|_, &mut at| now >= at && now - at < COOLDOWN_FRAMES);
         }
         last.insert(player, now);
         false
@@ -272,6 +272,20 @@ impl ModPlugin for DevMenuPlugin {
             frame.store(tick.frame_index, Ordering::Relaxed);
             HookFlow::Continue
         });
+        let enter_frame = Arc::clone(&self.frame);
+        let enter_last = Arc::clone(&self.last_request);
+        ctx.register_hook::<LifecycleWorldEnter, _>(Phase::Before, 0, move |_| {
+            enter_frame.store(0, Ordering::Relaxed);
+            enter_last.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            HookFlow::Continue
+        });
+        let leave_frame = Arc::clone(&self.frame);
+        let leave_last = Arc::clone(&self.last_request);
+        ctx.register_hook::<LifecycleWorldLeave, _>(Phase::Before, 0, move |_| {
+            leave_frame.store(0, Ordering::Relaxed);
+            leave_last.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            HookFlow::Continue
+        });
         Ok(())
     }
 
@@ -302,8 +316,8 @@ pub(super) fn create(store: Arc<BuiltinConfigStore>) -> Box<dyn ModPlugin> {
 mod tests {
     use super::*;
     use d2_mod::{
-        BuiltinPluginRegistry, HookRegistry, LifecycleFrameTickPayload, ModManager, ModManifest, ModNetSender, ModWorldBridge,
-        OutboundModMessage,
+        BuiltinPluginRegistry, HookRegistry, LifecycleFrameTickPayload, LifecycleWorldEnterPayload, LifecycleWorldLeavePayload,
+        ModManager, ModManifest, ModNetSender, ModWorldBridge, OutboundModMessage,
     };
 
     use d2_mod::net::builtin_wire::dev_menu::MAX_STAT_ID;
@@ -752,6 +766,22 @@ mod tests {
         assert_eq!(status(&limited), STATUS_RATE_LIMITED);
         assert_eq!(status(&rig.request_at(100 + COOLDOWN_FRAMES, HOST_SEAT, &stat_req(1, 3))), STATUS_OK);
         assert_eq!(rig.calls(), ["stat 7 1 1", "stat 7 1 3"]);
+    }
+
+    #[test]
+    fn rate_limit_resets_across_game_rejoin_and_frame_counter_reset() {
+        let mut rig = Rig::new(SessionPolicy::SinglePlayer, &sample(), true);
+        assert_eq!(status(&rig.request_at(21_000, HOST_SEAT, &stat_req(1, 1))), STATUS_OK);
+        assert_eq!(status(&rig.request_at(5, HOST_SEAT, &stat_req(1, 2))), STATUS_OK);
+        assert_eq!(status(&rig.request_at(6, HOST_SEAT, &stat_req(1, 3))), STATUS_RATE_LIMITED);
+        assert_eq!(status(&rig.request_at(5 + COOLDOWN_FRAMES, HOST_SEAT, &stat_req(1, 4))), STATUS_OK);
+
+        rig.hooks.dispatch::<LifecycleWorldLeave>(&mut LifecycleWorldLeavePayload { area_id: 1 });
+        assert_eq!(status(&rig.request_at(5 + COOLDOWN_FRAMES, HOST_SEAT, &stat_req(1, 5))), STATUS_OK);
+
+        rig.hooks.dispatch::<LifecycleWorldEnter>(&mut LifecycleWorldEnterPayload { area_id: 1, act: 0, difficulty: 0 });
+        assert_eq!(status(&rig.request_at(5 + COOLDOWN_FRAMES, HOST_SEAT, &stat_req(1, 6))), STATUS_OK);
+        assert_eq!(rig.calls(), ["stat 7 1 1", "stat 7 1 2", "stat 7 1 4", "stat 7 1 5", "stat 7 1 6"]);
     }
 
     #[test]

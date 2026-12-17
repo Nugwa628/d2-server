@@ -35,6 +35,8 @@ const UNIT_ITEM: u8 = 4;
 const FRAME_MILLIS: u64 = 40;
 /// Object class required for stash transactions.
 const STASH_CLASS: i32 = 0x10b;
+/// Horadric Cube item code.
+const CUBE_CODE: u32 = u32::from_le_bytes(*b"box ");
 /// Stash cap and carried gold allowance per level.
 const STASH_GOLD_LIMIT: i32 = 2_500_000;
 const GOLD_PER_LEVEL: i32 = 10_000;
@@ -293,38 +295,40 @@ impl LiveWorld {
         })
     }
 
+    fn stash_cube_ready(&self, index: usize, guid: u32) -> bool {
+        let act = self.client_act(index);
+        let object_class = self.act_slot(act).world.object(guid).map(|object| object.class);
+        let has_cube = self
+            .area
+            .st
+            .loot
+            .as_ref()
+            .and_then(|loot| loot.inventories.iter().find(|inventory| inventory.client == index))
+            .is_some_and(inventory_has_horadric_cube);
+        allow_stash_cube_transmute(object_class, has_cube)
+    }
+
     /// Handle 0x4F before the next frame. The button precedes the gold amount, high word first.
-    /// Stash buttons require an object and cube buttons require an item.
+    /// Stash buttons require an object and cube buttons require an item or an open stash with a cube.
     pub(super) fn click_button(&mut self, index: usize, packet: &[u8]) {
         let half = |at: usize| u32::from(u16::from_le_bytes([packet[at], packet[at + 1]]));
         let button = half(1) as u16;
         let gold = half(5) | (half(3) << 16);
-        if let Some((kind, guid)) = self.interaction_target(index) {
-            match button {
-                0x12..=0x14 => {
-                    if kind == UNIT_OBJECT {
-                        self.stash_gold(index, button, gold as i32, guid);
-                    }
-                    return;
-                }
-                0x17 if kind == UNIT_ITEM => {
-                    self.cube_close(index);
-                    return;
-                }
-                0x18 if kind == UNIT_ITEM => {
-                    self.cube_transmute(index);
-                    return;
-                }
-                0x17..=0x18 => return,
-                _ if kind != UNIT_PLAYER => {
-                    self.game.clients[index].queue_packet(&ServerMessage::TradeAction(s2c::TradeAction { action: 0x0d }).encode());
-                    return;
-                }
-                _ => {}
+        let target = self.interaction_target(index);
+        let stash_cube_ready = matches!(target, Some((UNIT_OBJECT, guid)) if button == 0x18 && self.stash_cube_ready(index, guid));
+        match classify_button(target, button, gold, stash_cube_ready) {
+            ButtonAction::StashGold { button, amount, guid } => self.stash_gold(index, button, amount, guid),
+            ButtonAction::CubeClose => self.cube_close(index),
+            ButtonAction::CubeTransmute => self.cube_transmute(index),
+            ButtonAction::Ignore => {}
+            ButtonAction::TradeCancel => {
+                self.game.clients[index].queue_packet(&ServerMessage::TradeAction(s2c::TradeAction { action: 0x0d }).encode());
+            }
+            ButtonAction::Trade => {
+                let frame = self.game.frame.wrapping_add(1);
+                self.with_trade(|trade, traders, replies, items| trade.click_button_with(index, button, gold, frame, traders, replies, items));
             }
         }
-        let frame = self.game.frame.wrapping_add(1);
-        self.with_trade(|trade, traders, replies, items| trade.click_button_with(index, button, gold, frame, traders, replies, items));
     }
 
     /// Require the stash (class 0x10b) and player to be in town. Button 0x12 closes, 0x13
@@ -696,4 +700,113 @@ fn native_trade_reset_and_cancel_keep_skill_owners_on_rejoin() {
     let rejoined = LiveHotkeys::from_saved_image(&keys, Some(items));
     assert_eq!(rejoined.slots[0].item_guid, items[1].guid);
     assert_eq!(rejoined.slots[1].item_guid, items[0].guid);
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ButtonAction {
+    StashGold { button: u16, amount: i32, guid: u32 },
+    CubeClose,
+    CubeTransmute,
+    Ignore,
+    TradeCancel,
+    Trade,
+}
+
+fn inventory_has_horadric_cube(inventory: &crate::item::pickup::Inventory) -> bool {
+    inventory.items.iter().any(|item| item.code == CUBE_CODE)
+}
+
+fn allow_stash_cube_transmute(object_class: Option<i32>, has_cube: bool) -> bool {
+    object_class == Some(STASH_CLASS) && has_cube
+}
+
+fn classify_button(target: Option<(u8, u32)>, button: u16, gold: u32, stash_cube_ready: bool) -> ButtonAction {
+    let Some((kind, guid)) = target else {
+        return ButtonAction::Trade;
+    };
+    match button {
+        0x12..=0x14 if kind == UNIT_OBJECT => ButtonAction::StashGold { button, amount: gold as i32, guid },
+        0x12..=0x14 => ButtonAction::Ignore,
+        0x17 if kind == UNIT_ITEM => ButtonAction::CubeClose,
+        0x18 if kind == UNIT_ITEM || (kind == UNIT_OBJECT && stash_cube_ready) => ButtonAction::CubeTransmute,
+        0x17..=0x18 => ButtonAction::Ignore,
+        _ if kind != UNIT_PLAYER => ButtonAction::TradeCancel,
+        _ => ButtonAction::Trade,
+    }
+}
+
+#[test]
+fn button_0x18_allows_cube_transmute_while_stash_open_with_cube_only() {
+    use crate::item::{
+        drop::quality,
+        generate::{GenContext, create_item_instance},
+        ground::LootData,
+        tables::{ITEMS_STRIDE, ITEMTYPES_STRIDE, ItemRow, ItemTables, ItemTypeRow},
+    };
+
+    let mut types = vec![ItemTypeRow(vec![0u8; ITEMTYPES_STRIDE]); 53];
+    types[52].0[..4].copy_from_slice(b"misc");
+    let mut box_row = vec![0u8; ITEMS_STRIDE];
+    box_row[0x80..0x84].copy_from_slice(b"box ");
+    box_row[0x10F] = 2;
+    box_row[0x110] = 2;
+    box_row[0x113] = 1;
+    box_row[0x11E..0x120].copy_from_slice(&52i16.to_le_bytes());
+    let mut potion_row = vec![0u8; ITEMS_STRIDE];
+    potion_row[0x80..0x84].copy_from_slice(b"hp1 ");
+    potion_row[0x10F] = 1;
+    potion_row[0x110] = 1;
+    potion_row[0x113] = 1;
+    potion_row[0x11E..0x120].copy_from_slice(&52i16.to_le_bytes());
+    let tables = ItemTables::synthetic(vec![ItemRow(box_row), ItemRow(potion_row)], types, Vec::new());
+    let mut loot = Loot::new(std::sync::Arc::new(LootData::new(tables.clone())), 1);
+    let make = |loot: &mut Loot, class_id: i32| {
+        let ctx = GenContext {
+            class_id,
+            quality: quality::NORMAL,
+            file_index: -1,
+            flags: 0,
+            item_level: 1,
+            pos: (0, 0),
+            item_format: 0x65,
+            expansion: true,
+            difficulty: 0,
+            closed_non_ladder: false,
+            source_class: None,
+            source_is_player: false,
+        };
+        create_item_instance(&tables, loot, &ctx).unwrap()
+    };
+
+    let potion = make(&mut loot, 1);
+    loot.inventory(0).items.push(potion);
+    let stash_guid = 42;
+    let stash_target = Some((UNIT_OBJECT, stash_guid));
+    assert!(!inventory_has_horadric_cube(loot.inventory(0)));
+    assert_eq!(
+        classify_button(stash_target, 0x18, 0, allow_stash_cube_transmute(Some(STASH_CLASS), inventory_has_horadric_cube(loot.inventory(0)))),
+        ButtonAction::Ignore,
+    );
+
+    let cube = make(&mut loot, 0);
+    loot.inventory(0).items.push(cube);
+    assert!(inventory_has_horadric_cube(loot.inventory(0)));
+    assert_eq!(
+        classify_button(stash_target, 0x18, 0, allow_stash_cube_transmute(Some(STASH_CLASS), inventory_has_horadric_cube(loot.inventory(0)))),
+        ButtonAction::CubeTransmute,
+    );
+    assert_eq!(
+        classify_button(stash_target, 0x18, 0, allow_stash_cube_transmute(Some(0x10c), inventory_has_horadric_cube(loot.inventory(0)))),
+        ButtonAction::Ignore,
+    );
+    assert_eq!(
+        classify_button(stash_target, 0x18, 0, allow_stash_cube_transmute(None, inventory_has_horadric_cube(loot.inventory(0)))),
+        ButtonAction::Ignore,
+    );
+    assert_eq!(classify_button(Some((UNIT_ITEM, 7)), 0x18, 0, false), ButtonAction::CubeTransmute);
+    assert_eq!(classify_button(stash_target, 0x17, 0, true), ButtonAction::Ignore);
+    assert_eq!(
+        classify_button(stash_target, 0x12, 0, false),
+        ButtonAction::StashGold { button: 0x12, amount: 0, guid: stash_guid },
+    );
 }

@@ -262,7 +262,7 @@ fn quality_data(tables: &ItemTables, item: &Item) -> Result<Quality, String> {
         quality::LOW => Quality::Low(index),
         quality::SUPERIOR => Quality::Superior(index),
         quality::NORMAL => Quality::Normal(NormalData {
-            charm: is(item_type::CHARM).then_some(if p != 0 { (1, p) } else { (0, suffix) }),
+            charm: tables.is_charm(item.class_id).then_some(if p != 0 { (1, p) } else { (0, suffix) }),
             body_part: (is(item_type::BODY_PART) && !is(item_type::PLAYER_BODY_PART)).then_some(index),
             scroll: (is(item_type::SCROLL) || is(item_type::BOOK)).then_some(suffix),
         }),
@@ -315,4 +315,127 @@ fn stats(tables: &ItemTables, item: &Item, index: Option<usize>) -> Result<Vec<S
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::item::{
+        generate::{GenContext, ItemUnits, create_item_instance},
+        ground::{Loot, LootData},
+        tables::{ITEMS_STRIDE, ITEMTYPES_STRIDE, ItemRow, ItemTypeRow},
+    };
+    use crate::seed::Seed;
+
+    struct DummyUnits {
+        next_guid: u32,
+        seed: Seed,
+    }
+
+    impl ItemUnits for DummyUnits {
+        fn create_item_unit(&mut self) -> (u32, Seed, Seed) {
+            self.next_guid += 1;
+            let s1 = Seed::from_initial(self.seed.draw().max(1));
+            let s2 = Seed::from_initial(self.seed.draw().max(1));
+            (self.next_guid, s1, s2)
+        }
+    }
+
+    fn type_row(code: &[u8; 4], equiv1: i16, normal: bool, beltable: bool) -> ItemTypeRow {
+        let mut raw = vec![0u8; ITEMTYPES_STRIDE];
+        raw[..4].copy_from_slice(code);
+        raw[4..6].copy_from_slice(&equiv1.to_le_bytes());
+        raw[0x15] = u8::from(normal);
+        raw[0x16] = u8::from(beltable);
+        ItemTypeRow(raw)
+    }
+
+    fn item_row(code: &[u8; 4], version: u16, item_type: i16, compact: bool, belt: u8) -> ItemRow {
+        let mut raw = vec![0u8; ITEMS_STRIDE];
+        raw[0x80..0x84].copy_from_slice(code);
+        raw[0xF6..0xF8].copy_from_slice(&version.to_le_bytes());
+        raw[0x10F] = 1;
+        raw[0x110] = 1;
+        raw[0x113] = 1;
+        raw[0x11E..0x120].copy_from_slice(&item_type.to_le_bytes());
+        raw[0x130] = belt;
+        raw[0x131] = u8::from(belt != 0);
+        raw[0x133] = 1;
+        raw[0x143] = u8::from(compact);
+        ItemRow(raw)
+    }
+
+    fn synthetic_tables() -> ItemTables {
+        let mut types = vec![ItemTypeRow(vec![0u8; ITEMTYPES_STRIDE]); 273];
+        types[9] = type_row(b"poti", 52, true, true);
+        types[13] = type_row(b"char", 52, false, false);
+        types[52] = type_row(b"misc", 0, false, false);
+        types[76] = type_row(b"hpot", 9, true, true);
+        types[117] = type_row(b"grtz", 13, false, false);
+        types[255] = type_row(b"bb@b", 76, true, true);
+        types[271] = type_row(b"bc@c", 9, true, true);
+        types[272] = type_row(b"b!@B", 9, true, true);
+        let items = vec![
+            item_row(b"u@+ ", 100, 117, false, 0),
+            item_row(b"b@b ", 0, 255, true, 1),
+            item_row(b"c@c ", 0, 271, true, 1),
+            item_row(b"!@B ", 0, 272, true, 0),
+        ];
+        ItemTables::synthetic(items, types, Vec::new())
+    }
+
+    fn normal_ctx(class_id: i32) -> GenContext {
+        GenContext {
+            class_id,
+            quality: quality::NORMAL,
+            file_index: -1,
+            flags: 0,
+            item_level: 1,
+            pos: (0, 0),
+            item_format: 0x65,
+            expansion: true,
+            difficulty: 0,
+            closed_non_ladder: false,
+            source_class: None,
+            source_is_player: false,
+        }
+    }
+
+    #[test]
+    fn normal_charm_without_magic_affixes_and_version_zero_misc_round_trip_cleanly() {
+        let tables = synthetic_tables();
+        let mut units = DummyUnits { next_guid: 26, seed: Seed::from_initial(0x1234_5678) };
+
+        let mut charm = create_item_instance(&tables, &mut units, &normal_ctx(0)).expect("normal charm created");
+        assert!(charm.unported.is_empty(), "normal charm without magic affixes must not set unported: {:?}", charm.unported);
+        assert_ne!(charm.flags & flag::IDENTIFIED, 0);
+        charm.mode = mode::CONTAINER;
+        charm.page = 0;
+        let saved_charm = snapshot(&tables, &charm).expect("normal charm snapshots cleanly");
+        assert_eq!(saved_charm.item.code, *b"u@+ ");
+        assert_eq!(saved_charm.item.ext.as_ref().map(|e| &e.quality), Some(&Quality::Normal(NormalData { charm: Some((0, 0)), body_part: None, scroll: None })));
+
+        let mut loot = Loot::new(Arc::new(LootData::new(tables.clone())), 1);
+        let mut restored = loot.create_from_save(&saved_charm.item).expect("normal charm restores from save");
+        restored.mode = mode::CONTAINER;
+        restored.page = 0;
+        bind(&tables, std::slice::from_mut(&mut restored), std::slice::from_ref(&saved_charm)).expect("normal charm binds cleanly");
+        assert_eq!(snapshot(&tables, &restored).expect("re-snapshot normal charm"), saved_charm);
+
+        for (class_id, expected_code) in [(1, *b"b@b "), (2, *b"c@c "), (3, *b"!@B ")] {
+            let mut misc = create_item_instance(&tables, &mut units, &normal_ctx(class_id)).expect("version=0 misc item created");
+            assert!(misc.unported.is_empty(), "version=0 misc item must not set unported: {:?}", misc.unported);
+            assert_eq!(misc.version, 0x65);
+            misc.mode = mode::CONTAINER;
+            misc.page = 0;
+            let saved = snapshot(&tables, &misc).expect("version=0 compact misc snapshots cleanly");
+            assert_eq!(saved.item.code, expected_code);
+            assert!(saved.item.ext.is_none(), "compact misc item must stay compact");
+            let mut restored = loot.create_from_save(&saved.item).expect("version=0 misc restores from save");
+            restored.mode = mode::CONTAINER;
+            restored.page = 0;
+            bind(&tables, std::slice::from_mut(&mut restored), std::slice::from_ref(&saved)).expect("version=0 misc binds cleanly");
+            assert_eq!(snapshot(&tables, &restored).expect("re-snapshot version=0 misc"), saved);
+        }
+    }
 }
