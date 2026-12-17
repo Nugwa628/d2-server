@@ -12,7 +12,7 @@ use d2_mod::net::StateTimer;
 use d2_save::stash::Stash;
 
 use super::states::{StateMask, UnitStates};
-use super::{Area, UNIT_MONSTER, UNIT_PLAYER, mode};
+use super::{Area, UNIT_MONSTER, UNIT_PLAYER};
 use crate::character::live_world::shared_stash::{self, named_tabs::ItemFilter};
 use crate::item::{
     bridge_move::{self, LocalPlace},
@@ -492,13 +492,7 @@ impl Area {
                 let _ = self.set_corpse_airborne(unit_id, airborne);
             }
             BridgeOp::Land { unit_id, x, y, room } => {
-                if let Some(u) = self.st.units.iter_mut().find(|u| u.kind == UNIT_MONSTER && u.guid == unit_id && u.mode == mode::DEAD) {
-                    u.pos = (x, y);
-                    if let Some(r) = room {
-                        u.room = Some(r as u32);
-                    }
-                    u.airborne = false;
-                }
+                self.apply_landed_corpse(unit_id, x, y, room);
             }
         }
     }
