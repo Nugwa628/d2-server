@@ -231,7 +231,7 @@ impl LiveWorld {
     }
 
     fn apply_account_stash_move(&mut self, peer: Peer, account: &mut dyn AccountStash, action: Action) {
-        let applied = account.stash_mut().and_then(|stash| self.apply_shared_stash(peer, stash, action));
+        let applied = account.stash_mut().and_then(|stash| self.apply_shared_stash_remote(peer, stash, action));
         match applied {
             Ok(true) => {
                 if let Err(error) = account.edited() {

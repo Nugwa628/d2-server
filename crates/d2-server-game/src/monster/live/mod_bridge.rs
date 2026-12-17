@@ -184,7 +184,7 @@ impl LiveAreaBridgeState {
         let inv = loot.inventory(player.client);
         let item = inv.items.iter().find(|i| i.guid == req.item_unit_id).ok_or(BridgeError::UnknownUnit(req.item_unit_id))?;
         let from = bridge_move::item_location(tables, item).ok_or(BridgeError::UnknownUnit(req.item_unit_id))?;
-        let (item_class, item_cell) = (item.class_id, (item.pos.0 as u8, item.pos.1 as u8));
+        let (item_class, item_cell, socketed_empty) = (item.class_id, (item.pos.0 as u8, item.pos.1 as u8), item.socketed.is_empty());
         let at = |page| LocalPlace::Grid { page, x: req.x, y: req.y };
         let place = match req.to {
             ItemLocation::Inventory => at(PAGE_INVENTORY),
@@ -198,10 +198,19 @@ impl LiveAreaBridgeState {
                     ItemLocation::Stash => Tab::Personal,
                     _ => return Err(BridgeError::Denied("only backpack and personal stash items go to the shared stash".to_owned())),
                 };
-                self.require_stash_access(req.player_unit_id)?;
+                if source == Tab::Personal {
+                    self.require_stash_access(req.player_unit_id)?;
+                }
                 let view = self.shared_for(req.player_unit_id)?;
                 let from_slot = Slot { tab: source, x: item_cell.0, y: item_cell.1 };
-                let action = shared_stash::plan_deposit(tables, &view.stash, &view.filters, from_slot, item_class, (page, req.x, req.y))?;
+                let action = if page == shared_stash::MOD_MATERIALS_PAGE {
+                    if source != Tab::Backpack {
+                        return Err(BridgeError::Denied("only backpack items deposit into the materials tab".to_owned()));
+                    }
+                    shared_stash::plan_material_deposit(tables, &view.stash, from_slot, item_class, socketed_empty)?
+                } else {
+                    shared_stash::plan_deposit(tables, &view.stash, &view.filters, from_slot, item_class, (page, req.x, req.y))?
+                };
                 self.queue_stash_move(action)?;
                 return Ok(MoveItemOutcome::Moved { from, to: req.to });
             }

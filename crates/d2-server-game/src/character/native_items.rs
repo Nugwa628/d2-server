@@ -64,8 +64,8 @@ pub(super) fn read_record(record: &Record, filler: bool, tables: &dyn SaveTables
     {
         return Err(invalid("invalid native socket tree"));
     }
-    if item.mode == MODE_STORED && !matches!(item.page, 1 | 4 | 5) {
-        return Err(invalid("native item outside backpack, cube or stash"));
+    if item.mode == MODE_STORED && !matches!(item.page, 1 | 4 | 5 | 6 | 7) {
+        return Err(invalid("native item outside backpack, cube, stash or extra page"));
     }
     if d2r_from_item(&item, &d2r, pad_bits, version(tables), tables).map_err(invalid)? != record.item {
         return Err(invalid("native item cannot be represented losslessly"));
@@ -223,7 +223,9 @@ fn inventory(tables: &ItemTables, items: &[Item]) -> Result<Vec<SavedItem>, Stri
         .iter()
         .map(|item| {
             if !matches!(item.mode, mode::CONTAINER | mode::EQUIPMENT | mode::CURSOR | mode::BELT)
-                || (item.mode == mode::CONTAINER && !matches!(item.page, 0 | 3 | 4))
+                || (item.mode == mode::CONTAINER
+                    && !matches!(item.page, 0 | 3 | 4)
+                    && !tables.inventory_grids.is_extra_page(item.page))
             {
                 return Err("unrepresentable native inventory placement".into());
             }

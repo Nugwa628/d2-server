@@ -214,3 +214,34 @@ fn native_death_and_room_retirement_keep_the_filler_record() {
     assert_eq!(recovered.socketed, original.socketed);
     assert_eq!(recovered.d2r, original.d2r);
 }
+
+#[test]
+fn native_extra_page_item_round_trips_through_save_and_reload() {
+    use crate::item::inventory_grid::{ExtraPage, GridRect};
+
+    let mut plain = loot();
+    let extra_item = make_item(&plain.data.tables, 91, b"rin ", mode::CONTAINER, 6, 0);
+    assert!(inventory(&plain.data.tables, &[extra_item.clone()]).is_err(), "vanilla grids reject page 6");
+
+    let mut tables = plain.data.tables.clone();
+    tables.inventory_grids = tables
+        .inventory_grids
+        .clone()
+        .with_extra_pages(vec![ExtraPage::new(6, 10, 6, vec![GridRect::new(0, 0, 10, 4)]).unwrap()])
+        .unwrap();
+    let mut with_extra = Loot::new(Arc::new(LootData::new(tables)), 42);
+    let mut placed = make_item(&with_extra.data.tables, 91, b"rin ", mode::CONTAINER, 6, 0);
+    placed.pos = (3, 4);
+    let captured = inventory(&with_extra.data.tables, &[placed]).unwrap();
+    assert_eq!(captured[0].item.page, 7);
+    assert_eq!((captured[0].item.x, captured[0].item.y), (3, 4));
+
+    let save = native_save(&captured[0]);
+    let loaded = load(&save, &Tables).unwrap();
+    assert_eq!(loaded.player, captured);
+    loaded.restore_player(&mut with_extra, 0, 0, 1).unwrap();
+    let restored = with_extra.inventory(0).items[0].clone();
+    assert_eq!((restored.mode, restored.page, restored.pos), (mode::CONTAINER, 6, (3, 4)));
+    assert_eq!(inventory(&with_extra.data.tables, std::slice::from_ref(&restored)).unwrap(), captured);
+    assert!(loaded.restore_player(&mut plain, 0, 0, 1).is_err(), "vanilla restore rejects unconfigured page 6");
+}

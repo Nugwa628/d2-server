@@ -516,6 +516,9 @@ fn footprint(tables: &ItemTables, class_id: i32) -> Result<(u8, u8), BridgeError
     }
 }
 
+/// Sentinel shared page id used by `stash-send` to deposit into the stackable materials pool.
+pub(crate) const MOD_MATERIALS_PAGE: u8 = u8::MAX;
+
 /// Plan moving the carried `from` item of base `class_id` into shared tab `page` at `(x, y)`. The stash is not changed.
 pub(crate) fn plan_deposit(
     tables: &ItemTables,
@@ -544,6 +547,33 @@ pub(crate) fn plan_deposit(
         return Err(BridgeError::Denied("destination cells are occupied".to_owned()));
     }
     Ok(Action::Move { from, to: Slot { tab: Tab::Shared(page), x, y }, count: 0 })
+}
+
+/// Plan depositing the carried `from` item of base `class_id` into the stackable materials tab.
+pub(crate) fn plan_material_deposit(
+    tables: &ItemTables,
+    stash: &Stash,
+    from: Slot,
+    class_id: i32,
+    socketed_empty: bool,
+) -> Result<Action, BridgeError> {
+    if stash.materials.withdraw_only() {
+        return Err(BridgeError::Denied("the materials tab only allows withdrawals".to_owned()));
+    }
+    if !tables.advanced_stash_stackable(class_id) || !socketed_empty {
+        return Err(BridgeError::Denied("the item cannot be deposited into the materials tab".to_owned()));
+    }
+    let held = stash
+        .materials
+        .items
+        .iter()
+        .find(|r| class(tables, r).ok() == Some(class_id))
+        .and_then(|r| stack_count(&r.item).ok().flatten())
+        .unwrap_or(0);
+    if held >= MATERIAL_LIMIT {
+        return Err(BridgeError::Denied("the materials stack is full".to_owned()));
+    }
+    Ok(Action::Deposit { from })
 }
 
 /// Plan taking the shared item anchored at `(page, x, y)` to the carried `to` slot. Only the stash side is checked here.
@@ -837,7 +867,7 @@ impl LiveWorld {
         validate(&loot.data.tables, save, stash)
     }
 
-    pub(super) fn stash_access(&self, index: usize, inv: &Inventory) -> Option<(i32, i32)> {
+    fn stash_session_ready(&self, index: usize, inv: &Inventory) -> Option<(i32, i32)> {
         let slot = self.slots[index].as_ref()?;
         if self.game.clients[index].connection_state != super::STATE_IN_GAME
             || self.travel_pending(index)
@@ -855,6 +885,15 @@ impl LiveWorld {
         {
             return None;
         }
+        let unit = self.area.st.units.iter().find(|u| u.client == Some(index))?;
+        if unit.guid != self.game.clients[index].guid || matches!(unit.mode, pmode::DEATH | pmode::DEAD) {
+            return None;
+        }
+        Some((unit.stat(stat::LEVEL), unit.base_stats().get(&STAT_GOLDBANK).copied().unwrap_or(0)))
+    }
+
+    pub(super) fn stash_access(&self, index: usize, inv: &Inventory) -> Option<(i32, i32)> {
+        let ready = self.stash_session_ready(index, inv)?;
         let world = &self.act_slot(self.client_act(index)).world;
         let object = world.object(world.interact_info(index)?)?;
         let unit = self.area.st.units.iter().find(|u| u.client == Some(index))?;
@@ -866,12 +905,10 @@ impl LiveWorld {
             || !map.room_in_town(Some(room))
             || (local != object.room && !world.near(local).contains(&object.room))
             || distance_to_xy(unit.pos, object.position[0], object.position[1]) >= 0x33
-            || unit.guid != self.game.clients[index].guid
-            || matches!(unit.mode, pmode::DEATH | pmode::DEAD)
         {
             return None;
         }
-        Some((unit.stat(stat::LEVEL), unit.base_stats().get(&STAT_GOLDBANK).copied().unwrap_or(0)))
+        Some(ready)
     }
 
     fn stash_checkpoint(&mut self, index: usize, peer: Peer, inventory: &Inventory, bank: i32) -> io::Result<()> {
@@ -888,8 +925,23 @@ impl LiveWorld {
 
     /// A refused command consumes neither a live item ID nor a loot seed.
     pub fn apply_shared_stash(&mut self, peer: Peer, stash: &mut Stash, action: Action) -> io::Result<bool> {
+        self.apply_shared_stash_inner(peer, stash, action, true)
+    }
+
+    /// Allows one-way backpack deposits over the mod channel even when the stash chest is closed.
+    pub(crate) fn apply_shared_stash_remote(&mut self, peer: Peer, stash: &mut Stash, action: Action) -> io::Result<bool> {
+        let remote_deposit = matches!(
+            action,
+            Action::Deposit { from: Slot { tab: Tab::Backpack, .. } }
+                | Action::Move { from: Slot { tab: Tab::Backpack, .. }, to: Slot { tab: Tab::Shared(_), .. }, count: 0 }
+        );
+        self.apply_shared_stash_inner(peer, stash, action, !remote_deposit)
+    }
+
+    fn apply_shared_stash_inner(&mut self, peer: Peer, stash: &mut Stash, action: Action, require_open: bool) -> io::Result<bool> {
         let (index, inv, save) = self.stash_owner(peer)?;
-        let Some((level, personal)) = self.stash_access(index, inv) else {
+        let access = if require_open { self.stash_access(index, inv) } else { self.stash_session_ready(index, inv) };
+        let Some((level, personal)) = access else {
             return Ok(false);
         };
         let loot = self.area.st.loot.as_ref().expect("checked stash inventory");

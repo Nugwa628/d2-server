@@ -239,6 +239,11 @@ impl Loot {
                 if grid.is_some_and(|(w, h)| x < 0 || y < 0 || x > i32::from(w) - size.0 || y > i32::from(h) - size.1) {
                     return false;
                 }
+                if tables.inventory_grids.is_extra_page(page)
+                    && !tables.inventory_grids.extra_placement_allowed(page, x, y, size.0, size.1, tables.is_charm(item.class_id))
+                {
+                    return false;
+                }
                 let overlaps = inventory.items.iter().any(|other| {
                     if other.mode != mode::CONTAINER || other.page != page {
                         return false;

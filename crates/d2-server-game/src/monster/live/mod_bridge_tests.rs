@@ -224,22 +224,27 @@ fn shared_stash_deposits_validate_now_and_queue_for_the_account() {
 }
 
 #[test]
-fn shared_stash_needs_a_bound_stash_and_an_open_chest() {
+fn shared_stash_needs_a_bound_stash_and_allows_closed_chest_backpack_deposits() {
     let (mut area, _) = world(Vec::new(), &[ALICE, BOB]);
     let loot = area.st.loot.as_mut().unwrap();
     put(loot, 0, 10, PLAIN, 0, (0, 0));
+    put(loot, 0, 11, PLAIN, 4, (0, 0));
     put(loot, 1, 20, PLAIN, 0, (0, 0));
     let (results, effects) = area.with_live_world_bridge(stash_host(false, Vec::new()), |b| {
         [
+            b.move_item(request(ALICE, 11, ItemLocation::SharedStash { page: 0 }, 0, 0)),
+            b.move_item(request(ALICE, shared_stash::shared_unit_id(0, 0, 0), ItemLocation::Inventory, 1, 0)),
             b.move_item(request(ALICE, 10, ItemLocation::SharedStash { page: 0 }, 0, 0)),
             b.move_item(request(BOB, 20, ItemLocation::SharedStash { page: 0 }, 0, 0)),
             b.stash_page_info(BOB).map(|_| MoveItemOutcome::Moved { from: ItemLocation::Cursor, to: ItemLocation::Cursor }),
         ]
     });
-    assert!(matches!(results[0], Err(BridgeError::Denied(_))), "the chest is closed: {:?}", results[0]);
-    assert!(matches!(results[1], Err(BridgeError::Denied(_))), "Bob has no stash bound: {:?}", results[1]);
-    assert!(matches!(results[2], Err(BridgeError::Denied(_))));
-    assert!(effects.stash_moves.is_empty());
+    assert!(matches!(results[0], Err(BridgeError::Denied(_))), "personal stash needs an open chest: {:?}", results[0]);
+    assert!(matches!(results[1], Err(BridgeError::Denied(_))), "withdrawals need an open chest: {:?}", results[1]);
+    assert_eq!(results[2], Ok(MoveItemOutcome::Moved { from: ItemLocation::Inventory, to: ItemLocation::SharedStash { page: 0 } }));
+    assert!(matches!(results[3], Err(BridgeError::Denied(_))), "Bob has no stash bound: {:?}", results[3]);
+    assert!(matches!(results[4], Err(BridgeError::Denied(_))));
+    assert_eq!(effects.stash_moves.len(), 1);
 }
 
 #[test]

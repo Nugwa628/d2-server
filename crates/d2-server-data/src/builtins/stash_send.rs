@@ -16,11 +16,13 @@ use d2_mod::{
 use super::BuiltinConfigStore;
 
 pub const STASH_SEND_NAME: &str = "stash-send";
+/// Sentinel tab id routing a backpack item into the stackable materials pool.
+pub const TAB_MATERIALS: u8 = u8::MAX;
 
 pub use wire::{slot_has_room, SendStatus, MAX_FRAME, OP_REPLY, OP_REQUEST, STACK_CAP};
 use wire::{encode_reply, parse_request, Request};
 
-const BURST: u64 = 8;
+const BURST: u64 = 40;
 const REFILL_MS_PER_REQUEST: u64 = 100;
 
 /// Which shared-stash tabs stack and which item codes may go on them.
@@ -82,7 +84,7 @@ fn send_item(bridge: &dyn ModWorldBridge, rules: &StackableRules, player: u32, r
     if info.page_count == 0 || info.page_width == 0 || info.page_height == 0 {
         return SendStatus::StashClosed;
     }
-    if req.tab >= info.page_count {
+    if req.tab != TAB_MATERIALS && req.tab >= info.page_count {
         return SendStatus::BadTab;
     }
     let items = match bridge.player_items(player) {
@@ -97,6 +99,14 @@ fn send_item(bridge: &dyn ModWorldBridge, rules: &StackableRules, player: u32, r
         return SendStatus::NotInBackpack;
     }
     let to = ItemLocation::SharedStash { page: req.tab };
+    if req.tab == TAB_MATERIALS {
+        return match bridge.move_item(MoveItemRequest { player_unit_id: player, item_unit_id: item.unit_id, to, x: 0, y: 0 }) {
+            Ok(_) => SendStatus::Sent,
+            Err(BridgeError::Unsupported) => SendStatus::Unsupported,
+            Err(BridgeError::UnknownUnit(_)) => SendStatus::UnknownItem,
+            Err(_) => SendStatus::Denied,
+        };
+    }
     let on_page: Vec<&BridgeItem> = items.iter().filter(|i| i.location == to).collect();
     let merge_cell = if rules.is_stackable_page(req.tab) {
         if !rules.is_eligible(&item.code) {
@@ -110,8 +120,16 @@ fn send_item(bridge: &dyn ModWorldBridge, rules: &StackableRules, player: u32, r
     } else {
         None
     };
-    let Some((x, y)) = merge_cell.or_else(|| first_free_spot(info.page_width, info.page_height, &on_page, (item.width, item.height)))
-    else {
+    let mut spot = merge_cell;
+    if let Some((x, y)) = spot {
+        match bridge.move_item(MoveItemRequest { player_unit_id: player, item_unit_id: item.unit_id, to, x, y }) {
+            Ok(_) => return SendStatus::Sent,
+            Err(BridgeError::Unsupported) => return SendStatus::Unsupported,
+            Err(BridgeError::UnknownUnit(_)) => return SendStatus::UnknownItem,
+            Err(_) => spot = None,
+        }
+    }
+    let Some((x, y)) = spot.or_else(|| first_free_spot(info.page_width, info.page_height, &on_page, (item.width, item.height))) else {
         return SendStatus::PageFull;
     };
     match bridge.move_item(MoveItemRequest { player_unit_id: player, item_unit_id: item.unit_id, to, x, y }) {
@@ -597,5 +615,40 @@ mod tests {
             assert!(encode_reply(status, Request { guid: u32::MAX, tab: 255 }).len() <= MAX_FRAME);
         }
         assert_eq!(parse_request(&[OP_REQUEST, 1, 2, 3, 4, 5]), Some(Request { guid: 0x0403_0201, tab: 5 }));
+    }
+
+    #[test]
+    fn materials_tab_sentinel_routes_to_materials_pool_and_free_grid_fallback_avoids_overlap() {
+        let mut rig = Rig::new(true, true);
+        rig.give(PLAYER, vec![pack(1, "r01")]);
+        assert_eq!(rig.status(PLAYER, 1, TAB_MATERIALS), SendStatus::Sent);
+        assert_eq!(rig.moves()[0].to, ItemLocation::SharedStash { page: TAB_MATERIALS });
+
+        struct GridOnlyWorld(Mutex<Vec<BridgeItem>>);
+        impl ModWorldBridge for GridOnlyWorld {
+            fn query_monsters_and_corpses(&self) -> Result<Vec<d2_mod::WorldUnitSnapshot>, String> { Ok(Vec::new()) }
+            fn set_corpse_airborne(&self, _: u32, _: bool) -> Result<bool, String> { Ok(false) }
+            fn land_corpse(&self, _: u32, _: i32, _: i32) -> Result<Option<(i32, i32)>, String> { Ok(None) }
+            fn player_items(&self, _: u32) -> Result<Vec<BridgeItem>, BridgeError> { Ok(self.0.lock().unwrap().clone()) }
+            fn stash_page_info(&self, _: u32) -> Result<StashPageInfo, BridgeError> {
+                Ok(StashPageInfo { page_count: 5, page_width: 4, page_height: 3, items_per_page: vec![] })
+            }
+            fn move_item(&self, req: MoveItemRequest) -> Result<MoveItemOutcome, BridgeError> {
+                let mut items = self.0.lock().unwrap();
+                if items.iter().any(|i| i.location == req.to && (i.x, i.y) == (req.x, req.y)) {
+                    return Err(BridgeError::Denied("occupied".into()));
+                }
+                let item = items.iter_mut().find(|i| i.unit_id == req.item_unit_id).ok_or(BridgeError::UnknownUnit(req.item_unit_id))?;
+                let from = std::mem::replace(&mut item.location, req.to);
+                (item.x, item.y) = (req.x, req.y);
+                Ok(MoveItemOutcome::Moved { from, to: req.to })
+            }
+        }
+
+        let world = GridOnlyWorld(Mutex::new(vec![on_tab(10, "r01", 2, (0, 0), (1, 1), 1), pack(11, "r01")]));
+        let rules = StackableRules::new([2], ["r01"]);
+        assert_eq!(send_item(&world, &rules, PLAYER, Request { guid: 11, tab: 2 }), SendStatus::Sent);
+        let placed = world.0.lock().unwrap().iter().find(|i| i.unit_id == 11).cloned().unwrap();
+        assert_eq!((placed.location, placed.x, placed.y), (ItemLocation::SharedStash { page: 2 }, 1, 0));
     }
 }
