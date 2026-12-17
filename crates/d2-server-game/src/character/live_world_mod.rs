@@ -3,19 +3,24 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
+#[path = "live_world_mod/dev_spawn.rs"]
+pub(super) mod dev_spawn;
+
 use d2_gs::stash::Action;
 use d2_mod::{BridgeError, ModWorldBridge};
 
 use super::DebugCommand;
 use super::shared_stash::{AccountStash, named_tabs::ItemFilter};
 use super::{LiveWorld, Peer, STATE_IN_GAME, STAT_EXPERIENCE};
-use crate::builtins::dev_menu::{self, DevMenuHost, PlayerProgress, SpawnSpec};
+use crate::builtins::dev_menu::{self, DevMenuHost, PlayerProgress, SocketPlan, SpawnSpec};
 use crate::monster::live::{BridgeEffects, BridgeHost, SharedStashView, VendorServices, stat};
 use crate::npc::store::RerollPolicy;
 
 /// A request of the dev menu the world applies once the hook that made it returns.
+#[derive(Debug, PartialEq, Eq)]
 enum DevOp {
-    Spawn { player: u32, code: [u8; 4], quality: u8 },
+    Spawn { player: u32, code: [u8; 4], quality: u8, row: Option<u32>, sockets: Option<SocketPlan> },
+    SpawnKit { player: u32, base: [u8; 4], sockets: u32, runes: Vec<[u8; 4]> },
     Travel { player: u32, level: i32 },
     Experience { player: u32, experience: u64 },
     SetStat { player: u32, stat: u16, value: i32 },
@@ -56,15 +61,25 @@ impl DevMenuHost for LiveDevHost {
         self.state.lock().unwrap_or_else(|e| e.into_inner()).players.get(&player).copied().ok_or(BridgeError::UnknownUnit(player))
     }
 
-    /// Only a plain base or quality item can be spawned; unique or set rows, sockets and runewords are unsupported.
+    /// An item by code and quality, optionally of an explicit unique or set row and with sockets, or a runeword kit.
     fn spawn_item(&self, player: u32, spec: &SpawnSpec) -> Result<(), BridgeError> {
-        match spec {
-            SpawnSpec::Item { code, quality, row, sockets } if *row < 0 && sockets.socket_count == 0 && sockets.property_id < 0 => {
-                let quality = u8::try_from(*quality).map_err(|_| BridgeError::InvalidRequest("item quality is out of range".to_owned()))?;
-                self.push(player, DevOp::Spawn { player, code: code.to_le_bytes(), quality })
+        let invalid = |why: &str| BridgeError::InvalidRequest(why.to_owned());
+        let op = match spec {
+            SpawnSpec::Item { code, quality, row, sockets } => DevOp::Spawn {
+                player,
+                code: code.to_le_bytes(),
+                quality: u8::try_from(*quality).map_err(|_| invalid("item quality is out of range"))?,
+                row: u32::try_from(*row).ok(),
+                sockets: (sockets.socket_count > 0 || sockets.property_id >= 0).then_some(*sockets),
+            },
+            SpawnSpec::Runeword { base, sockets, runes } => {
+                if *sockets > dev_spawn::MAX_SOCKETS || runes.len() > dev_spawn::MAX_SOCKETS as usize {
+                    return Err(invalid("a runeword kit holds at most six sockets and runes"));
+                }
+                DevOp::SpawnKit { player, base: base.to_le_bytes(), sockets: *sockets, runes: runes.iter().map(|rune| rune.to_le_bytes()).collect() }
             }
-            _ => Err(BridgeError::Unsupported),
-        }
+        };
+        self.push(player, op)
     }
 
     fn travel(&self, player: u32, area: i32, _npc_route: bool) -> Result<(), BridgeError> {
@@ -232,8 +247,11 @@ impl LiveWorld {
 
     fn apply_dev_op(&mut self, op: DevOp) {
         let outcome = match op {
-            DevOp::Spawn { player, code, quality } => self.dev_peer(player).map(|(_, peer)| {
-                self.debug_command(peer, &DebugCommand::SpawnItem { code, quality, level: 0 }).map(drop)
+            DevOp::Spawn { player, code, quality, row, sockets } => self.dev_peer(player).map(|(_, peer)| {
+                self.debug_command(peer, &DebugCommand::SpawnItem { code, quality, level: 0, row, sockets }).map(drop)
+            }),
+            DevOp::SpawnKit { player, base, sockets, runes } => self.dev_peer(player).map(|(_, peer)| {
+                self.debug_command(peer, &DebugCommand::SpawnRunewordKit { base, sockets, runes }).map(drop)
             }),
             DevOp::Travel { player, level } => self.dev_peer(player).map(|(_, peer)| self.debug_command(peer, &DebugCommand::Warp { level }).map(drop)),
             DevOp::Experience { player, experience } => self.dev_peer(player).map(|(index, _)| {

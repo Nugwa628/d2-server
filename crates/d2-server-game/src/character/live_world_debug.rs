@@ -2,16 +2,18 @@
 //! Each command targets a player and returns named values for inspection.
 
 use crate::{
+    builtins::dev_menu::SocketPlan,
     monster::{
         ai::{UNIT_MONSTER, UNIT_PLAYER},
         live::stat,
     },
     multi_peer::Peer,
-    quest::{Seeds, Spawn, UnitRef, unit},
-    world::object_effects::QuestWorldSeeds,
 };
 
-use super::LiveWorld;
+use super::{
+    LiveWorld,
+    live_world_mod::dev_spawn::ItemRequest,
+};
 
 /// One debug command for one player.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -31,12 +33,19 @@ pub enum DebugCommand {
         position: Option<[i32; 2]>,
         count: u32,
     },
-    /// An item of `code` and `quality` (`ItemQuality`, at least normal) on the ground next to
-    /// the player; `level` 0 takes the monster level of the player's area.
+    /// An item of `code` and `quality` next to the player; `level` 0 takes the area's monster level, `row` forces a unique or set row.
     SpawnItem {
         code: [u8; 4],
         quality: u8,
         level: i32,
+        row: Option<u32>,
+        sockets: Option<SocketPlan>,
+    },
+    /// The normal `base` with `sockets` sockets and each of `runes`, in the backpack or else on the ground.
+    SpawnRunewordKit {
+        base: [u8; 4],
+        sockets: u32,
+        runes: Vec<[u8; 4]>,
     },
     /// Move the player to `level`.
     Warp { level: i32 },
@@ -91,7 +100,14 @@ impl LiveWorld {
                 code,
                 quality,
                 level,
-            } => self.debug_spawn_item(index, code, quality, level),
+                row,
+                sockets,
+            } => self.debug_spawn_item(index, code, quality, level, row, sockets),
+            DebugCommand::SpawnRunewordKit {
+                base,
+                sockets,
+                ref runes,
+            } => self.debug_spawn_runeword_kit(index, base, sockets, runes),
             DebugCommand::Warp { level } => {
                 self.host_init_level(index, level, 0)
                     .map_err(|error| error.to_string())?;
@@ -103,7 +119,7 @@ impl LiveWorld {
     }
 
     /// The player's unit id, its position and its global room, as its walk holds them.
-    fn debug_player_unit(&self, index: usize) -> Result<(u32, (i32, i32), u32), String> {
+    pub(super) fn debug_player_unit(&self, index: usize) -> Result<(u32, (i32, i32), u32), String> {
         let slot = self
             .slots
             .get(index)
@@ -195,35 +211,50 @@ impl LiveWorld {
         code: [u8; 4],
         quality: u8,
         level: i32,
+        row: Option<u32>,
+        sockets: Option<SocketPlan>,
     ) -> Result<DebugReply, String> {
-        let (guid, _, room) = self.debug_player_unit(index)?;
-        let act = self
-            .act_of_global_room(room as usize)
-            .ok_or("the player's room is in no act")?;
-        let slot = self.acts[usize::from(act)]
-            .as_mut()
-            .ok_or("the player's act is not loaded")?;
-        let at = UnitRef {
-            unit_type: unit::PLAYER,
-            guid,
-        };
-        let spawn = Spawn::ItemDrop {
-            at,
-            code: u32::from_le_bytes(code),
-            level,
+        let request = ItemRequest {
+            code,
             quality,
+            level,
+            row,
+            sockets,
         };
-        let item = QuestWorldSeeds::new(&mut slot.world, &mut self.area, &mut self.game)
-            .spawn(&spawn)
-            .ok_or_else(|| format!("no item {:?} was created", String::from_utf8_lossy(&code)))?;
+        let placed = self.dev_spawn_on_ground(index, &request)?;
         Ok(vec![
-            ("guid", number(item.guid)),
+            ("guid", number(placed.guid)),
             (
                 "code",
                 DebugValue::Text(String::from_utf8_lossy(&code).trim_end().to_owned()),
             ),
-            ("x", number(item.x)),
-            ("y", number(item.y)),
+            ("x", number(placed.pos.0)),
+            ("y", number(placed.pos.1)),
+        ])
+    }
+
+    fn debug_spawn_runeword_kit(
+        &mut self,
+        index: usize,
+        base: [u8; 4],
+        sockets: u32,
+        runes: &[[u8; 4]],
+    ) -> Result<DebugReply, String> {
+        let placed = self.dev_spawn_runeword_kit(index, base, sockets, runes)?;
+        let backpack = placed.iter().filter(|item| item.backpack).count();
+        Ok(vec![
+            ("guid", number(placed[0].guid)),
+            (
+                "code",
+                DebugValue::Text(String::from_utf8_lossy(&base).trim_end().to_owned()),
+            ),
+            ("count", number(placed.len() as i64)),
+            ("backpack", number(backpack as i64)),
+            ("ground", number((placed.len() - backpack) as i64)),
+            (
+                "guids",
+                DebugValue::Numbers(placed.iter().map(|item| i64::from(item.guid)).collect()),
+            ),
         ])
     }
 

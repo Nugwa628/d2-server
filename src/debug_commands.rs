@@ -9,16 +9,21 @@
 //! * `spawn-corpse` [`class`] [`dx` `dy` | `x` `y`] [`count`]: `count` (1 to 64, default 1) dead
 //!   monster corpses (`mode::DEAD` = 12) of MonStats row `class` (default 5, `zombie1`) at `(x, y)`
 //!   or the player's position moved by `dx`, `dy`;
-//! * `spawn-item` `code` [`quality` [`level`]]: an item of the 1 to 4 character `code` on the
+//! * `spawn-item` `code` [`quality` [`level`]] [`row`] [`sockets`]: an item of the 1 to 4 character `code` on the
 //!   ground next to the player; `quality` is `low`, `normal` (the default), `superior`,
 //!   `magic`, `set`, `rare`, `unique`, `crafted` or its number 1 to 8; `level` 0 (the default)
-//!   takes the monster level of the player's area;
+//!   takes the monster level of the player's area; `row` (0 or more) makes a `unique` or `set`
+//!   item of that row of its table and `sockets` (1 to 6) gives it sockets;
+//! * `spawn-kit` `base` [`sockets` [`runes`]]: a runeword kit: the normal item `base` with `sockets`
+//!   (0 to 6, default 0) sockets and each of the item codes in `runes`, in the player's backpack or
+//!   on the ground when it is full;
 //! * `warp` `level`: the player goes to the level with this `Levels.txt` id;
 //! * `player`: the player's unit;
 //! * `monster` `guid`: a monster by unit id.
 
 use serde_json::{Map, Value};
 
+use crate::builtins::dev_menu::SocketPlan;
 use crate::character::live_world::{DebugCommand, DebugReply, DebugValue};
 
 const QUALITY_NAMES: [&str; 8] = [
@@ -29,6 +34,7 @@ const CODE_BYTES: usize = 4;
 /// Default corpse class (`zombie1` in MonStats.txt): corpse-selectable, soft, non-zero velocity.
 const DEFAULT_CORPSE_CLASS: i32 = 5;
 const MAX_CORPSE_SPAWN_COUNT: u32 = 64;
+const MAX_SOCKETS: u32 = 6;
 
 /// The player name and the operation of a `debug` command.
 pub(crate) fn parse(command: &Map<String, Value>) -> Result<(String, DebugCommand), String> {
@@ -95,6 +101,16 @@ pub(crate) fn parse(command: &Map<String, Value>) -> Result<(String, DebugComman
             code: item_code(command.get("code"))?,
             quality: quality(command.get("quality"))?,
             level: at_least_zero("level", Some(0))?,
+            row: match command.get("row") {
+                None | Some(Value::Null) => None,
+                Some(_) => Some(at_least_zero("row", None)? as u32),
+            },
+            sockets: socket_plan(at_least_zero("sockets", Some(0))?)?,
+        },
+        "spawn-kit" => DebugCommand::SpawnRunewordKit {
+            base: item_code(command.get("base"))?,
+            sockets: socket_count(at_least_zero("sockets", Some(0))?)?,
+            runes: item_codes(command.get("runes"))?,
         },
         "warp" => DebugCommand::Warp {
             level: at_least_zero("level", None)?,
@@ -112,6 +128,35 @@ pub(crate) fn parse(command: &Map<String, Value>) -> Result<(String, DebugComman
     Ok((name.to_owned(), operation))
 }
 
+fn socket_count(count: i32) -> Result<u32, String> {
+    u32::try_from(count)
+        .ok()
+        .filter(|&count| count <= MAX_SOCKETS)
+        .ok_or_else(|| format!("sockets is 0 to {MAX_SOCKETS}"))
+}
+
+/// A normal socket count, none for 0.
+fn socket_plan(count: i32) -> Result<Option<SocketPlan>, String> {
+    Ok(match socket_count(count)? {
+        0 => None,
+        socket_count => Some(SocketPlan {
+            socket_count,
+            property_id: -1,
+            property_value: 0,
+        }),
+    })
+}
+
+fn item_codes(codes: Option<&Value>) -> Result<Vec<[u8; CODE_BYTES]>, String> {
+    match codes {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Array(codes)) if codes.len() <= MAX_SOCKETS as usize => {
+            codes.iter().map(|code| item_code(Some(code))).collect()
+        }
+        Some(_) => Err(format!("runes is a list of at most {MAX_SOCKETS} item codes")),
+    }
+}
+
 fn item_code(code: Option<&Value>) -> Result<[u8; CODE_BYTES], String> {
     let text = code
         .and_then(Value::as_str)
@@ -119,7 +164,7 @@ fn item_code(code: Option<&Value>) -> Result<[u8; CODE_BYTES], String> {
             (1..=CODE_BYTES).contains(&text.len())
                 && text.bytes().all(|byte| byte.is_ascii_alphanumeric())
         })
-        .ok_or("spawn-item requires code: 1 to 4 letters or digits")?;
+        .ok_or("an item code is 1 to 4 letters or digits")?;
     let mut code = [b' '; CODE_BYTES];
     code[..text.len()].copy_from_slice(text.as_bytes());
     Ok(code)
@@ -220,7 +265,9 @@ mod tests {
             alpha(DebugCommand::SpawnItem {
                 code: *b"hax ",
                 quality: 7,
-                level: 12
+                level: 12,
+                row: None,
+                sockets: None,
             })
         );
         assert_eq!(
@@ -228,7 +275,9 @@ mod tests {
             alpha(DebugCommand::SpawnItem {
                 code: *b"gld ",
                 quality: 4,
-                level: 0
+                level: 0,
+                row: None,
+                sockets: None,
             })
         );
         assert_eq!(
@@ -236,7 +285,39 @@ mod tests {
             alpha(DebugCommand::SpawnItem {
                 code: *b"hp1 ",
                 quality: NORMAL_QUALITY,
-                level: 0
+                level: 0,
+                row: None,
+                sockets: None,
+            })
+        );
+        assert_eq!(
+            op(r#"{"op":"spawn-item","name":"Alpha","code":"hax","quality":"set","row":14,"sockets":3}"#),
+            alpha(DebugCommand::SpawnItem {
+                code: *b"hax ",
+                quality: 5,
+                level: 0,
+                row: Some(14),
+                sockets: Some(SocketPlan {
+                    socket_count: 3,
+                    property_id: -1,
+                    property_value: 0,
+                }),
+            })
+        );
+        assert_eq!(
+            op(r#"{"op":"spawn-kit","name":"Alpha","base":"crs","sockets":2,"runes":["r01","r02"]}"#),
+            alpha(DebugCommand::SpawnRunewordKit {
+                base: *b"crs ",
+                sockets: 2,
+                runes: vec![*b"r01 ", *b"r02 "],
+            })
+        );
+        assert_eq!(
+            op(r#"{"op":"spawn-kit","name":"Alpha","base":"crs"}"#),
+            alpha(DebugCommand::SpawnRunewordKit {
+                base: *b"crs ",
+                sockets: 0,
+                runes: Vec::new(),
             })
         );
         assert_eq!(
@@ -274,6 +355,13 @@ mod tests {
             r#"{"op":"spawn-item","name":"Alpha","code":"h p"}"#,
             r#"{"op":"spawn-item","name":"Alpha","code":"hax","quality":9}"#,
             r#"{"op":"spawn-item","name":"Alpha","code":"hax","quality":"shiny"}"#,
+            r#"{"op":"spawn-item","name":"Alpha","code":"hax","row":-1}"#,
+            r#"{"op":"spawn-item","name":"Alpha","code":"hax","sockets":7}"#,
+            r#"{"op":"spawn-kit","name":"Alpha"}"#,
+            r#"{"op":"spawn-kit","name":"Alpha","base":"crs","sockets":7}"#,
+            r#"{"op":"spawn-kit","name":"Alpha","base":"crs","runes":"r01"}"#,
+            r#"{"op":"spawn-kit","name":"Alpha","base":"crs","runes":["r01","too long"]}"#,
+            r#"{"op":"spawn-kit","name":"Alpha","base":"crs","runes":["a","b","c","d","e","f","g"]}"#,
             r#"{"op":"monster","name":"Alpha"}"#,
             r#"{"op":"monster","name":"Alpha","guid":-1}"#,
         ] {
