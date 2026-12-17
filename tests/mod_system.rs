@@ -335,6 +335,7 @@ fn server_gameplay_hooks_compose_rust_and_wasm_and_support_cancel() {
     let mut hit_payload = ServerCombatHitPayload {
         attacker_guid: 1,
         attacker_kind: 0,
+        attacker_owner_guid: 0,
         victim_guid: 2,
         victim_kind: 1,
         victim_class: 5,
@@ -1411,4 +1412,14 @@ fn bitstream_packet_hooks_decode_and_reencode_items_npc_and_states() {
         .unwrap()
         .unwrap();
     assert_eq!(out_a8[0].value, 50);
+}
+
+#[test]
+fn combat_hit_payload_without_owner_field_deserializes_with_zero_owner() {
+    let old = r#"{"attacker_guid":5,"attacker_kind":1,"victim_guid":2,"victim_kind":0,"victim_class":3,
+        "phys":10,"fire":0,"light":0,"cold":0,"mag":0,"pois":0,"dmg_total":10,"hit_flags":0}"#;
+    let payload: ServerCombatHitPayload = serde_json::from_str(old).unwrap();
+    assert_eq!((payload.attacker_guid, payload.attacker_owner_guid), (5, 0));
+    let owned = serde_json::to_string(&ServerCombatHitPayload { attacker_owner_guid: 9, ..payload }).unwrap();
+    assert_eq!(serde_json::from_str::<ServerCombatHitPayload>(&owned).unwrap().attacker_owner_guid, 9);
 }

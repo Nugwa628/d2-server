@@ -15,6 +15,10 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Instant;
 
+use d2_mod::net::builtin_wire::pages::{encode_move_done, layout_frames, MoveMsg, MoveResult, Verdict, PROTOCOL};
+use d2_mod::net::builtin_wire::stash_tabs::{
+    decode_request, encode_switch_done, encode_tab, Request, Tab, MAX_EDGE, MAX_FILTER_TEXT, MAX_TAB_NAME, MAX_TABS,
+};
 use d2_mod::{
     ItemLocation, LogLevel, ModContext, ModNetTarget, ModPlugin, ModResult, ModWorldBridge, MoveItemOutcome, MoveItemRequest,
     PluginMetadata,
@@ -22,19 +26,9 @@ use d2_mod::{
 use serde::Deserialize;
 
 use super::BuiltinConfigStore;
-use super::player_pages::{
-    bad_config, config_list, decode_hello, decode_move, encode_move_done, encode_welcome, layout_frames, ChannelStats, MoveMsg,
-    MoveResult, Peers, Reader, Verdict, MAX_PAYLOAD, MSG_HELLO, MSG_MOVE, PROTOCOL,
-};
+use super::player_pages::{bad_config, config_list, encode_welcome, ChannelStats, Peers};
 
 pub const STASH_TABS_NAME: &str = "stash-tabs";
-
-const MSG_SWITCH: u16 = 3;
-const MSG_SWITCH_DONE: u16 = 104;
-const MAX_EDGE: u8 = 16;
-const MAX_TABS: usize = 255;
-const MAX_TAB_NAME: usize = 32;
-const MAX_FILTER_TEXT: usize = 60;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -45,15 +39,6 @@ struct TabConfig {
     #[serde(default)]
     allow: String,
     #[serde(default)]
-    deny: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct Tab {
-    name: String,
-    width: u8,
-    height: u8,
-    allow: String,
     deny: String,
 }
 
@@ -100,43 +85,6 @@ pub fn configured_filters(store: &BuiltinConfigStore) -> ModResult<Vec<(String, 
     let Some((mod_id, _)) = store.enabled_config(STASH_TABS_NAME) else { return Ok(Vec::new()) };
     let tabs = parse_tabs(super::player_pages::config_list(store, &mod_id, "stash-tabs.tabs")?)?;
     Ok(tabs.into_iter().map(|tab| (tab.allow, tab.deny)).collect())
-}
-
-fn encode_tab(index: u8, page: u8, tab: &Tab) -> Vec<u8> {
-    let mut out = vec![index, page, tab.width, tab.height];
-    for text in [&tab.name, &tab.allow, &tab.deny] {
-        out.push(text.len() as u8);
-        out.extend_from_slice(text.as_bytes());
-    }
-    out
-}
-
-enum Request {
-    Hello(u16),
-    Switch(u8),
-    Move(MoveMsg),
-}
-
-/// `Err(true)` for a message id this channel does not define, `Err(false)` for an oversized or malformed frame.
-fn decode_request(payload: &[u8]) -> Result<Request, bool> {
-    if payload.len() > MAX_PAYLOAD {
-        return Err(false);
-    }
-    let mut r = Reader::new(payload);
-    let found = match r.u16() {
-        Some(MSG_HELLO) => decode_hello(r).map(|(protocol, _)| Request::Hello(protocol)),
-        Some(MSG_MOVE) => decode_move(r).map(Request::Move),
-        Some(MSG_SWITCH) => r.u8().filter(|_| r.done().is_some()).map(Request::Switch),
-        Some(_) => return Err(true),
-        None => None,
-    };
-    found.ok_or(false)
-}
-
-fn encode_switch_done(tab: u8, result: MoveResult) -> Vec<u8> {
-    let mut out = MSG_SWITCH_DONE.to_le_bytes().to_vec();
-    out.extend_from_slice(&[tab, result as u8]);
-    out
 }
 
 /// The channel state machine, independent of the plugin plumbing so tests drive it with a clock and a bridge.
@@ -314,7 +262,8 @@ mod tests {
     use d2_mod::{HookRegistry, ModManifest, PluginId};
 
     use super::super::player_pages::test_support::{item, MockWorld, RecordingSender, SilentLogger};
-    use super::super::player_pages::{MSG_LAYOUT, MSG_MOVE_DONE, MSG_WELCOME};
+    use d2_mod::net::builtin_wire::pages::{encode_hello, encode_move, MAX_PAYLOAD, MSG_LAYOUT, MSG_MOVE_DONE, MSG_WELCOME};
+    use d2_mod::net::builtin_wire::stash_tabs::encode_switch;
     use super::*;
 
     fn tab(name: &str, w: u8, h: u8, allow: &str) -> TabConfig {
@@ -326,22 +275,15 @@ mod tests {
     }
 
     fn hello(protocol: u16) -> Vec<u8> {
-        let mut out = MSG_HELLO.to_le_bytes().to_vec();
-        out.extend_from_slice(&protocol.to_le_bytes());
-        out.extend_from_slice(b"1.0.0\0\0\0\0\0\0\0\0\0\0\0");
-        out
+        encode_hello(protocol, "1.0.0")
     }
 
     fn switch(tab: u8) -> Vec<u8> {
-        [&MSG_SWITCH.to_le_bytes()[..], &[tab]].concat()
+        encode_switch(tab)
     }
 
     fn mv(seq: u32, guid: u32, tab: u8, x: u8, y: u8) -> Vec<u8> {
-        let mut out = MSG_MOVE.to_le_bytes().to_vec();
-        out.extend_from_slice(&seq.to_le_bytes());
-        out.extend_from_slice(&guid.to_le_bytes());
-        out.extend_from_slice(&[tab, x, y]);
-        out
+        encode_move(&MoveMsg { seq, guid, slot: tab, x, y })
     }
 
     fn result_of(frame: &[u8]) -> u8 {
@@ -368,6 +310,20 @@ mod tests {
         assert!(out[1][5..].starts_with(&gems));
         assert!(out.iter().all(|f| f.len() <= MAX_PAYLOAD));
         assert_eq!(c.active_tab(1), Some(0));
+    }
+
+    #[test]
+    fn server_replies_equal_the_shared_golden_vectors() {
+        let world = two_players();
+        let mut c = channel();
+        let out = c.handle(Some(&world), 1, &hello(PROTOCOL), 0);
+        assert_eq!(out[0], encode_welcome(Verdict::Accepted, 1));
+        let gems = [0, 3, 10, 4, 4, b'G', b'e', b'm', b's', 8, b'g', b'e', b'm', b',', b'r', b'u', b'n', b'e', 0];
+        let charms = [1, 4, 6, 6, 6, b'C', b'h', b'a', b'r', b'm', b's', 0, 0];
+        assert_eq!(out[1], [&[103, 0, 0, 1, 2][..], &gems, &charms].concat());
+        assert_eq!(c.handle(Some(&world), 1, &switch(1), 0), [vec![104, 0, 1, 0]]);
+        assert_eq!(c.handle(Some(&world), 1, &switch(5), 0), [vec![104, 0, 5, MoveResult::UnknownSlot as u8]]);
+        assert_eq!(c.handle(Some(&world), 1, &mv(7, 10, 1, 2, 3), 0), [vec![102, 0, 7, 0, 0, 0, 10, 0, 0, 0, 0, 1, 2, 3]]);
     }
 
     #[test]

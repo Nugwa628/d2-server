@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
+use d2_mod::net::builtin_wire::stash_send as wire;
 use d2_mod::{
     BridgeError, BridgeItem, ItemLocation, LogLevel, ModConfig, ModContext, ModNetTarget, ModPlugin, ModResult,
     ModWorldBridge, MoveItemRequest, PluginMetadata,
@@ -16,48 +17,11 @@ use super::BuiltinConfigStore;
 
 pub const STASH_SEND_NAME: &str = "stash-send";
 
-/// Largest accepted or sent mod-channel frame.
-pub const MAX_FRAME: usize = 224;
-pub const OP_REQUEST: u8 = 1;
-pub const OP_REPLY: u8 = 2;
-/// A stackable slot holds at most this many items.
-pub const STACK_CAP: u32 = 99;
-const REQUEST_LEN: usize = 6;
+pub use wire::{slot_has_room, SendStatus, MAX_FRAME, OP_REPLY, OP_REQUEST, STACK_CAP};
+use wire::{encode_reply, parse_request, Request};
+
 const BURST: u64 = 8;
 const REFILL_MS_PER_REQUEST: u64 = 100;
-
-/// Reply status carried in the second byte of a reply frame.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u8)]
-pub enum SendStatus {
-    Sent = 0,
-    Unsupported = 1,
-    StashClosed = 2,
-    BadTab = 3,
-    UnknownItem = 4,
-    NotInBackpack = 5,
-    NotEligible = 6,
-    StackFull = 7,
-    PageFull = 8,
-    Denied = 9,
-}
-
-impl SendStatus {
-    pub const fn message(self) -> &'static str {
-        match self {
-            Self::Sent => "Sent.",
-            Self::Unsupported => "Send to stash is not supported here.",
-            Self::StashClosed => "The stash is not open.",
-            Self::BadTab => "That stash tab is not available.",
-            Self::UnknownItem => "No such item.",
-            Self::NotInBackpack => "The item is not in the backpack.",
-            Self::NotEligible => "That item does not go on this tab.",
-            Self::StackFull => "Impossible.",
-            Self::PageFull => "The tab is full.",
-            Self::Denied => "The move was refused.",
-        }
-    }
-}
 
 /// Which shared-stash tabs stack and which item codes may go on them.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -89,36 +53,6 @@ impl StackableRules {
     fn is_eligible(&self, code: &str) -> bool {
         self.codes.contains(code)
     }
-}
-
-/// Whether a slot already holding `held` can take `incoming` more without passing [`STACK_CAP`].
-pub fn slot_has_room(held: u32, incoming: u32) -> bool {
-    held.saturating_add(incoming.max(1)) <= STACK_CAP
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Request {
-    guid: u32,
-    tab: u8,
-}
-
-fn parse_request(frame: &[u8]) -> Option<Request> {
-    match frame {
-        [OP_REQUEST, g0, g1, g2, g3, tab] if frame.len() == REQUEST_LEN => {
-            Some(Request { guid: u32::from_le_bytes([*g0, *g1, *g2, *g3]), tab: *tab })
-        }
-        _ => None,
-    }
-}
-
-fn encode_reply(status: SendStatus, req: Request) -> Vec<u8> {
-    let text = status.message().as_bytes();
-    let mut out = vec![OP_REPLY, status as u8];
-    out.extend_from_slice(&req.guid.to_le_bytes());
-    out.push(req.tab);
-    out.push(text.len() as u8);
-    out.extend_from_slice(text);
-    out
 }
 
 fn first_free_spot(page_width: u8, page_height: u8, on_page: &[&BridgeItem], (w, h): (u8, u8)) -> Option<(u8, u8)> {
@@ -311,18 +245,6 @@ mod tests {
     use super::*;
 
     const MOD: &str = "tabs";
-    const ALL_STATUSES: [SendStatus; 10] = [
-        SendStatus::Sent,
-        SendStatus::Unsupported,
-        SendStatus::StashClosed,
-        SendStatus::BadTab,
-        SendStatus::UnknownItem,
-        SendStatus::NotInBackpack,
-        SendStatus::NotEligible,
-        SendStatus::StackFull,
-        SendStatus::PageFull,
-        SendStatus::Denied,
-    ];
     const PLAYER: u32 = 10;
 
     #[derive(Default)]
@@ -458,7 +380,7 @@ mod tests {
             assert_eq!(bytes[6], tab);
             let text = String::from_utf8(bytes[8..].to_vec()).unwrap();
             assert_eq!(bytes[7] as usize, text.len());
-            let status = ALL_STATUSES[bytes[1] as usize];
+            let status = SendStatus::from_u8(bytes[1]).unwrap();
             assert_eq!(text, status.message());
             Some((status, text))
         }
@@ -628,9 +550,23 @@ mod tests {
     }
 
     #[test]
+    fn a_server_reply_equals_the_shared_golden_vector() {
+        let mut rig = Rig::new(true, true);
+        rig.give(PLAYER, vec![pack(1, "box")]);
+        rig.raw(PLAYER, &wire::encode_request(Request { guid: 1, tab: 0 }));
+        let golden = [2, 0, 1, 0, 0, 0, 0, 5, b'S', b'e', b'n', b't', b'.'];
+        assert_eq!(rig.sender.0.lock().unwrap()[0].2, golden);
+        assert_eq!(wire::encode_reply(SendStatus::Sent, Request { guid: 1, tab: 0 }), golden);
+        rig.raw(PLAYER, &wire::encode_request(Request { guid: 9, tab: 2 }));
+        let refused = rig.sender.0.lock().unwrap()[1].2.clone();
+        assert_eq!(&refused[..8], &[2, 4, 9, 0, 0, 0, 2, 13]);
+        assert_eq!(&refused[8..], b"No such item.");
+    }
+
+    #[test]
     fn reply_frames_fit_the_channel_limit_for_every_status() {
         for code in 0..10u8 {
-            let status = ALL_STATUSES[code as usize];
+            let status = SendStatus::ALL[code as usize];
             assert_eq!(status as u8, code);
             assert!(encode_reply(status, Request { guid: u32::MAX, tab: 255 }).len() <= MAX_FRAME);
         }

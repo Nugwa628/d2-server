@@ -14,9 +14,14 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Instant;
 
+use d2_mod::net::builtin_wire::pages as wire;
+use d2_mod::net::builtin_wire::pages::{
+    decode_request, encode_move_done, encode_page, layout_frames, Decoded, MoveMsg, MoveResult, PageEntry, Request, Verdict,
+    PROTOCOL,
+};
 use d2_mod::{
-    BridgeError, ItemLocation, LogLevel, ModContext, ModError, ModNetTarget, ModPlugin, ModResult,
-    ModWorldBridge, MoveItemOutcome, MoveItemRequest, PluginMetadata,
+    ItemLocation, LogLevel, ModContext, ModError, ModNetTarget, ModPlugin, ModResult, ModWorldBridge, MoveItemOutcome,
+    MoveItemRequest, PluginMetadata,
 };
 use serde::Deserialize;
 
@@ -31,47 +36,7 @@ const EXTRA_PAGE_IDS: std::ops::RangeInclusive<u8> = 5..=6;
 const MAX_RECTS: usize = 16;
 const MAX_NAME: usize = 16;
 
-pub(super) const MAX_PAYLOAD: usize = 224;
-pub(super) const PROTOCOL: u16 = 1;
-pub(super) const MSG_HELLO: u16 = 1;
-pub(super) const MSG_MOVE: u16 = 2;
-pub(super) const MSG_WELCOME: u16 = 101;
-pub(super) const MSG_MOVE_DONE: u16 = 102;
-pub(super) const MSG_LAYOUT: u16 = 103;
-const VERSION_LEN: usize = 16;
 const MAX_PEERS: usize = 256;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u8)]
-pub(super) enum Verdict {
-    Accepted = 0,
-    ProtocolMismatch = 1,
-    NoStash = 2,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u8)]
-pub(super) enum MoveResult {
-    Moved = 0,
-    Swapped = 1,
-    NotWelcome = 2,
-    UnknownSlot = 3,
-    NotFound = 4,
-    OutOfBounds = 5,
-    Denied = 6,
-    RateLimited = 7,
-    Unsupported = 9,
-}
-
-impl From<BridgeError> for MoveResult {
-    fn from(error: BridgeError) -> Self {
-        match error {
-            BridgeError::Unsupported => Self::Unsupported,
-            BridgeError::UnknownUnit(_) => Self::NotFound,
-            BridgeError::InvalidRequest(_) | BridgeError::Denied(_) => Self::Denied,
-        }
-    }
-}
 
 /// Counters of frames the channel ignored or refused, per channel.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -139,143 +104,8 @@ impl<T: Default> Peers<T> {
     }
 }
 
-pub(super) struct Reader<'a>(&'a [u8]);
-
-impl<'a> Reader<'a> {
-    pub(super) fn new(bytes: &'a [u8]) -> Self {
-        Self(bytes)
-    }
-
-    fn take<const N: usize>(&mut self) -> Option<[u8; N]> {
-        let (head, rest) = self.0.split_first_chunk::<N>()?;
-        self.0 = rest;
-        Some(*head)
-    }
-
-    pub(super) fn u8(&mut self) -> Option<u8> {
-        self.take::<1>().map(|[b]| b)
-    }
-
-    pub(super) fn u16(&mut self) -> Option<u16> {
-        self.take().map(u16::from_le_bytes)
-    }
-
-    pub(super) fn u32(&mut self) -> Option<u32> {
-        self.take().map(u32::from_le_bytes)
-    }
-
-    /// Printable text, NUL terminated inside its 16 byte field.
-    fn version(&mut self) -> Option<String> {
-        let field = self.take::<VERSION_LEN>()?;
-        let end = field.iter().position(|&b| b == 0)?;
-        let text = &field[..end];
-        text.iter().all(|b| (0x20..0x7f).contains(b)).then(|| String::from_utf8_lossy(text).into_owned())
-    }
-
-    /// Succeeds only when the whole frame was consumed.
-    pub(super) fn done(&self) -> Option<()> {
-        self.0.is_empty().then_some(())
-    }
-}
-
-fn put_version(out: &mut Vec<u8>, version: &str) {
-    let mut field = [0u8; VERSION_LEN];
-    let text: Vec<u8> = version.bytes().filter(|b| (0x20..0x7f).contains(b)).take(VERSION_LEN - 1).collect();
-    field[..text.len()].copy_from_slice(&text);
-    out.extend_from_slice(&field);
-}
-
 pub(super) fn encode_welcome(verdict: Verdict, layout_frames: u8) -> Vec<u8> {
-    let mut out = MSG_WELCOME.to_le_bytes().to_vec();
-    out.extend_from_slice(&PROTOCOL.to_le_bytes());
-    out.push(verdict as u8);
-    out.push(layout_frames);
-    put_version(&mut out, env!("CARGO_PKG_VERSION"));
-    out
-}
-
-/// A decoded `Hello`: protocol version and the client's plugin version text.
-pub(super) fn decode_hello(mut r: Reader) -> Option<(u16, String)> {
-    let protocol = r.u16().filter(|&p| p != 0)?;
-    let version = r.version()?;
-    r.done()?;
-    Some((protocol, version))
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct MoveMsg {
-    pub(super) seq: u32,
-    pub(super) guid: u32,
-    pub(super) slot: u8,
-    pub(super) x: u8,
-    pub(super) y: u8,
-}
-
-pub(super) fn decode_move(mut r: Reader) -> Option<MoveMsg> {
-    let msg = MoveMsg { seq: r.u32()?, guid: r.u32()?, slot: r.u8()?, x: r.u8()?, y: r.u8()? };
-    r.done()?;
-    Some(msg)
-}
-
-pub(super) fn encode_move_done(msg: &MoveMsg, result: MoveResult) -> Vec<u8> {
-    let mut out = MSG_MOVE_DONE.to_le_bytes().to_vec();
-    out.extend_from_slice(&msg.seq.to_le_bytes());
-    out.extend_from_slice(&msg.guid.to_le_bytes());
-    out.extend_from_slice(&[result as u8, msg.slot, msg.x, msg.y]);
-    out
-}
-
-enum Request {
-    Hello(u16),
-    Move(MoveMsg),
-}
-
-/// What a raw frame is: a known request, a known-size violation, or an id this channel does not define.
-enum Decoded {
-    Request(Request),
-    Malformed,
-    Unknown,
-}
-
-fn decode_request(payload: &[u8]) -> Decoded {
-    if payload.len() > MAX_PAYLOAD {
-        return Decoded::Malformed;
-    }
-    let mut r = Reader::new(payload);
-    let found = match r.u16() {
-        Some(MSG_HELLO) => decode_hello(r).map(|(protocol, _)| Request::Hello(protocol)),
-        Some(MSG_MOVE) => decode_move(r).map(Request::Move),
-        Some(_) => return Decoded::Unknown,
-        None => None,
-    };
-    found.map_or(Decoded::Malformed, Decoded::Request)
-}
-
-/// Packs pre-encoded layout entries into `Layout` frames of at most [`MAX_PAYLOAD`] bytes (one empty frame for none).
-pub(super) fn layout_frames(entries: &[Vec<u8>]) -> Vec<Vec<u8>> {
-    const HEADER: usize = 2 + 3;
-    let mut groups: Vec<Vec<&Vec<u8>>> = vec![Vec::new()];
-    let mut used = HEADER;
-    for entry in entries {
-        assert!(HEADER + entry.len() <= MAX_PAYLOAD, "layout entry too large; config validation must cap it");
-        if used + entry.len() > MAX_PAYLOAD {
-            groups.push(Vec::new());
-            used = HEADER;
-        }
-        groups.last_mut().expect("one group").push(entry);
-        used += entry.len();
-    }
-    let total = u8::try_from(groups.len()).expect("at most 255 layout frames");
-    groups
-        .iter()
-        .enumerate()
-        .map(|(index, group)| {
-            let mut frame = MSG_LAYOUT.to_le_bytes().to_vec();
-            frame.extend_from_slice(&[index as u8, total, group.len() as u8]);
-            group.iter().for_each(|entry| frame.extend_from_slice(entry));
-            frame
-        })
-        .collect()
+    wire::encode_welcome(verdict, layout_frames, env!("CARGO_PKG_VERSION"))
 }
 
 /// `[config.<builtin>]` list at `path` (for example `player-pages.pages`); absent means none.
@@ -304,15 +134,6 @@ struct PageConfig {
     charm_rects: Vec<[u8; 4]>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct Page {
-    id: u8,
-    cols: u8,
-    rows: u8,
-    name: String,
-    rects: Vec<[u8; 4]>,
-}
-
 /// One extra player page as the host's inventory grids take it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExtraPageSpec {
@@ -337,8 +158,8 @@ fn overlaps(a: [u8; 4], b: [u8; 4]) -> bool {
 }
 
 /// Mirrors the game core's extra page rules: ids 5 and 6 once, 1..=16 cells per side, charm rects inside and disjoint.
-fn parse_pages(configs: Vec<PageConfig>) -> ModResult<Vec<Page>> {
-    let mut pages: Vec<Page> = Vec::new();
+fn parse_pages(configs: Vec<PageConfig>) -> ModResult<Vec<PageEntry>> {
+    let mut pages: Vec<PageEntry> = Vec::new();
     for cfg in configs {
         let path = format!("{PLAYER_PAGES_NAME}.pages[{}]", cfg.page_id);
         if !EXTRA_PAGE_IDS.contains(&cfg.page_id) {
@@ -366,17 +187,9 @@ fn parse_pages(configs: Vec<PageConfig>) -> ModResult<Vec<Page>> {
         if name.is_empty() || name.len() > MAX_NAME || !name.bytes().all(|b| (0x20..0x7f).contains(&b)) {
             return Err(bad_config(&path, "name must be 1..=16 printable ASCII bytes"));
         }
-        pages.push(Page { id: cfg.page_id, cols: cfg.cols, rows: cfg.rows, name, rects: cfg.charm_rects });
+        pages.push(PageEntry { id: cfg.page_id, cols: cfg.cols, rows: cfg.rows, name, rects: cfg.charm_rects });
     }
     Ok(pages)
-}
-
-fn encode_page(page: &Page) -> Vec<u8> {
-    let mut out = vec![page.id, page.cols, page.rows, page.name.len() as u8];
-    out.extend_from_slice(page.name.as_bytes());
-    out.push(page.rects.len() as u8);
-    page.rects.iter().for_each(|rect| out.extend_from_slice(rect));
-    out
 }
 
 /// The bridge location of a page id: the backpack or one of the extra page ids; anything else fails closed.
@@ -390,13 +203,13 @@ fn bridge_location(page: u8) -> Option<ItemLocation> {
 
 /// The channel state machine, independent of the plugin plumbing so tests drive it with a clock and a bridge.
 pub struct PagesChannel {
-    pages: Vec<Page>,
+    pages: Vec<PageEntry>,
     peers: Peers<()>,
     stats: ChannelStats,
 }
 
 impl PagesChannel {
-    fn new(pages: Vec<Page>) -> Self {
+    fn new(pages: Vec<PageEntry>) -> Self {
         Self { pages, peers: Peers::new(), stats: ChannelStats::default() }
     }
 
@@ -650,6 +463,9 @@ pub(super) mod test_support {
 mod tests {
     use std::sync::Arc;
 
+    use d2_mod::net::builtin_wire::pages::{
+        decode_hello, decode_move, encode_move, put_version, Reader, MAX_PAYLOAD, MSG_HELLO, MSG_LAYOUT, MSG_MOVE, MSG_MOVE_DONE,
+    };
     use d2_mod::{HookRegistry, ModManifest, PluginId};
 
     use super::test_support::{item, MockWorld, RecordingSender, SilentLogger};
@@ -706,6 +522,22 @@ mod tests {
         assert_eq!((w.len(), w[0], w[4], w[5]), (22, 101, 0, 2));
         let d = encode_move_done(&MoveMsg { seq: 7, guid: 9, slot: 5, x: 2, y: 3 }, MoveResult::Denied);
         assert_eq!(done(&d), (7, 9, 6, 5, 2, 3));
+    }
+
+    #[test]
+    fn server_replies_equal_the_shared_golden_vectors() {
+        let world = MockWorld::new(&[(1, vec![item(10, 1, 1)])]);
+        let mut c = channel();
+        let out = welcome(&mut c, &world, 1, 0);
+        assert_eq!(out[0], wire::encode_welcome(Verdict::Accepted, 1, env!("CARGO_PKG_VERSION")));
+        assert_eq!(&out[0][..6], &[101, 0, 1, 0, 0, 1]);
+        let page5 = [&[5, 10, 4, 6][..], b"Page 5", &[1, 0, 0, 4, 2]].concat();
+        let page6 = [&[6, 6, 6, 6][..], b"Page 6", &[0]].concat();
+        assert_eq!(out[1], [&[103, 0, 0, 1, 2][..], &page5, &page6].concat());
+        let reply = c.handle(Some(&world), 1, &encode_move(&MoveMsg { seq: 2, guid: 10, slot: 0, x: 1, y: 1 }), 0);
+        assert_eq!(reply, [vec![102, 0, 2, 0, 0, 0, 10, 0, 0, 0, 0, 0, 1, 1]]);
+        let refused = c.handle(Some(&world), 1, &encode_move(&MoveMsg { seq: 3, guid: 99, slot: 0, x: 0, y: 0 }), 0);
+        assert_eq!(refused, [vec![102, 0, 3, 0, 0, 0, 99, 0, 0, 0, MoveResult::NotFound as u8, 0, 0, 0]]);
     }
 
     #[test]

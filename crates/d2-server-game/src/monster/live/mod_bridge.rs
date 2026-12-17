@@ -8,9 +8,10 @@ use d2_mod::{
     BeltSlotInfo, BridgeError, BridgeItem, ItemLocation, MoveItemOutcome, MoveItemRequest, ResistValue, SessionPolicy, StashPageInfo,
     UnitResists, VendorRerollOutcome, WorldUnitSnapshot,
 };
+use d2_mod::net::StateTimer;
 use d2_save::stash::Stash;
 
-use super::states::StateMask;
+use super::states::{StateMask, UnitStates};
 use super::{Area, UNIT_MONSTER, UNIT_PLAYER, mode};
 use crate::character::live_world::shared_stash::{self, named_tabs::ItemFilter};
 use crate::item::{
@@ -83,9 +84,10 @@ struct PlayerRef {
     level: i32,
 }
 
-#[derive(Clone, Copy)]
 struct UnitTelemetry {
     states: StateMask,
+    /// Remaining frames per active state; filled for players only.
+    timers: Vec<StateTimer>,
     resists: UnitResists,
 }
 
@@ -248,6 +250,19 @@ fn state_ids(mask: &StateMask) -> Vec<u16> {
     ids
 }
 
+/// Active states with the frames their newest timed list has left; `0` marks an untimed state.
+fn state_timers(states: &UnitStates, frame: i32) -> Vec<StateTimer> {
+    let mask = states.active_mask();
+    state_ids(&mask)
+        .into_iter()
+        .map(|state| {
+            let head = states.lists.iter().rev().find(|l| l.state == u32::from(state));
+            let remaining_frames = head.filter(|l| l.flags & 2 != 0).map_or(0, |l| u32::try_from(l.timeout.wrapping_sub(frame).max(1)).unwrap_or(1));
+            StateTimer { state, remaining_frames }
+        })
+        .collect()
+}
+
 fn unit_kind_key(unit_kind: u8) -> Result<u8, BridgeError> {
     match u32::from(unit_kind) {
         UNIT_PLAYER | UNIT_MONSTER => Ok(unit_kind),
@@ -352,6 +367,12 @@ impl d2_mod::ModWorldBridge for LiveAreaWorldBridge {
         Ok(state_ids(&unit.states))
     }
 
+    fn unit_state_timers(&self, unit_id: u32) -> Result<Vec<StateTimer>, BridgeError> {
+        let st = self.state();
+        let unit = st.telemetry.get(&(UNIT_PLAYER as u8, unit_id)).ok_or(BridgeError::UnknownUnit(unit_id))?;
+        Ok(unit.timers.clone())
+    }
+
     fn unit_resists(&self, unit_kind: u8, unit_id: u32) -> Result<UnitResists, BridgeError> {
         let st = self.state();
         let unit = st.telemetry.get(&(unit_kind_key(unit_kind)?, unit_id)).ok_or(BridgeError::UnknownUnit(unit_id))?;
@@ -369,6 +390,7 @@ const SHARED_STASH_GRID: u8 = 10;
 impl Area {
     fn bridge_telemetry(&self) -> HashMap<(u8, u32), UnitTelemetry> {
         let resist = |u: &super::Unit, current: u32, max: u32| ResistValue { current: u.stat(current), max: u.stat(max) };
+        let frame = self.st.frame as i32;
         self.st
             .units
             .iter()
@@ -382,7 +404,8 @@ impl Area {
                     lightning: resist(u, defense::LIGHTRESIST, defense::MAXLIGHTRESIST),
                     poison: resist(u, defense::POISONRESIST, defense::MAXPOISONRESIST),
                 };
-                ((u.kind as u8, u.guid), UnitTelemetry { states: u.states.active_mask(), resists })
+                let timers = if u.kind == UNIT_PLAYER { state_timers(&u.states, frame) } else { Vec::new() };
+                ((u.kind as u8, u.guid), UnitTelemetry { states: u.states.active_mask(), timers, resists })
             })
             .collect()
     }
@@ -460,3 +483,68 @@ impl Area {
 #[cfg(test)]
 #[path = "mod_bridge_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod timer_tests {
+    use super::*;
+    use crate::egress::frame::{Client, Game};
+    use crate::monster::live::PlayerSpec;
+    use crate::monster::states::StatList;
+
+    const PLAYER: u32 = 7;
+
+    fn world() -> (Area, Game) {
+        let mut game = Game::default();
+        let vitals = crate::egress::vitals::PlayerVitals { hitpoints: 4 << 8, max_life: 4 << 8, position: (100, 100), ..Default::default() };
+        game.clients.push(Client { guid: PLAYER, room: Some(1), unit: Some(vitals), ..Default::default() });
+        let specs = [PlayerSpec {
+            client: 0, strength: 20, dexterity: 20, armor_class: 0, tohit: 0, tohit_factor: 5, seed: (1, 2), vitality: 20, energy: 15, stats: &[],
+        }];
+        (Area::new(crate::monster::live_tests::fixture_rules(), &game, &specs, &[]), game)
+    }
+
+    fn timers(area: &mut Area) -> Result<Vec<StateTimer>, BridgeError> {
+        let host = BridgeHost { policy: SessionPolicy::SinglePlayer, ..BridgeHost::default() };
+        area.with_live_world_bridge(host, |b| b.unit_state_timers(PLAYER)).0
+    }
+
+    fn remaining(timers: &[StateTimer], state: u16) -> Option<u32> {
+        timers.iter().find(|t| t.state == state).map(|t| t.remaining_frames)
+    }
+
+    #[test]
+    fn a_timed_state_reports_its_remaining_frames_and_counts_down() {
+        let (mut area, game) = world();
+        assert_eq!(remaining(&timers(&mut area).unwrap(), 3), None);
+        area.st.frame = 100;
+        area.add_player_timed_state(&game, 0, 3, 250, (0, 0));
+        assert_eq!(remaining(&timers(&mut area).unwrap(), 3), Some(250));
+        area.st.frame = 225;
+        assert_eq!(remaining(&timers(&mut area).unwrap(), 3), Some(125));
+        area.st.frame = 400;
+        assert_eq!(remaining(&timers(&mut area).unwrap(), 3), Some(1), "a due state never reads as untimed");
+    }
+
+    #[test]
+    fn untimed_states_report_zero_and_the_newest_timed_list_wins() {
+        let (mut area, game) = world();
+        area.st.frame = 10;
+        area.add_player_timed_state(&game, 0, 3, 100, (0, 0));
+        area.add_player_timed_state(&game, 0, 3, 500, (0, 0));
+        let unit = area.st.units.iter().position(|u| u.client == Some(0)).unwrap();
+        let mut permanent = StatList::new(0, 0, 0, 0);
+        permanent.state = 5;
+        area.st.units[unit].states.attach(permanent);
+        area.st.units[unit].states.set_from_creation(&area.st.rules.states, 5);
+        let got = timers(&mut area).unwrap();
+        assert_eq!((remaining(&got, 3), remaining(&got, 5)), (Some(500), Some(0)));
+    }
+
+    #[test]
+    fn unknown_units_are_refused() {
+        let (mut area, _game) = world();
+        let host = BridgeHost { policy: SessionPolicy::SinglePlayer, ..BridgeHost::default() };
+        let (res, _) = area.with_live_world_bridge(host, |b| b.unit_state_timers(999));
+        assert_eq!(res, Err(BridgeError::UnknownUnit(999)));
+    }
+}

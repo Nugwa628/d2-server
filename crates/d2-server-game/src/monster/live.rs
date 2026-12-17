@@ -6501,6 +6501,7 @@ impl Ctx<'_> {
                 let u = self.u(attacker);
                 (u.guid, u.kind as u8)
             };
+            let attacker_owner_guid = AiHost::unit_owner(self, attacker).map(|owner| self.u(owner)).filter(|o| o.kind == UNIT_PLAYER).map_or(0, |o| o.guid);
             let (victim_guid, victim_kind, victim_class) = {
                 let u = self.u(victim);
                 (u.guid, u.kind as u8, u.class_id)
@@ -6508,6 +6509,7 @@ impl Ctx<'_> {
             let mut payload = crate::mod_hooks::ServerCombatHitPayload {
                 attacker_guid,
                 attacker_kind,
+                attacker_owner_guid,
                 victim_guid,
                 victim_kind,
                 victim_class,

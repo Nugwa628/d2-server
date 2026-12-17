@@ -32,6 +32,9 @@ pub struct ServerDropRollPayload {
 pub struct ServerCombatHitPayload {
     pub attacker_guid: u32,
     pub attacker_kind: u8,
+    /// Player that owns a summoned attacker; `0` when the attacker has no player owner.
+    #[serde(default)]
+    pub attacker_owner_guid: u32,
     pub victim_guid: u32,
     pub victim_kind: u8,
     pub victim_class: i32,

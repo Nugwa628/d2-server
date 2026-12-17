@@ -15,6 +15,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
+use d2_mod::net::builtin_wire::belt_refill::{self as wire, Request, COLUMNS};
 use d2_mod::{
     BeltSlotInfo, BridgeError, HookFlow, ItemLocation, LifecycleFrameTick, LogLevel, ModConfig, ModContext,
     ModLogger, ModNetTarget, ModPlugin, ModResult, ModWorldBridge, MoveItemRequest, Phase, PluginMetadata,
@@ -23,14 +24,7 @@ use d2_mod::{
 use super::BuiltinConfigStore;
 
 pub const BELT_REFILL_NAME: &str = "belt-refill";
-/// C2S: `[OP_SET, 0|1]` opts the sender out or in.
-pub const OP_SET: u8 = 0x01;
-/// C2S: `[OP_QUERY]` asks for the sender's current status.
-pub const OP_QUERY: u8 = 0x02;
-/// S2C: `[OP_STATUS, 0|1]` reports whether the player is opted in.
-pub const OP_STATUS: u8 = 0x81;
-const MAX_FRAME: usize = 224;
-const COLUMNS: u8 = 4;
+pub use wire::{is_never, matched_code, OP_QUERY, OP_SET, OP_STATUS};
 
 struct Config {
     match_first_slot: bool,
@@ -62,21 +56,6 @@ impl Config {
             return matched_code(first, empty, last, &self.never).map(str::to_owned).into_iter().collect();
         }
         self.columns[column].iter().filter(|c| !is_never(c, &self.never)).cloned().collect()
-    }
-}
-
-pub fn is_never(code: &str, never: &[String]) -> bool {
-    never.iter().any(|n| n == code)
-}
-
-/// The code a column refills with: its bottom slot's exact code, never its family or a bigger potion.
-/// A completely empty column refills nothing; an empty bottom slot under items keeps `last`; a
-/// never-refill code at the bottom is not learned.
-pub fn matched_code<'a>(first: Option<&'a str>, column_empty: bool, last: Option<&'a str>, never: &[String]) -> Option<&'a str> {
-    match first {
-        None if column_empty => None,
-        None => last,
-        Some(code) => (!is_never(code, never)).then_some(code),
     }
 }
 
@@ -202,22 +181,21 @@ impl ModPlugin for BeltRefill {
     }
 
     fn on_net_message(&mut self, ctx: &mut ModContext, sender_id: u32, _channel_id: u16, payload: &[u8]) -> ModResult<()> {
-        if self.config.is_none() || sender_id == 0 || payload.len() > MAX_FRAME {
+        if self.config.is_none() || sender_id == 0 {
             return Ok(());
         }
+        let Some(request) = wire::decode_request(payload) else { return Ok(()) };
         let mut players = self.players.lock().unwrap_or_else(|e| e.into_inner());
-        match *payload {
-            [OP_SET, flag @ (0 | 1)] => {
-                if flag == 1 {
-                    players.entry(sender_id).or_default();
-                } else {
-                    players.remove(&sender_id);
-                }
+        match request {
+            Request::Set(true) => {
+                players.entry(sender_id).or_default();
             }
-            [OP_QUERY] => {}
-            _ => return Ok(()),
+            Request::Set(false) => {
+                players.remove(&sender_id);
+            }
+            Request::Query => {}
         }
-        let status = [OP_STATUS, u8::from(players.contains_key(&sender_id))];
+        let status = wire::encode_status(players.contains_key(&sender_id));
         if let Err(err) = ctx.send_mod_message(ModNetTarget::Player(sender_id), &status) {
             ctx.log(LogLevel::Debug, &format!("belt-refill status to {sender_id} failed: {err}"));
         }
@@ -375,6 +353,17 @@ mod tests {
         assert!(is_never("b@b", &never));
         assert!(!is_never("hp5", &never));
         assert!(!is_never("ey2", &[]));
+    }
+
+    #[test]
+    fn status_replies_equal_the_shared_golden_vectors() {
+        let mut h = harness(ON);
+        h.send(1, &wire::encode_request(Request::Query));
+        h.send(1, &wire::encode_request(Request::Set(true)));
+        h.send(1, &wire::encode_request(Request::Set(false)));
+        let golden = |on: bool| (ModNetTarget::Player(1), wire::encode_status(on));
+        assert_eq!(h.replies(), [golden(false), golden(true), golden(false)]);
+        assert_eq!(h.replies(), [(ModNetTarget::Player(1), vec![0x81, 0]), (ModNetTarget::Player(1), vec![0x81, 1]), (ModNetTarget::Player(1), vec![0x81, 0])]);
     }
 
     #[test]

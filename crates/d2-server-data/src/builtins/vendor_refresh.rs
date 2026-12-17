@@ -17,6 +17,7 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use d2_mod::net::builtin_wire::vendor_refresh as wire;
 use d2_mod::{
     BridgeError, HookFlow, LifecycleFrameTick, LogLevel, ModContext, ModNetTarget, ModPlugin,
     ModResult, Phase, PluginMetadata, VendorRerollOutcome,
@@ -25,51 +26,15 @@ use d2_mod::{
 use super::BuiltinConfigStore;
 
 pub const VENDOR_REFRESH_NAME: &str = "vendor-refresh";
-pub const SUB_OP_REQUEST_REROLL: u8 = 0x01;
-pub const SUB_OP_REROLL_REPLY: u8 = 0x02;
-/// Hook dispatched after every successful reroll.
-pub const REROLLED_HOOK: &str = "mod:vendor-refresh.rerolled";
+pub use wire::{
+    encode_reply, MAX_REPLY_BYTES, REROLLED_HOOK, STATUS_DENIED, STATUS_INVALID_REQUEST, STATUS_OK,
+    STATUS_RATE_LIMITED, STATUS_UNKNOWN_UNIT, STATUS_UNSUPPORTED, SUB_OP_REQUEST_REROLL, SUB_OP_REROLL_REPLY,
+};
 
-pub const STATUS_OK: u8 = 0;
-pub const STATUS_UNSUPPORTED: u8 = 1;
-pub const STATUS_UNKNOWN_UNIT: u8 = 2;
-pub const STATUS_INVALID_REQUEST: u8 = 3;
-pub const STATUS_DENIED: u8 = 4;
-pub const STATUS_RATE_LIMITED: u8 = 5;
-
-const MAX_MESSAGE_BYTES: usize = 200;
-/// Replies stay within this many bytes.
-pub const MAX_REPLY_BYTES: usize = 224;
 /// Minimum frames between two requests of one player.
 const COOLDOWN_FRAMES: u64 = 50;
 /// Cooldown entries kept before expired ones are pruned.
 const PRUNE_ABOVE: usize = 64;
-
-/// Encode an `0x02 RerollReply`, cutting the message at a character boundary within the limit.
-pub fn encode_reply(status: u8, npc_unit_id: u32, outcome: VendorRerollOutcome, message: &str) -> Vec<u8> {
-    let mut end = message.len().min(MAX_MESSAGE_BYTES);
-    while !message.is_char_boundary(end) {
-        end -= 1;
-    }
-    let mut out = Vec::with_capacity(13 + end);
-    out.push(SUB_OP_REROLL_REPLY);
-    out.push(status);
-    out.extend_from_slice(&npc_unit_id.to_le_bytes());
-    out.extend_from_slice(&outcome.item_count.to_le_bytes());
-    out.extend_from_slice(&outcome.generation.to_le_bytes());
-    out.push(end as u8);
-    out.extend_from_slice(&message.as_bytes()[..end]);
-    out
-}
-
-fn status_of(error: &BridgeError) -> u8 {
-    match error {
-        BridgeError::Unsupported => STATUS_UNSUPPORTED,
-        BridgeError::UnknownUnit(_) => STATUS_UNKNOWN_UNIT,
-        BridgeError::InvalidRequest(_) => STATUS_INVALID_REQUEST,
-        BridgeError::Denied(_) => STATUS_DENIED,
-    }
-}
 
 struct VendorRefreshPlugin {
     store: Arc<BuiltinConfigStore>,
@@ -117,14 +82,13 @@ impl ModPlugin for VendorRefreshPlugin {
         if !self.store.is_enabled(ctx.plugin_id().as_str(), VENDOR_REFRESH_NAME) {
             return Ok(());
         }
-        let &[SUB_OP_REQUEST_REROLL, a, b, c, d] = payload else { return Ok(()) };
-        let npc_unit_id = u32::from_le_bytes([a, b, c, d]);
+        let Some(npc_unit_id) = wire::decode_request(payload) else { return Ok(()) };
         let (status, outcome, message) = if self.rate_limited(sender_id) {
             (STATUS_RATE_LIMITED, VendorRerollOutcome::default(), "wait before rerolling again".to_owned())
         } else {
             match ctx.world_bridge().ok_or(BridgeError::Unsupported).and_then(|bridge| bridge.vendor_reroll(sender_id, npc_unit_id)) {
                 Ok(outcome) => (STATUS_OK, outcome, String::new()),
-                Err(error) => (status_of(&error), VendorRerollOutcome::default(), error.to_string()),
+                Err(error) => (wire::status_of(&error), VendorRerollOutcome::default(), error.to_string()),
             }
         };
         if status == STATUS_OK {
@@ -319,6 +283,18 @@ mod tests {
         rig.reroll();
         assert_eq!(rig.world.calls.lock().unwrap().len(), 2);
         assert_eq!(rig.replies()[2][1], STATUS_OK);
+    }
+
+    #[test]
+    fn a_server_reply_equals_the_shared_golden_vector() {
+        let mut rig = Rig::new(true);
+        rig.reroll();
+        assert_eq!(rig.replies(), [vec![2, 0, 55, 0, 0, 0, 12, 0, 3, 0, 0, 0, 0]]);
+        assert_eq!(rig.replies()[0], wire::encode_reply(wire::STATUS_OK, NPC, VendorRerollOutcome { item_count: 12, generation: 3 }, ""));
+        rig.reroll();
+        let refused = [2, 5, 55, 0, 0, 0, 0, 0, 0, 0, 0, 0, 27];
+        assert_eq!(&rig.replies()[1][..13], refused);
+        assert_eq!(wire::decode_reply(&rig.replies()[1]).unwrap().message, "wait before rerolling again");
     }
 
     #[test]

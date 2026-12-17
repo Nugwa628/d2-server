@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
+use d2_mod::net::builtin_wire::dev_menu as wire;
 use d2_mod::{
     BridgeError, HookFlow, LifecycleFrameTick, LogLevel, ModContext, ModNetTarget, ModPlugin, ModResult, Phase,
     PluginMetadata, SessionPolicy,
@@ -13,314 +14,17 @@ use d2_mod::{
 use super::BuiltinConfigStore;
 
 pub const DEV_MENU_NAME: &str = "dev-menu";
-/// Catalog file, relative to the mod package directory.
-pub const CATALOG_PATH: &str = "data/devmenu/catalog.tsv";
-/// C2S `[0x01][kind: u8 (0 item, 1 runeword kit)][index: u16 LE]`.
-pub const OP_SPAWN: u8 = 0x01;
-/// C2S `[0x02][level_id: u16 LE]`.
-pub const OP_TRAVEL: u8 = 0x02;
-/// C2S `[0x03][target_level: u8]`.
-pub const OP_SET_LEVEL: u8 = 0x03;
-/// C2S `[0x04][stat_id: u16 LE][value: i32 LE]`.
-pub const OP_SET_STAT: u8 = 0x04;
-/// S2C `[0x80][request_op][status][msg_len: u8][msg]`.
-pub const OP_REPLY: u8 = 0x80;
+pub use wire::{
+    check_raise, class_ok, code_string, encode_reply, make_code, parse_catalog, plan_sockets, spawn_sockets, use_npc_travel,
+    xp_to_reach, Catalog, Category, Item, Kit, Level, Raise, SocketPlan, SpawnSpec, Uber, CATALOG_FORMAT, CATALOG_PATH, CLASS_COUNT,
+    MAX_LEVEL, MAX_PAYLOAD, MAX_RUNES, OP_REPLY, OP_SET_LEVEL, OP_SET_STAT, OP_SPAWN, OP_TRAVEL, QUALITY_NORMAL, QUALITY_SET,
+    QUALITY_UNIQUE, STATUS_BAD_TARGET, STATUS_DENIED, STATUS_MALFORMED, STATUS_NOT_HOST, STATUS_NO_CATALOG, STATUS_OK,
+    STATUS_RATE_LIMITED, STATUS_REFUSED, STATUS_UNKNOWN_OPCODE, STATUS_UNSUPPORTED,
+};
+use wire::{decode_request, Request, RequestError, MAX_CATALOG_BYTES};
 
-pub const STATUS_OK: u8 = 0;
-pub const STATUS_UNSUPPORTED: u8 = 1;
-pub const STATUS_REFUSED: u8 = 2;
-pub const STATUS_NOT_HOST: u8 = 3;
-pub const STATUS_RATE_LIMITED: u8 = 4;
-pub const STATUS_MALFORMED: u8 = 5;
-pub const STATUS_BAD_TARGET: u8 = 6;
-pub const STATUS_NO_CATALOG: u8 = 7;
-pub const STATUS_DENIED: u8 = 8;
-pub const STATUS_UNKNOWN_OPCODE: u8 = 9;
-
-/// Request payloads and replies stay within this many bytes.
-pub const MAX_PAYLOAD: usize = 224;
-const MAX_MESSAGE_BYTES: usize = 200;
 const COOLDOWN_FRAMES: u64 = 10;
 const PRUNE_ABOVE: usize = 64;
-const MAX_CATALOG_BYTES: u64 = 8 << 20;
-const MAX_STAT_ID: u16 = 1023;
-
-pub const CATALOG_FORMAT: i32 = 4;
-pub const MAX_LEVEL: usize = 120;
-pub const CLASS_COUNT: usize = 8;
-pub const MAX_RUNES: usize = 6;
-pub const QUALITY_NORMAL: u32 = 2;
-pub const QUALITY_SET: u32 = 5;
-pub const QUALITY_UNIQUE: u32 = 7;
-
-/// Port of `MakeCode` in `devmenu_logic.h`: up to four bytes, space padded, little endian.
-pub fn make_code(s: &[u8]) -> u32 {
-    (0..4).fold(0, |v, i| v | u32::from(s.get(i).copied().unwrap_or(b' ')) << (8 * i))
-}
-
-/// The padded code as text, without its trailing spaces.
-pub fn code_string(code: u32) -> String {
-    String::from_utf8_lossy(&code.to_le_bytes()).trim_end().to_owned()
-}
-
-/// Port of `panel_logic::ToInt` (`strtol` over the whole field, `fallback` otherwise).
-fn to_int(s: &str, fallback: i32) -> i32 {
-    if s.is_empty() || s.len() > 11 {
-        return fallback;
-    }
-    s.trim_start_matches([' ', '\t', '\n', '\x0b', '\x0c', '\r']).parse::<i64>().map_or(fallback, |v| v as i32)
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Category {
-    Unique,
-    Set,
-    Charm,
-    Quest,
-    Base,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Item {
-    pub cat: Category,
-    pub code: u32,
-    pub quality: u32,
-    pub row: i32,
-    pub sockets: i32,
-    pub name: String,
-    pub tag: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Kit {
-    pub base: u32,
-    pub sockets: i32,
-    pub runes: Vec<u32>,
-    pub name: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Level {
-    pub id: i32,
-    pub act: i32,
-    pub note: i32,
-    pub waypoint: i32,
-    pub name: String,
-}
-
-/// An uber level: travel goes to `entry`, the area before it, never into it.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Uber {
-    pub id: i32,
-    pub entry: i32,
-    pub how: i32,
-    pub name: String,
-}
-
-#[derive(Clone, Debug)]
-pub struct Catalog {
-    pub ok: bool,
-    pub hash: String,
-    pub sock_property: i32,
-    pub items: Vec<Item>,
-    pub kits: Vec<Kit>,
-    pub levels: Vec<Level>,
-    pub ubers: Vec<Uber>,
-    pub thresholds: [[i32; MAX_LEVEL]; CLASS_COUNT],
-    pub error: String,
-}
-
-impl Default for Catalog {
-    fn default() -> Self {
-        Self {
-            ok: false,
-            hash: String::new(),
-            sock_property: -1,
-            items: Vec::new(),
-            kits: Vec::new(),
-            levels: Vec::new(),
-            ubers: Vec::new(),
-            thresholds: [[-1; MAX_LEVEL]; CLASS_COUNT],
-            error: "no catalog loaded".to_owned(),
-        }
-    }
-}
-
-impl Catalog {
-    fn failed(error: &str) -> Self {
-        Self { error: error.to_owned(), ..Self::default() }
-    }
-
-    pub fn find_level(&self, id: i32) -> Option<&Level> {
-        self.levels.iter().find(|l| l.id == id)
-    }
-}
-
-/// Port of `ParseCatalog` in `devmenu_logic.h`: a malformed file yields `ok == false` and `error` names the problem.
-pub fn parse_catalog(text: &str) -> Catalog {
-    const CATS: [(&str, Category); 5] = [
-        ("U", Category::Unique),
-        ("S", Category::Set),
-        ("C", Category::Charm),
-        ("Q", Category::Quest),
-        ("B", Category::Base),
-    ];
-    let mut c = Catalog { error: String::new(), ..Catalog::default() };
-    let mut header = false;
-    for raw in text.split('\n') {
-        let line = raw.strip_suffix('\r').unwrap_or(raw);
-        if line.is_empty() {
-            continue;
-        }
-        let f: Vec<&str> = line.split('\t').collect();
-        match f[0] {
-            "#devmenu" => {
-                if f.len() < 3 || to_int(f[1], -1) != CATALOG_FORMAT {
-                    return Catalog::failed("unknown catalog format");
-                }
-                c.hash = f[2].to_owned();
-                c.sock_property = f.get(3).map_or(-1, |s| to_int(s, -1));
-                header = true;
-            }
-            "I" if f.len() >= 7 && f[2].len() <= 4 => {
-                let Some(&(_, cat)) = CATS.iter().find(|(letter, _)| *letter == f[1]) else { continue };
-                c.items.push(Item {
-                    cat,
-                    code: make_code(f[2].as_bytes()),
-                    quality: match to_int(f[3], 0) {
-                        5 => QUALITY_SET,
-                        7 => QUALITY_UNIQUE,
-                        _ => QUALITY_NORMAL,
-                    },
-                    row: to_int(f[4], -1),
-                    sockets: to_int(f[5], 0),
-                    name: f[6].to_owned(),
-                    tag: f.get(7).map_or_else(String::new, |t| (*t).to_owned()),
-                });
-            }
-            "K" if f.len() >= 5 && f[1].len() <= 4 => {
-                let mut runes = Vec::new();
-                let mut rest = f[3].as_bytes();
-                while !rest.is_empty() {
-                    let comma = rest.iter().position(|&b| b == b',').unwrap_or(rest.len());
-                    runes.push(make_code(&rest[..comma]));
-                    rest = &rest[(comma + 1).min(rest.len())..];
-                }
-                if runes.is_empty() || runes.len() > MAX_RUNES {
-                    return Catalog::failed("bad runeword line");
-                }
-                c.kits.push(Kit { base: make_code(f[1].as_bytes()), sockets: to_int(f[2], 0), runes, name: f[4].to_owned() });
-            }
-            "L" if f.len() >= 6 => {
-                let id = to_int(f[1], -1);
-                if id > 0 {
-                    c.levels.push(Level {
-                        id,
-                        act: to_int(f[2], 0),
-                        note: to_int(f[3], 0),
-                        waypoint: to_int(f[4], 255),
-                        name: f[5].to_owned(),
-                    });
-                }
-            }
-            "U" if f.len() >= 5 => {
-                let (id, entry) = (to_int(f[1], -1), to_int(f[2], -1));
-                if id > 0 && entry > 0 {
-                    c.ubers.push(Uber { id, entry, how: to_int(f[3], 0), name: f[4].to_owned() });
-                }
-            }
-            "X" if f.len() == MAX_LEVEL + 2 => {
-                let cls = to_int(f[1], -1);
-                if (0..CLASS_COUNT as i32).contains(&cls) {
-                    for (i, cell) in c.thresholds[cls as usize].iter_mut().enumerate() {
-                        *cell = to_int(f[i + 2], -1);
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    if !header {
-        return Catalog::failed("no catalog header");
-    }
-    if c.items.is_empty() || c.levels.is_empty() {
-        return Catalog::failed("empty catalog");
-    }
-    c.ok = true;
-    c
-}
-
-/// How a spawn asks for sockets: a normal item by count, a set or unique one by the `sock` property (`PlanSockets`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct SocketPlan {
-    pub socket_count: u32,
-    pub property_id: i32,
-    pub property_value: i32,
-}
-
-pub fn plan_sockets(quality: u32, sockets: u32, sock_property: i32) -> SocketPlan {
-    let mut plan = SocketPlan { socket_count: 0, property_id: -1, property_value: 0 };
-    if sockets == 0 {
-        return plan;
-    }
-    if quality != QUALITY_NORMAL && sock_property >= 0 {
-        plan.property_id = sock_property;
-        plan.property_value = sockets as i32;
-    } else {
-        plan.socket_count = sockets;
-    }
-    plan
-}
-
-/// `SpawnSockets`: the catalog's count, zero for a negative one.
-pub fn spawn_sockets(item: &Item) -> u32 {
-    u32::try_from(item.sockets).unwrap_or(0)
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Raise {
-    Ok,
-    NotHigher,
-    TooHigh,
-    NoTable,
-}
-
-pub fn check_raise(current: i32, target: i32, max_level: i32, table_ok: bool) -> Raise {
-    if !table_ok {
-        Raise::NoTable
-    } else if target > max_level {
-        Raise::TooHigh
-    } else if target <= current {
-        Raise::NotHigher
-    } else {
-        Raise::Ok
-    }
-}
-
-/// `XpToReach`: experience still to award for `target` from `current`, zero when reached or the table has no value.
-pub fn xp_to_reach(thresholds: &[i32; MAX_LEVEL], target: i32, current: i64) -> i64 {
-    let Some(&at) = usize::try_from(target - 1).ok().and_then(|i| thresholds.get(i)) else { return 0 };
-    if at < 0 {
-        return 0;
-    }
-    (i64::from(at) - current).max(0)
-}
-
-pub fn class_ok(class: i32) -> bool {
-    (0..CLASS_COUNT as i32).contains(&class)
-}
-
-/// A level in another act is reached by NPC travel; inside one act by the waypoint move.
-pub fn use_npc_travel(act_from: i32, act_to: i32) -> bool {
-    act_from != act_to
-}
-
-/// A validated spawn the host creates identified, for the player.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum SpawnSpec {
-    Item { code: u32, quality: u32, row: i32, sockets: SocketPlan },
-    Runeword { base: u32, sockets: u32, runes: Vec<u32> },
-}
 
 /// The caller's standing, read from the live game by the host.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -402,17 +106,6 @@ fn scoped_host() -> Option<Arc<dyn DevMenuHost>> {
     SCOPED_HOST.with(|cell| cell.borrow().clone())
 }
 
-/// Encode an `OP_REPLY`, cutting the message at a character boundary within the limit.
-pub fn encode_reply(op: u8, status: u8, message: &str) -> Vec<u8> {
-    let mut end = message.len().min(MAX_MESSAGE_BYTES);
-    while !message.is_char_boundary(end) {
-        end -= 1;
-    }
-    let mut out = vec![OP_REPLY, op, status, end as u8];
-    out.extend_from_slice(&message.as_bytes()[..end]);
-    out
-}
-
 type Outcome = Result<String, (u8, String)>;
 
 fn refuse(status: u8, message: &str) -> Outcome {
@@ -487,20 +180,17 @@ impl DevMenuPlugin {
         if !self.catalog.ok {
             return refuse(STATUS_NO_CATALOG, &self.catalog.error);
         }
-        match *payload {
-            [OP_SPAWN, kind, a, b] => self.spawn(host, sender, kind, usize::from(u16::from_le_bytes([a, b]))),
-            [OP_TRAVEL, a, b] => self.travel(host, sender, i32::from(u16::from_le_bytes([a, b]))),
-            [OP_SET_LEVEL, target] => self.set_level(host, sender, i32::from(target)),
-            [OP_SET_STAT, a, b, c, d, e, f] => {
-                let stat = u16::from_le_bytes([a, b]);
-                if stat > MAX_STAT_ID {
-                    return refuse(STATUS_MALFORMED, "stat id out of range");
-                }
-                host.set_stat(sender, stat, i32::from_le_bytes([c, d, e, f])).map_err(bridge_refusal)?;
+        match decode_request(payload) {
+            Ok(Request::Spawn { kind, index }) => self.spawn(host, sender, kind, usize::from(index)),
+            Ok(Request::Travel { level }) => self.travel(host, sender, i32::from(level)),
+            Ok(Request::SetLevel { target }) => self.set_level(host, sender, i32::from(target)),
+            Ok(Request::SetStat { stat, value }) => {
+                host.set_stat(sender, stat, value).map_err(bridge_refusal)?;
                 Ok("stat set".to_owned())
             }
-            [OP_SPAWN | OP_TRAVEL | OP_SET_LEVEL | OP_SET_STAT, ..] => refuse(STATUS_MALFORMED, "wrong request length"),
-            _ => refuse(STATUS_UNKNOWN_OPCODE, "unknown request"),
+            Err(RequestError::Malformed) if payload.len() == 7 && payload[0] == OP_SET_STAT => refuse(RequestError::Malformed.status(), "stat id out of range"),
+            Err(RequestError::Malformed) => refuse(RequestError::Malformed.status(), "wrong request length"),
+            Err(RequestError::UnknownOpcode) => refuse(RequestError::UnknownOpcode.status(), "unknown request"),
         }
     }
 
@@ -616,6 +306,8 @@ mod tests {
         OutboundModMessage,
     };
 
+    use d2_mod::net::builtin_wire::dev_menu::MAX_STAT_ID;
+
     const HOST_SEAT: u32 = 7;
     const JOINER: u32 = 9;
 
@@ -628,25 +320,25 @@ mod tests {
         let rows = [
             "#devmenu\t4\tabc\t133",
             "I\tU\tvip\t7\t0\t0\tAmulet of the Viper",
-            "I\tC\ta56\t7\t180\t0\tAzmodan's Heart\tretired row",
-            "I\tS\tlrg\t5\t0\t4\tCiverb's Ward (Civerb's Vestments)",
+            "I\tC\ta56\t7\t180\t0\tSample Charm\tretired row",
+            "I\tS\tlrg\t5\t0\t4\tSample Set Shield",
             "I\tQ\tbox\t0\t-1\t0\tHoradric Cube",
             "I\tB\tswd\t0\t-1\t2\tShort Sword",
-            "K\tcrs\t2\tr01,r02\tWhite Noise",
-            "I\tU\tjew\t7\t1803\t0\tCornerstone of the World: Ghost Arrow (Amazon)",
-            "I\tU\tjew\t7\t1804\t0\tCornerstone of the World: Barrage (Amazon)",
-            "I\tU\tjew\t7\t1960\t0\tCornerstone of the World: Frost Nova (Sorceress)",
+            "K\tcrs\t2\tr01,r02\tSample Word",
+            "I\tU\tjew\t7\t1803\t0\tSample Jewel A",
+            "I\tU\tjew\t7\t1804\t0\tSample Jewel B",
+            "I\tU\tjew\t7\t1960\t0\tSample Jewel C",
             "I\tB\tlrg\t0\t-1\t4\tLarge Shield",
             "I\tU\tswd\t7\t12\t2\tGull",
             "L\t1\t0\t0\t0\tRogue Encampment",
-            "L\t59\t1\t0\t255\tFauztinville",
-            "L\t125\t4\t1\t255\tWelcome to Toraja",
-            "L\t55\t1\t0\t255\tStony Tomb Level 1",
+            "L\t59\t1\t0\t255\tHidden Grove",
+            "L\t125\t4\t1\t255\tSunless Isle",
+            "L\t55\t1\t0\t255\tTomb Level 1",
             "L\t111\t4\t0\t31\tFrigid Highlands",
             "L\t115\t4\t0\t34\tGlacial Trail",
-            "U\t59\t55\t0\tFauztinville",
-            "U\t116\t115\t0\tIsland of the Sunless Sea",
-            "U\t125\t111\t1\tWelcome to Toraja",
+            "U\t59\t55\t0\tHidden Grove",
+            "U\t116\t115\t0\tSunless Isle",
+            "U\t125\t111\t1\tSunless Isle",
         ];
         format!("{}\n{}\n{}\n", rows.join("\n"), xline(0), xline(4))
     }
@@ -879,6 +571,21 @@ mod tests {
     }
 
     #[test]
+    fn server_replies_equal_the_shared_golden_vectors() {
+        let mut rig = Rig::new(SessionPolicy::SinglePlayer, &sample(), true);
+        let ok = rig.request(HOST_SEAT, &wire::encode_request(Request::Spawn { kind: 0, index: 8 }));
+        assert_eq!(ok, wire::encode_reply(OP_SPAWN, STATUS_OK, "spawned Large Shield"));
+        assert_eq!(&ok[..4], &[0x80, 0x01, 0, 20]);
+        let refused = rig.request(JOINER, &wire::encode_request(Request::Travel { level: 111 }));
+        assert_eq!(refused, [vec![0x80, 0x02, 3, 46], b"only the host of the game may use the dev menu".to_vec()].concat());
+        let range = rig.request(HOST_SEAT, &wire::encode_request(Request::SetStat { stat: MAX_STAT_ID + 1, value: 0 }));
+        assert_eq!(range, wire::encode_reply(OP_SET_STAT, STATUS_MALFORMED, "stat id out of range"));
+        let length = rig.request(HOST_SEAT, &[OP_SET_LEVEL]);
+        assert_eq!(length, wire::encode_reply(OP_SET_LEVEL, STATUS_MALFORMED, "wrong request length"));
+        assert_eq!(wire::decode_reply(&length).map(|r| r.status), Some(STATUS_MALFORMED));
+    }
+
+    #[test]
     fn lan_host_seat_is_allowed_and_joiners_are_refused() {
         let mut rig = Rig::new(SessionPolicy::LanHost, &sample(), true);
         assert_eq!(status(&rig.request(HOST_SEAT, &spawn_req(0, 4))), STATUS_OK);
@@ -962,9 +669,9 @@ mod tests {
         let mut rig = Rig::new(SessionPolicy::SinglePlayer, &sample(), true);
         let reply = rig.request(HOST_SEAT, &travel_req(59));
         assert_eq!(status(&reply), STATUS_OK);
-        assert_eq!(message(&reply), "arrived in Stony Tomb Level 1, right before Fauztinville: its entrance is in this area");
+        assert_eq!(message(&reply), "arrived in Tomb Level 1, right before Hidden Grove: its entrance is in this area");
         let reply = rig.request(HOST_SEAT, &travel_req(125));
-        assert!(message(&reply).contains("Frigid Highlands, right before Welcome to Toraja: its red portal"));
+        assert!(message(&reply).contains("Frigid Highlands, right before Sunless Isle: its red portal"));
         assert_eq!(status(&rig.request(HOST_SEAT, &travel_req(116))), STATUS_OK);
         assert_eq!(rig.calls(), ["travel 7 55 true", "travel 7 111 true", "travel 7 115 true"]);
         assert_eq!(status(&rig.request(HOST_SEAT, &travel_req(4242))), STATUS_BAD_TARGET);
@@ -973,7 +680,7 @@ mod tests {
 
     #[test]
     fn a_map_only_level_without_an_uber_entry_is_refused() {
-        let text = sample().replace("U\t125\t111\t1\tWelcome to Toraja\n", "");
+        let text = sample().replace("U\t125\t111\t1\tSunless Isle\n", "");
         let mut rig = Rig::new(SessionPolicy::SinglePlayer, &text, true);
         assert_eq!(status(&rig.request(HOST_SEAT, &travel_req(125))), STATUS_BAD_TARGET);
         let chained = sample().replace("U\t125\t111\t1", "U\t125\t59\t1");

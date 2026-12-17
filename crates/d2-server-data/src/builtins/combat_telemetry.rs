@@ -1,7 +1,7 @@
 //! Opt-in `combat-telemetry` builtin: buff, floating-damage and monster-display streams on one `0xEC` channel.
 //!
 //! Clean-room implementation by the d2-server contributors, AGPL-3.0-or-later; it uses only the public
-//! `d2_mod` bridge (`unit_states`, `unit_resists`, `session_policy`) and the `server.combat.hit` hook.
+//! `d2_mod` bridge (`unit_states`, `unit_state_timers`, `unit_resists`, `session_policy`) and the `server.combat.hit` hook.
 //!
 //! Wire sub-protocol (little endian, every server message is at most [`MAX_MESSAGE_BYTES`] bytes):
 //! - `0x01` C2S `Subscribe` `[0x01][streams: u8]`: bit 0 buffs, bit 1 damage, bit 2 monster display; replaces the set.
@@ -9,6 +9,7 @@
 //! - `0x10` S2C `BuffDiff` `[0x10][unit: u32][added: u8][removed: u8]` then `added` + `removed` state ids as `u16`.
 //! - `0x11` S2C `Damage` `[0x11][count: u8]` then records `[victim: u32][hit_flags: u16][mask: u8][u32 per set bit]`.
 //! - `0x12` S2C `MonsterInfo` `[0x12][unit: u32][class: u16][rarity: u8][alive: u8][hp: i32][immune: u8][6 x (cur: i16, max: i16)]`.
+//! - `0x13` S2C `BuffTimers` `[0x13][unit: u32][count: u8]` then `count` x `[state: u16][remaining_frames: u32]` (`0` = untimed).
 //!
 //! Element order everywhere (mask bits, resist pairs): physical, magic, fire, cold, lightning, poison.
 
@@ -16,29 +17,27 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use d2_mod::net::builtin_wire::combat_telemetry::{
+    decode_client_message, encode_buff_chunks, encode_buff_timers, encode_damage_batches, encode_monster_info, ClientMessage,
+    HitEvent,
+};
+use d2_mod::net::StateTimer;
 use d2_mod::{
     HookFlow, LifecycleFrameTick, ModContext, ModNetSender, ModNetTarget, ModPlugin, ModResult, ModWorldBridge,
-    Phase, PluginMetadata, SerializedHookOutcome, SessionPolicy, UnitResists, WorldUnitSnapshot,
+    Phase, PluginMetadata, SerializedHookOutcome, SessionPolicy,
 };
+
 use serde::Deserialize;
 
 use super::BuiltinConfigStore;
 
 pub const COMBAT_TELEMETRY_NAME: &str = "combat-telemetry";
 
-pub const SUB_SUBSCRIBE: u8 = 0x01;
-pub const SUB_HOVER: u8 = 0x02;
-pub const SUB_BUFF_DIFF: u8 = 0x10;
-pub const SUB_DAMAGE: u8 = 0x11;
-pub const SUB_MONSTER_INFO: u8 = 0x12;
+pub use d2_mod::net::builtin_wire::combat_telemetry::{
+    MAX_MESSAGE_BYTES, STREAM_BUFFS, STREAM_DAMAGE, STREAM_MONSTER, SUB_BUFF_DIFF, SUB_BUFF_TIMERS, SUB_DAMAGE, SUB_HOVER,
+    SUB_MONSTER_INFO, SUB_SUBSCRIBE,
+};
 
-pub const STREAM_BUFFS: u8 = 1;
-pub const STREAM_DAMAGE: u8 = 2;
-pub const STREAM_MONSTER: u8 = 4;
-const STREAM_ALL: u8 = STREAM_BUFFS | STREAM_DAMAGE | STREAM_MONSTER;
-
-/// Largest payload of any server message.
-pub const MAX_MESSAGE_BYTES: usize = 224;
 /// Buff states are polled on frames divisible by this.
 pub const BUFF_POLL_FRAMES: u64 = 25;
 /// Client messages are counted per window of this many frames.
@@ -47,10 +46,8 @@ pub const MAX_CLIENT_MESSAGES_PER_WINDOW: u32 = 8;
 const MAX_PENDING_HOVERS: usize = 4;
 const MAX_DAMAGE_MESSAGES_PER_FRAME: usize = 4;
 const MAX_HITS_PER_FRAME: usize = 256;
-const BUFF_HEADER_BYTES: usize = 7;
 const MONSTER_KIND: u8 = 1;
 const PLAYER_KIND: u8 = 0;
-const IMMUNE_AT: i32 = 100;
 
 /// Host source of party membership; the bridge exposes none, so the default knows no party.
 pub trait PartyDirectory: Send + Sync {
@@ -63,6 +60,24 @@ struct NoParty;
 impl PartyDirectory for NoParty {
     fn members(&self, _unit_id: u32) -> Vec<u32> {
         Vec::new()
+    }
+}
+
+/// A `server.combat.hit` payload with the player that owns a summoned attacker (`0` = none).
+#[derive(Deserialize)]
+struct HookHit {
+    #[serde(flatten)]
+    hit: HitEvent,
+    #[serde(default)]
+    attacker_owner_guid: u32,
+}
+
+impl HookHit {
+    /// Whether a subscriber watching `watch` may see this hit: it involves a watched attacker, victim or summon owner.
+    fn involves(&self, watch: &BTreeSet<u32>) -> bool {
+        watch.contains(&self.hit.attacker_guid)
+            || watch.contains(&self.hit.victim_guid)
+            || (self.attacker_owner_guid != 0 && watch.contains(&self.attacker_owner_guid))
     }
 }
 
@@ -87,115 +102,6 @@ impl TelemetryStats {
     }
 }
 
-#[derive(Clone, Debug, Default, Deserialize)]
-struct HitEvent {
-    #[serde(default)]
-    attacker_guid: u32,
-    #[serde(default)]
-    victim_guid: u32,
-    #[serde(default)]
-    phys: i32,
-    #[serde(default)]
-    mag: i32,
-    #[serde(default)]
-    fire: i32,
-    #[serde(default)]
-    cold: i32,
-    #[serde(default)]
-    light: i32,
-    #[serde(default)]
-    pois: i32,
-    #[serde(default)]
-    hit_flags: u32,
-}
-
-impl HitEvent {
-    fn elements(&self) -> [i32; 6] {
-        [self.phys, self.mag, self.fire, self.cold, self.light, self.pois]
-    }
-}
-
-fn encode_buff_chunks(unit: u32, added: &[u16], removed: &[u16]) -> Vec<Vec<u8>> {
-    let entries: Vec<(u16, bool)> = added
-        .iter()
-        .map(|&s| (s, true))
-        .chain(removed.iter().map(|&s| (s, false)))
-        .collect();
-    entries
-        .chunks((MAX_MESSAGE_BYTES - BUFF_HEADER_BYTES) / 2)
-        .map(|chunk| {
-            let n_added = chunk.iter().filter(|e| e.1).count() as u8;
-            let mut msg = vec![SUB_BUFF_DIFF];
-            msg.extend_from_slice(&unit.to_le_bytes());
-            msg.extend_from_slice(&[n_added, chunk.len() as u8 - n_added]);
-            for (state, _) in chunk {
-                msg.extend_from_slice(&state.to_le_bytes());
-            }
-            msg
-        })
-        .collect()
-}
-
-fn encode_hit_record(hit: &HitEvent) -> Vec<u8> {
-    let mut mask = 0u8;
-    let mut values = Vec::new();
-    for (bit, value) in hit.elements().into_iter().enumerate() {
-        if value > 0 {
-            mask |= 1 << bit;
-            values.extend_from_slice(&(value as u32).to_le_bytes());
-        }
-    }
-    let mut record = hit.victim_guid.to_le_bytes().to_vec();
-    record.extend_from_slice(&(hit.hit_flags as u16).to_le_bytes());
-    record.push(mask);
-    record.extend(values);
-    record
-}
-
-fn encode_damage_batches(hits: &[&HitEvent]) -> Vec<Vec<u8>> {
-    let mut batches: Vec<(u8, Vec<u8>)> = Vec::new();
-    for record in hits.iter().map(|hit| encode_hit_record(hit)) {
-        match batches.last_mut() {
-            Some((count, body)) if 2 + body.len() + record.len() <= MAX_MESSAGE_BYTES && *count < u8::MAX => {
-                *count += 1;
-                body.extend(record);
-            }
-            _ => batches.push((1, record)),
-        }
-    }
-    batches
-        .into_iter()
-        .map(|(count, body)| [&[SUB_DAMAGE, count][..], &body].concat())
-        .collect()
-}
-
-fn encode_monster_info(unit: &WorldUnitSnapshot, resists: &UnitResists) -> Vec<u8> {
-    let rows = [
-        resists.physical,
-        resists.magic,
-        resists.fire,
-        resists.cold,
-        resists.lightning,
-        resists.poison,
-    ];
-    let immune = rows
-        .iter()
-        .enumerate()
-        .filter(|(_, r)| r.current >= IMMUNE_AT)
-        .fold(0u8, |mask, (bit, _)| mask | (1 << bit));
-    let mut msg = vec![SUB_MONSTER_INFO];
-    msg.extend_from_slice(&unit.unit_id.to_le_bytes());
-    msg.extend_from_slice(&unit.class_id.to_le_bytes());
-    msg.extend_from_slice(&[unit.rarity, u8::from(unit.alive)]);
-    msg.extend_from_slice(&unit.hp.to_le_bytes());
-    msg.push(immune);
-    for row in rows {
-        msg.extend_from_slice(&(row.current.clamp(i16::MIN.into(), i16::MAX.into()) as i16).to_le_bytes());
-        msg.extend_from_slice(&(row.max.clamp(i16::MIN.into(), i16::MAX.into()) as i16).to_le_bytes());
-    }
-    msg
-}
-
 #[derive(Default)]
 struct PlayerState {
     streams: u8,
@@ -203,6 +109,7 @@ struct PlayerState {
     window_count: u32,
     buff_due: bool,
     last_states: BTreeMap<u32, BTreeSet<u16>>,
+    last_timers: BTreeMap<u32, Vec<StateTimer>>,
     hovers: Vec<u32>,
 }
 
@@ -213,7 +120,7 @@ struct State {
     sender: Option<Arc<dyn ModNetSender>>,
     bridge: Option<Arc<dyn ModWorldBridge>>,
     last_frame: u64,
-    hits: Vec<HitEvent>,
+    hits: Vec<HookHit>,
     players: BTreeMap<u32, PlayerState>,
 }
 
@@ -238,7 +145,7 @@ impl Shared {
     }
 
     fn record_hit(&self, bytes: &[u8]) {
-        let Ok(hit) = serde_json::from_slice::<HitEvent>(bytes) else {
+        let Ok(hit) = serde_json::from_slice::<HookHit>(bytes) else {
             TelemetryStats::bump(&self.stats.malformed, 1);
             return;
         };
@@ -266,29 +173,29 @@ impl Shared {
             return;
         }
         player.window_count += 1;
-        match payload {
-            [SUB_SUBSCRIBE, streams] if streams & !STREAM_ALL == 0 => {
+        match decode_client_message(payload) {
+            Some(ClientMessage::Subscribe(streams)) => {
                 if streams & STREAM_BUFFS == 0 || player.streams & STREAM_BUFFS == 0 {
                     player.last_states.clear();
+                    player.last_timers.clear();
                     player.buff_due = streams & STREAM_BUFFS != 0;
                 }
                 if streams & STREAM_MONSTER == 0 {
                     player.hovers.clear();
                 }
-                player.streams = *streams;
+                player.streams = streams;
             }
-            [SUB_HOVER, _, _, _, _] if player.streams & STREAM_MONSTER == 0 => {
+            Some(ClientMessage::Hover { .. }) if player.streams & STREAM_MONSTER == 0 => {
                 TelemetryStats::bump(&self.stats.denied, 1);
             }
-            [SUB_HOVER, a, b, c, d] => {
-                let unit = u32::from_le_bytes([*a, *b, *c, *d]);
+            Some(ClientMessage::Hover { unit }) => {
                 if player.hovers.len() >= MAX_PENDING_HOVERS {
                     TelemetryStats::bump(&self.stats.rate_limited, 1);
                 } else if !player.hovers.contains(&unit) {
                     player.hovers.push(unit);
                 }
             }
-            _ => TelemetryStats::bump(&self.stats.malformed, 1),
+            None => TelemetryStats::bump(&self.stats.malformed, 1),
         }
     }
 
@@ -309,29 +216,32 @@ impl Shared {
             if player.streams & STREAM_BUFFS != 0 && (frame % BUFF_POLL_FRAMES == 0 || player.buff_due) {
                 player.buff_due = false;
                 player.last_states.retain(|unit, _| watch.contains(unit));
+                player.last_timers.retain(|unit, _| watch.contains(unit));
                 for &unit in &watch {
-                    let Ok(states) = bridge.unit_states(PLAYER_KIND, unit) else {
-                        continue;
-                    };
-                    let now: BTreeSet<u16> = states.into_iter().collect();
-                    let previous = player.last_states.entry(unit).or_default();
-                    let added: Vec<u16> = now.difference(previous).copied().collect();
-                    let removed: Vec<u16> = previous.difference(&now).copied().collect();
-                    if added.is_empty() && removed.is_empty() {
-                        continue;
+                    if let Ok(states) = bridge.unit_states(PLAYER_KIND, unit) {
+                        let now: BTreeSet<u16> = states.into_iter().collect();
+                        let previous = player.last_states.entry(unit).or_default();
+                        let added: Vec<u16> = now.difference(previous).copied().collect();
+                        let removed: Vec<u16> = previous.difference(&now).copied().collect();
+                        if !added.is_empty() || !removed.is_empty() {
+                            *previous = now;
+                            out.extend(encode_buff_chunks(unit, &added, &removed).into_iter().map(|m| (id, m)));
+                        }
                     }
-                    *previous = now;
-                    out.extend(encode_buff_chunks(unit, &added, &removed).into_iter().map(|m| (id, m)));
+                    if let Ok(mut timers) = bridge.unit_state_timers(unit) {
+                        timers.sort_by_key(|t| t.state);
+                        if player.last_timers.get(&unit) != Some(&timers) {
+                            out.extend(encode_buff_timers(unit, &timers).into_iter().map(|m| (id, m)));
+                            player.last_timers.insert(unit, timers);
+                        }
+                    }
                 }
             }
             if player.streams & STREAM_DAMAGE != 0 {
                 let visible: Vec<&HitEvent> = hits
                     .iter()
-                    .filter(|h| {
-                        policy == SessionPolicy::SinglePlayer
-                            || watch.contains(&h.attacker_guid)
-                            || watch.contains(&h.victim_guid)
-                    })
+                    .filter(|h| policy == SessionPolicy::SinglePlayer || h.involves(&watch))
+                    .map(|h| &h.hit)
                     .collect();
                 for (n, batch) in encode_damage_batches(&visible).into_iter().enumerate() {
                     if n < MAX_DAMAGE_MESSAGES_PER_FRAME {
@@ -442,8 +352,10 @@ pub(super) fn create(store: Arc<BuiltinConfigStore>) -> Box<dyn ModPlugin> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use d2_mod::net::builtin_wire::combat_telemetry::{self as wire, BUFF_HEADER_BYTES, STREAM_ALL};
     use d2_mod::{
         HookRegistry, LifecycleFrameTickPayload, ModConfig, ModManager, ModManifest, OutboundModMessage, ResistValue,
+        UnitResists, WorldUnitSnapshot,
     };
 
     #[derive(Default)]
@@ -451,6 +363,7 @@ mod tests {
         policy: SessionPolicy,
         states: Mutex<BTreeMap<u32, Vec<u16>>>,
         monsters: Mutex<Vec<WorldUnitSnapshot>>,
+        timers: Mutex<BTreeMap<u32, Vec<StateTimer>>>,
     }
 
     impl ModWorldBridge for MockWorld {
@@ -468,6 +381,10 @@ mod tests {
 
         fn unit_states(&self, _kind: u8, unit_id: u32) -> Result<Vec<u16>, d2_mod::BridgeError> {
             self.states.lock().unwrap().get(&unit_id).cloned().ok_or(d2_mod::BridgeError::UnknownUnit(unit_id))
+        }
+
+        fn unit_state_timers(&self, unit_id: u32) -> Result<Vec<StateTimer>, d2_mod::BridgeError> {
+            self.timers.lock().unwrap().get(&unit_id).cloned().ok_or(d2_mod::BridgeError::UnknownUnit(unit_id))
         }
 
         fn unit_resists(&self, _kind: u8, unit_id: u32) -> Result<UnitResists, d2_mod::BridgeError> {
@@ -553,6 +470,14 @@ mod tests {
             self.hooks.dispatch_serialized("server.combat.hit", &mut json);
         }
 
+        fn hit_by_summon(&self, attacker: u32, owner: u32, victim: u32) {
+            let mut json = format!(
+                r#"{{"attacker_guid":{attacker},"attacker_owner_guid":{owner},"victim_guid":{victim},"phys":5,"dmg_total":0}}"#
+            )
+            .into_bytes();
+            self.hooks.dispatch_serialized("server.combat.hit", &mut json);
+        }
+
         fn take(&self) -> Vec<(u32, Vec<u8>)> {
             let drained: Vec<_> = std::mem::take(&mut *self.sent.lock().unwrap());
             drained
@@ -568,6 +493,11 @@ mod tests {
 
         fn set_states(&self, unit: u32, states: &[u16]) {
             self.world.states.lock().unwrap().insert(unit, states.to_vec());
+        }
+
+        fn set_timers(&self, unit: u32, timers: &[(u16, u32)]) {
+            let timers = timers.iter().map(|&(state, remaining_frames)| StateTimer { state, remaining_frames }).collect();
+            self.world.timers.lock().unwrap().insert(unit, timers);
         }
     }
 
@@ -589,6 +519,30 @@ mod tests {
         let batches = encode_damage_batches(&refs);
         assert!(batches.len() > 1 && batches.iter().all(|b| b.len() <= MAX_MESSAGE_BYTES));
         assert_eq!(batches.iter().map(|b| usize::from(b[1])).sum::<usize>(), 40);
+    }
+
+    #[test]
+    fn server_messages_equal_the_shared_golden_vectors() {
+        let mut rig = rig(SessionPolicy::SinglePlayer, true);
+        *rig.world.monsters.lock().unwrap() = vec![monster(500, true, false)];
+        rig.set_states(1, &[3, 5]);
+        rig.tick(1);
+        rig.client(1, &wire::encode_subscribe(STREAM_ALL));
+        rig.client(1, &wire::encode_hover(500));
+        rig.hit(1, 900, 40, 7, 0x20);
+        rig.tick(2);
+        let out: Vec<Vec<u8>> = rig.take().into_iter().map(|(_, m)| m).collect();
+        assert_eq!(out[0], [SUB_BUFF_DIFF, 1, 0, 0, 0, 2, 0, 3, 0, 5, 0]);
+        assert_eq!(out[0], wire::encode_buff_chunks(1, &[3, 5], &[])[0]);
+        assert_eq!(out[1], [SUB_DAMAGE, 1, 132, 3, 0, 0, 0x20, 0, 0b101, 40, 0, 0, 0, 7, 0, 0, 0]);
+        let resists = UnitResists {
+            physical: ResistValue { current: 0, max: 75 },
+            fire: ResistValue { current: 50, max: 75 },
+            cold: ResistValue { current: 100, max: 100 },
+            ..UnitResists::default()
+        };
+        assert_eq!(out[2], wire::encode_monster_info(&monster(500, true, false), &resists));
+        assert_eq!(&out[2][..14], &[SUB_MONSTER_INFO, 0xF4, 1, 0, 0, 42, 0, 2, 1, 132, 3, 0, 0, 1 << 3]);
     }
 
     #[test]
@@ -629,6 +583,99 @@ mod tests {
         rig.tick(50);
         rig.tick(75);
         assert!(rig.take().is_empty());
+    }
+
+    const TIMERS_3_250: [u8; 12] = [SUB_BUFF_TIMERS, 1, 0, 0, 0, 1, 3, 0, 250, 0, 0, 0];
+
+    #[test]
+    fn buff_timers_follow_a_timed_state_from_applied_through_countdown_to_expiry() {
+        let mut rig = rig(SessionPolicy::SinglePlayer, true);
+        rig.tick(1);
+        rig.client(1, &[SUB_SUBSCRIBE, STREAM_BUFFS]);
+        rig.set_states(1, &[3]);
+        rig.set_timers(1, &[(3, 250)]);
+        rig.tick(2);
+        let first = rig.take();
+        assert_eq!(first.iter().map(|(_, m)| m.clone()).collect::<Vec<_>>(), vec![
+            vec![SUB_BUFF_DIFF, 1, 0, 0, 0, 1, 0, 3, 0],
+            TIMERS_3_250.to_vec(),
+        ]);
+        assert_eq!(first[1].1, wire::encode_buff_timers(1, &[StateTimer { state: 3, remaining_frames: 250 }])[0]);
+        rig.tick(25);
+        assert!(rig.take().is_empty(), "an unchanged timer is not resent");
+        rig.set_timers(1, &[(3, 225)]);
+        rig.tick(50);
+        assert_eq!(rig.take().into_iter().map(|(_, m)| m).collect::<Vec<_>>(), vec![vec![SUB_BUFF_TIMERS, 1, 0, 0, 0, 1, 3, 0, 225, 0, 0, 0]]);
+        rig.set_states(1, &[]);
+        rig.set_timers(1, &[]);
+        rig.tick(75);
+        let expired: Vec<Vec<u8>> = rig.take().into_iter().map(|(_, m)| m).collect();
+        assert_eq!(expired, vec![vec![SUB_BUFF_DIFF, 1, 0, 0, 0, 0, 1, 3, 0], vec![SUB_BUFF_TIMERS, 1, 0, 0, 0, 0]]);
+    }
+
+    #[test]
+    fn subscribe_emits_the_current_timers_at_once_or_a_clean_empty_snapshot() {
+        let mut rig = rig(SessionPolicy::SinglePlayer, true);
+        rig.set_states(1, &[3]);
+        rig.set_timers(1, &[(3, 250)]);
+        rig.tick(3);
+        rig.client(1, &[SUB_SUBSCRIBE, STREAM_DAMAGE]);
+        rig.tick(4);
+        assert!(rig.take().is_empty(), "no buff stream, no timers");
+        rig.client(1, &[SUB_SUBSCRIBE, STREAM_BUFFS]);
+        rig.tick(5);
+        let out: Vec<Vec<u8>> = rig.take().into_iter().map(|(_, m)| m).collect();
+        assert_eq!(out[1], TIMERS_3_250, "off the poll cadence, the next tick answers the subscribe");
+
+        rig.set_timers(2, &[]);
+        rig.set_states(2, &[]);
+        rig.client(2, &[SUB_SUBSCRIBE, STREAM_BUFFS]);
+        rig.tick(6);
+        let clean: Vec<Vec<u8>> = rig.take().into_iter().filter(|(to, m)| *to == 2 && m[1] == 2).map(|(_, m)| m).collect();
+        assert_eq!(clean, vec![vec![SUB_BUFF_TIMERS, 2, 0, 0, 0, 0]]);
+        rig.client(2, &[SUB_SUBSCRIBE, STREAM_BUFFS]);
+        rig.tick(7);
+        assert!(rig.take().is_empty(), "a repeated subscribe keeps the state already sent");
+    }
+
+    #[test]
+    fn buff_timers_reach_only_the_player_and_party_in_a_lan_game() {
+        let mut rig = rig(SessionPolicy::LanHost, true);
+        for unit in [1, 2, 3] {
+            rig.set_states(unit, &[3]);
+            rig.set_timers(unit, &[(3, 100 + unit)]);
+        }
+        rig.client(1, &[SUB_SUBSCRIBE, STREAM_BUFFS]);
+        rig.tick(1);
+        let units: Vec<u8> = rig.take().into_iter().filter(|(_, m)| m[0] == SUB_BUFF_TIMERS).map(|(_, m)| m[1]).collect();
+        assert_eq!(units, vec![1, 2]);
+    }
+
+    #[test]
+    fn a_summon_hit_reaches_its_owner_and_not_unrelated_subscribers() {
+        for policy in [SessionPolicy::LanHost, SessionPolicy::ServerManaged] {
+            let mut rig = rig(policy, true);
+            rig.tick(1);
+            for player in [1, 3] {
+                rig.client(player, &[SUB_SUBSCRIBE, STREAM_DAMAGE]);
+            }
+            rig.hit_by_summon(900, 3, 800);
+            rig.tick(2);
+            let out = rig.take();
+            assert_eq!(out.iter().map(|(to, m)| (*to, m[0], m[1])).collect::<Vec<_>>(), vec![(3, SUB_DAMAGE, 1)], "{policy:?}");
+            rig.hit_by_summon(900, 2, 800);
+            rig.tick(3);
+            let party: Vec<u32> = rig.take().into_iter().map(|(to, _)| to).collect();
+            assert_eq!(party, if policy == SessionPolicy::LanHost { vec![1] } else { vec![] }, "{policy:?}");
+            rig.hit_by_summon(900, 0, 800);
+            rig.tick(4);
+            assert!(rig.take().is_empty(), "an unowned monster hit stays private to its victim and attacker");
+        }
+        let mut single = rig(SessionPolicy::SinglePlayer, true);
+        single.client(3, &[SUB_SUBSCRIBE, STREAM_DAMAGE]);
+        single.hit_by_summon(900, 7, 800);
+        single.tick(1);
+        assert_eq!(single.take().len(), 1);
     }
 
     #[test]
