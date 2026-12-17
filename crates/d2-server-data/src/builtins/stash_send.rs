@@ -192,7 +192,13 @@ impl ModPlugin for StashSend {
     }
 
     fn on_enable(&mut self, ctx: &mut ModContext) -> ModResult<()> {
-        self.active = self.store.is_enabled(ctx.plugin_id().as_str(), STASH_SEND_NAME);
+        let mod_id = ctx.plugin_id().as_str();
+        self.active = self.store.is_enabled(mod_id, STASH_SEND_NAME);
+        if self.active && self.rules == StackableRules::default() {
+            if let Some(config) = self.store.config(mod_id) {
+                self.rules = StackableRules::from_config(&config);
+            }
+        }
         Ok(())
     }
 
@@ -544,9 +550,29 @@ mod tests {
     #[test]
     fn rules_load_from_the_builtin_config_table() {
         let toml = "id = 'tabs'\nname = 'Tabs'\n[config.stash-send]\nenabled = true\nstackable_pages = [2, 300, -1]\nstackable_codes = ['r01', 5]";
-        let rules = StackableRules::from_config(&ModManifest::parse_toml(toml).unwrap().config);
+        let manifest = ModManifest::parse_toml(toml).unwrap();
+        let rules = StackableRules::from_config(&manifest.config);
         assert_eq!(rules, StackableRules::new([2], ["r01"]));
         assert_eq!(StackableRules::from_config(&ModConfig::default()), StackableRules::default());
+
+        let store = BuiltinConfigStore::new();
+        store.set("tabs", manifest.config);
+        let mut plugin = create(store);
+        let world = Arc::new(MockWorld::default());
+        {
+            let mut w = world.0.lock().unwrap();
+            w.stash.insert(PLAYER, StashPageInfo { page_count: 5, page_width: 10, page_height: 10, items_per_page: vec![0; 5] });
+            w.items.insert(PLAYER, vec![pack(1, "r01"), pack(2, "box")]);
+        }
+        let sender = Arc::new(MockSender::default());
+        let mut ctx = ModContext::new(PluginId::from("tabs"), Arc::new(HookRegistry::new()), None, Arc::new(Silent), None)
+            .with_net_sender(Some(sender.clone()))
+            .with_world_bridge(Some(world));
+        plugin.on_enable(&mut ctx).unwrap();
+        plugin.on_net_message(&mut ctx, PLAYER, 7, &wire::encode_request(Request { guid: 2, tab: 2 })).unwrap();
+        plugin.on_net_message(&mut ctx, PLAYER, 7, &wire::encode_request(Request { guid: 1, tab: 2 })).unwrap();
+        let replies: Vec<_> = sender.0.lock().unwrap().iter().filter_map(|(_, _, b)| wire::parse_reply(b)).map(|r| r.status).collect();
+        assert_eq!(replies, vec![SendStatus::NotEligible, SendStatus::Sent]);
     }
 
     #[test]

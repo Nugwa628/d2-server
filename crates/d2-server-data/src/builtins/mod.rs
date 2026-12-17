@@ -55,6 +55,15 @@ impl BuiltinConfigStore {
             .map(|(mod_id, config)| (mod_id.clone(), config.clone()))
     }
 
+    /// The `[config]` table of `mod_id`, when registered.
+    pub fn config(&self, mod_id: &str) -> Option<ModConfig> {
+        self.by_mod
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(mod_id)
+            .cloned()
+    }
+
     /// Whether `mod_id` set `enabled = true` in its `[config.<builtin>]` table.
     pub fn is_enabled(&self, mod_id: &str, builtin: &str) -> bool {
         self.by_mod
