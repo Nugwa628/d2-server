@@ -341,7 +341,7 @@ the host's address. All players share one live world, as in a realm game.
 
 ```sh
 d2-server serve-tcpip -ip 0.0.0.0 --data-dir /path/to/Diablo-II
-d2-server serve-tcpip -ip 192.168.1.10:4000 --data-dir /path/to/Diablo-II --game-name Cows --difficulty hell
+d2-server serve-tcpip -ip LAN_ADDRESS:4000 --data-dir /path/to/Diablo-II --game-name Cows --difficulty hell
 ```
 
 To host a named native game on loopback with a supported D2R installation, run
@@ -445,6 +445,7 @@ Commands sent before `ready` wait for it.
 | --- | --- |
 | `{"cmd":"host","id":ID,"listen":"ADDR[:PORT]","seats":1..8,"game_seed":SEED\|null,"game":null\|{"name":NAME,"difficulty":"normal"\|"nightmare"\|"hell","hardcore":BOOL,"classic":BOOL}}` | host a game: `listen` is required (port 4000 when only an address is given), `seats` defaults to 8, `game_seed` to a seed from the clock. Without `game` the first client's create makes the game; with it the host creates the game, as `--game-name` does. One game at a time |
 | `{"cmd":"stop-host","id":ID}` | end the game with the same save and exit handling as an orderly TCP/IP stop |
+| `{"cmd":"create-character","id":ID,"name":NAME,"class":0..7,"hardcore":BOOL,"ladder":BOOL,"seed":SEED}` | `--d2r` only: build a level-one starter from the loaded data, mod tables included, and answer with a `created` event; the server writes no file. `hardcore`, `ladder` and `seed` are optional |
 | `{"cmd":"status","id":ID}` | report the host's state |
 | `{"cmd":"shutdown"}` | end any game in order, then exit |
 
@@ -459,7 +460,8 @@ Commands sent before `ready` wait for it.
 | `{"event":"save","id":ID,"name":NAME,"bytes":N,"reason":REASON}` | the host queued a save for its player. Reasons include `checkpoint`, `periodic`, `leave`, `death`, `quest` and `end` |
 | `{"event":"host-ended","id":ID,"reason":REASON}` | the game ended (`stopped`, `creator-left`, `last-player-left` or `error`) and the address is free. The host is ready for the next `host`. This event does not confirm receipt of each save |
 | `{"event":"status","id":ID,"state":"idle"\|"hosting","addr":"IP:PORT"\|null,"players":[{"seat":N,"name":NAME}]}` | the answer to `status` |
-| `{"event":"error","id":ID,"code":CODE,"message":TEXT}` | `busy` (a game runs), `idle` (no game to stop), `bind`, `bad-command`, `data` (the data cannot be read; the process exits), `internal` |
+| `{"event":"created","id":ID,"name":NAME,"class":N,"bytes":N,"save":HEX}` | the answer to `create-character`: the new save as lower-case hex |
+| `{"event":"error","id":ID,"code":CODE,"message":TEXT}` | `busy` (a game runs), `idle` (no game to stop), `bind`, `bad-command`, `create` (the starter could not be built), `data` (the data cannot be read; the process exits), `internal` |
 | `{"event":"bye"}` | the last line before the process exits with status 0 |
 
 `shutdown`, the end of standard input, Ctrl-C, a termination signal, the console window closing on Windows and an

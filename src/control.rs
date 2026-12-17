@@ -7,9 +7,13 @@
 //! * events: `ready`, `prepared`, `listening`, `game`, `player` (`joined`, `left`), `save`,
 //!   `host-ended`, `status`, `error` and `bye`. `prepared` tells that the next game's world is
 //!   built: a `host` without `game_seed` whose game has its mode starts from it;
-//! * commands: `host`, `stop-host`, `status` and `shutdown`. A command's optional `id` string
+//! * commands: `host`, `stop-host`, `create-character`, `status` and `shutdown`. A command's optional `id` string
 //!   comes back in the events it causes; the events of a hosted game carry the id of its
 //!   `host` command. Unknown fields are ignored. Commands sent before `ready` wait for it.
+//! * `create-character` (native D2R data only): `name`, `class` (0 to 7) and optional `hardcore`,
+//!   `ladder` and `seed` build a level-one starter from the loaded data, mod tables included, and
+//!   answer with a `created` event carrying the save as lower-case hex (`save`). The server writes
+//!   no file; the caller publishes the bytes. Other errors use the codes `bad-command` and `create`.
 //! * with `--debug-commands`, also the `debug` command and its `debug` event: an operation
 //!   (`spawn-monster`, `spawn-item`, `warp`, `player`, `monster`, see `debug_commands`) for a
 //!   player of the hosted game, run in the game's next frame after the clients' input. It fails
@@ -115,6 +119,14 @@ enum Event {
         classic: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
         edition: Option<u8>,
+    },
+    /// A starter save built by `create-character`.
+    Created {
+        id: Id,
+        name: String,
+        class: u8,
+        bytes: usize,
+        save: String,
     },
     Player(PlayerEvent),
     Save {
@@ -565,11 +577,107 @@ fn handle(
                 events.emit(failure(id, "idle", "no game is hosted"));
             }
         }
+        Some("create-character") => match parse_create(&command, &control.data_root) {
+            Ok(request) => spawn_create(control.data_root.clone(), request, id, events.clone()),
+            Err(message) => events.emit(failure(id, "bad-command", message)),
+        },
         Some("shutdown") => return true,
         Some(other) => events.emit(failure(id, "bad-command", format!("unknown cmd {other:?}"))),
         None => events.emit(failure(id, "bad-command", "a command names its cmd")),
     }
     false
+}
+
+/// A `create-character` command.
+#[derive(Debug, PartialEq, Eq)]
+struct CreateRequest {
+    name: String,
+    class: u8,
+    hardcore: bool,
+    ladder: bool,
+    seed: Option<u32>,
+}
+
+fn parse_create(command: &Map<String, Value>, data_root: &DataRoot) -> Result<CreateRequest, String> {
+    if !data_root.is_native_d2r() {
+        return Err("create-character requires native D2R data".into());
+    }
+    let name = command
+        .get("name")
+        .and_then(Value::as_str)
+        .ok_or("create-character requires name")?
+        .to_owned();
+    let class = command
+        .get("class")
+        .and_then(Value::as_u64)
+        .and_then(|class| u8::try_from(class).ok())
+        .filter(|&class| usize::from(class) < CLASS_NAMES.len())
+        .ok_or("class is 0 through 7")?;
+    let flag = |key: &str| match command.get(key) {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(value)) => Ok(*value),
+        Some(_) => Err(format!("{key} is true or false")),
+    };
+    let seed = match command.get("seed") {
+        None | Some(Value::Null) => None,
+        Some(seed) => Some(
+            seed.as_u64()
+                .and_then(|seed| u32::try_from(seed).ok())
+                .filter(|&seed| seed != u32::MAX)
+                .ok_or("seed is 0 through 4294967294")?,
+        ),
+    };
+    Ok(CreateRequest { name, class, hardcore: flag("hardcore")?, ladder: flag("ladder")?, seed })
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// Builds the starter on its own thread: reading the tables must not hold up the control loop.
+fn spawn_create(data_root: DataRoot, request: CreateRequest, id: Id, events: Events) {
+    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+    let spawned = thread::Builder::new().name("d2-control-create".into()).spawn({
+        let (id, events) = (id.clone(), events.clone());
+        move || {
+            let _one = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+            let built = catch_unwind(AssertUnwindSafe(|| create_character(&data_root, &request)))
+                .unwrap_or_else(|_| Err("creating the character panicked".into()));
+            events.emit(match built {
+                Ok(bytes) => Event::Created {
+                    id,
+                    name: request.name,
+                    class: request.class,
+                    bytes: bytes.len(),
+                    save: hex(&bytes),
+                },
+                Err(message) => failure(id, "create", message),
+            });
+        }
+    });
+    if let Err(error) = spawned {
+        events.emit(failure(id, "internal", format!("create thread: {error}")));
+    }
+}
+
+fn create_character(data_root: &DataRoot, request: &CreateRequest) -> Result<Vec<u8>, String> {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use crate::{character::native_starter, seed::streams::FORCED_SEED_SENTINEL};
+
+    let seconds = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|error| error.to_string())?.as_secs();
+    let timestamp = u32::try_from(seconds).map_err(|error| error.to_string())?;
+    let mut source = data_root.open(true).map_err(|error| error.to_string())?;
+    native_starter::create(
+        &mut source,
+        &request.name,
+        request.class,
+        request.hardcore,
+        request.ladder,
+        request.seed.unwrap_or(FORCED_SEED_SENTINEL),
+        timestamp,
+    )
+    .map_err(|error| error.to_string())
 }
 
 fn parse_host(
@@ -1116,6 +1224,62 @@ mod tests {
         ] {
             assert!(parse(bad.clone()).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn create_character_commands_parse_and_refuse_bad_values() {
+        use serde_json::json;
+
+        let native = DataRoot::native_d2r("base");
+        let parse = |root: &DataRoot, command: Value| parse_create(command.as_object().unwrap(), root);
+        assert_eq!(
+            parse(&native, json!({"cmd": "create-character", "name": "Hero", "class": 7, "ladder": true})),
+            Ok(CreateRequest { name: "Hero".into(), class: 7, hardcore: false, ladder: true, seed: None })
+        );
+        assert_eq!(
+            parse(&native, json!({"name": "Hero", "class": 0, "hardcore": true, "seed": 9})).unwrap().seed,
+            Some(9)
+        );
+        for bad in [
+            json!({"class": 1}),
+            json!({"name": 5, "class": 1}),
+            json!({"name": "Hero"}),
+            json!({"name": "Hero", "class": 8}),
+            json!({"name": "Hero", "class": "warlock"}),
+            json!({"name": "Hero", "class": 1, "hardcore": "yes"}),
+            json!({"name": "Hero", "class": 1, "ladder": 1}),
+            json!({"name": "Hero", "class": 1, "seed": 4294967295u64}),
+            json!({"name": "Hero", "class": 1, "seed": -1}),
+        ] {
+            assert!(parse(&native, bad.clone()).is_err(), "{bad}");
+        }
+        let error = parse(&DataRoot::legacy("base"), json!({"name": "Hero", "class": 1})).unwrap_err();
+        assert_eq!(error, "create-character requires native D2R data");
+    }
+
+    #[test]
+    fn created_events_carry_the_save_as_hex() {
+        let line = serde_json::to_string(&Event::Created {
+            id: Some("c1".into()),
+            name: "Hero".into(),
+            class: 7,
+            bytes: 3,
+            save: hex(&[0x00, 0x9f, 0xff]),
+        })
+        .unwrap();
+        assert_eq!(line, r#"{"event":"created","id":"c1","name":"Hero","class":7,"bytes":3,"save":"009fff"}"#);
+    }
+
+    #[test]
+    fn create_character_answers_a_missing_installation_with_a_create_error() {
+        let (send, receive) = mpsc::channel();
+        let request = CreateRequest { name: "Hero".into(), class: 7, hardcore: false, ladder: false, seed: None };
+        let root = DataRoot::native_d2r("/nonexistent/d2r");
+        spawn_create(root, request, Some("c2".into()), Events(send));
+        let Event::Error { id, code, .. } = receive.recv_timeout(Duration::from_secs(30)).unwrap() else {
+            panic!("expected a create error");
+        };
+        assert_eq!((id.as_deref(), code), (Some("c2"), "create"));
     }
 
     #[test]

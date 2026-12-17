@@ -102,6 +102,8 @@ pub(super) struct StarterTables {
     default_belt_boxes: usize,
     skill_count: i32,
     single_skill_stat: u32,
+    /// Extended (mod) data builds a starter whose base rolls an automatic affix or inventory graphic without it.
+    plain_variants: bool,
 }
 
 fn invalid(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> io::Error {
@@ -277,6 +279,7 @@ impl StarterTables {
             default_belt_boxes,
             skill_count,
             single_skill_stat: single_skill_stat.ok_or("itemstatcost.txt has no item_singleskill")?,
+            plain_variants: archives.data_profile().is_extended(),
         })
     }
 
@@ -592,6 +595,18 @@ pub(super) fn roll_starters(
     Ok((class.base, start_skill))
 }
 
+/// Refuses a base with an unported affix or graphic roll, except in extended data, which builds it plain with a warning.
+fn check_unrolled_variants(plain_variants: bool, facts: &ItemFacts, code: &str) -> io::Result<()> {
+    if facts.var_inv_gfx == 0 && !facts.auto_prefix {
+        return Ok(());
+    }
+    if !plain_variants {
+        return Err(unsupported(format!("starter {code} rolls inventory graphics or an automatic affix")));
+    }
+    eprintln!("starter {code}: built plain, without its automatic affix or inventory graphic (not ported)");
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn create_starter(
     tables: &StarterTables,
@@ -606,11 +621,7 @@ fn create_starter(
     inventory: &mut StarterInventory,
 ) -> io::Result<Item> {
     let code_text = String::from_utf8_lossy(&entry.code).trim_end().to_owned();
-    if facts.var_inv_gfx != 0 || facts.auto_prefix {
-        return Err(unsupported(format!(
-            "starter {code_text} rolls inventory graphics or an automatic affix"
-        )));
-    }
+    check_unrolled_variants(tables.plain_variants, facts, &code_text)?;
     let kind = facts.primary_type.as_str();
     let (beltable, quiver) = tables.type_flags.get(kind).copied().unwrap_or_default();
     let weapon = item_tables.item_is(&code_text, "weap");
@@ -850,6 +861,41 @@ fn grid_placement(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn facts(var_inv_gfx: i64, auto_prefix: bool) -> ItemFacts {
+        ItemFacts {
+            primary_type: "swor".into(),
+            version: 100,
+            stackable: false,
+            min_stack: 0,
+            max_stack: 0,
+            spawn_stack: 0,
+            durability: 20,
+            min_ac: 0,
+            max_ac: 0,
+            compact: false,
+            width: 1,
+            height: 3,
+            autobelt: false,
+            var_inv_gfx,
+            auto_prefix,
+            two_handed: false,
+            one_or_two_handed: false,
+        }
+    }
+
+    #[test]
+    fn starters_with_unported_rolls_are_refused_except_in_extended_data() {
+        for (gfx, auto) in [(1, false), (0, true), (6, true)] {
+            let refused = check_unrolled_variants(false, &facts(gfx, auto), "100").unwrap_err();
+            assert_eq!(refused.kind(), io::ErrorKind::Unsupported);
+            assert_eq!(refused.to_string(), "starter 100 rolls inventory graphics or an automatic affix");
+            check_unrolled_variants(true, &facts(gfx, auto), "100").unwrap();
+        }
+        for plain in [false, true] {
+            check_unrolled_variants(plain, &facts(0, false), "100").unwrap();
+        }
+    }
 
     /// A starter equips only into an empty body location its type fits and beside a paired
     /// hand item it can be held with; otherwise it goes to the inventory.

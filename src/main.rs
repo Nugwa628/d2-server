@@ -345,9 +345,11 @@ goes to standard error. It reports ready once the data is read. Commands:
   {\"cmd\":\"host\",\"id\":ID,\"listen\":\"ADDR[:PORT]\",\"seats\":1..8,\"game_seed\":SEED|null,
    \"game\":null|{\"name\":NAME,\"difficulty\":\"normal\"|\"nightmare\"|\"hell\",\"hardcore\":BOOL,\"classic\":BOOL}}
   {\"cmd\":\"stop-host\",\"id\":ID}  {\"cmd\":\"status\",\"id\":ID}  {\"cmd\":\"shutdown\"}
+  {\"cmd\":\"create-character\",\"id\":ID,\"name\":NAME,\"class\":0..7,\"hardcore\":BOOL,\"ladder\":BOOL}
+   (with --d2r: answered by a created event holding the new save as hex)
 With --d2r the game object also accepts \"terror_zones\" (true or false, defaults to true for each host)
 and an optional \"creator\" character name for the eligibility check.
-Events: ready, listening, game, player (joined, left), save, host-ended, status, error and bye.
+Events: ready, listening, game, player (joined, left), save, created, host-ended, status, error and bye.
 --debug-commands also accepts {\"cmd\":\"debug\",\"id\":ID,\"op\":OP,\"name\":NAME,...}, answered by a
 debug event: OP is spawn-monster (class, dx, dy), spawn-item (code, quality, level), warp (level),
 player or monster (guid), run for the named player in the hosted game's next frame.
