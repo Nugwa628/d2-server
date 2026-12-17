@@ -16,6 +16,7 @@ use super::{Area, UNIT_MONSTER, UNIT_PLAYER, mode};
 use crate::character::live_world::shared_stash::{self, named_tabs::ItemFilter};
 use crate::item::{
     bridge_move::{self, LocalPlace},
+    generate::Item,
     ground::Loot,
     pickup::{Inventory, PAGE_INVENTORY},
     save::PAGE_STASH,
@@ -66,11 +67,24 @@ pub(crate) struct BridgeHost {
     pub(crate) vendor: Option<VendorServices>,
 }
 
+/// A vendor whose stock a reroll replaced while a player had its store open.
+pub(crate) struct VendorRefresh {
+    pub(crate) player: u32,
+    pub(crate) npc_unit_id: u32,
+    pub(crate) class: i32,
+    /// The generated stock the reroll dropped, for the remove packets.
+    pub(crate) removed: Vec<Item>,
+    /// The regenerated stock now on the shelves, as item unit IDs.
+    pub(crate) added: Vec<u32>,
+}
+
 /// What a frame's hooks left for the world to finish.
 pub(crate) struct BridgeEffects {
     /// Shared stash transfers validated at the hook, for the world to apply with the account's stash.
     pub(crate) stash_moves: Vec<Action>,
     pub(crate) vendor: Option<VendorServices>,
+    /// Rerolls in the order they ran, for the world to push to the open store windows.
+    pub(crate) vendor_refreshes: Vec<VendorRefresh>,
 }
 
 pub(super) enum BridgeOp {
@@ -102,6 +116,7 @@ pub(super) struct LiveAreaBridgeState {
     /// Vendor unit IDs with the NPC class that trades there.
     vendors: BTreeMap<u32, i32>,
     stash_moves: Vec<Action>,
+    vendor_refreshes: Vec<VendorRefresh>,
     expansion: bool,
     closed_non_ladder: bool,
     telemetry: HashMap<(u8, u32), UnitTelemetry>,
@@ -232,13 +247,17 @@ impl LiveAreaBridgeState {
         if !npc.interactions.iter().any(|&(trader, gambling)| trader == player_unit_id && !gambling) {
             return Err(BridgeError::Denied("the player has not opened this vendor's store".to_owned()));
         }
+        let dropped: Vec<Item> = npc.items.iter().filter(|item| npc.generated.contains(&item.guid)).cloned().collect();
         npc.begin_reroll(*policy, trade_pending, &mut gold)?;
         loot.inventory(player.client).gold = gold;
         npc.last_tick = *host_tick;
         let store_level = rolls::act_capped_level(*difficulty, Some(npc.act), player.level.wrapping_add(5));
         let mut world = StockWorld { seed, loot, tables: &**tables, difficulty: *difficulty, expansion, closed_non_ladder };
         stock::fill_shared_stock(&mut world, npc, store_level, player.level);
-        Ok(npc.finish_reroll())
+        let added = npc.items.iter().map(|item| item.guid).filter(|guid| npc.generated.contains(guid)).collect();
+        let outcome = npc.finish_reroll();
+        self.vendor_refreshes.push(VendorRefresh { player: player_unit_id, npc_unit_id, class, removed: dropped, added });
+        Ok(outcome)
     }
 }
 
@@ -443,6 +462,7 @@ impl Area {
             players,
             vendors,
             stash_moves: Vec::new(),
+            vendor_refreshes: Vec::new(),
             expansion,
             closed_non_ladder,
             telemetry,
@@ -454,7 +474,11 @@ impl Area {
         self.st.map = std::mem::take(&mut st.map);
         self.st.loot = st.loot.take();
         let ops = std::mem::take(&mut st.ops);
-        let effects = BridgeEffects { stash_moves: std::mem::take(&mut st.stash_moves), vendor: st.host.vendor.take() };
+        let effects = BridgeEffects {
+            stash_moves: std::mem::take(&mut st.stash_moves),
+            vendor: st.host.vendor.take(),
+            vendor_refreshes: std::mem::take(&mut st.vendor_refreshes),
+        };
         drop(st);
         for op in ops {
             self.apply_bridge_op(op);

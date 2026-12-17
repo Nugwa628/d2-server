@@ -217,6 +217,9 @@ impl LiveWorld {
             self.npc.control = vendor.control;
             *self.rng.npc_control() = vendor.seed;
         }
+        for refresh in effects.vendor_refreshes {
+            self.push_vendor_refresh(refresh.player, refresh.npc_unit_id, refresh.class, refresh.removed, &refresh.added);
+        }
         if let (Some(peer), Some(account)) = (sender, account) {
             for action in effects.stash_moves {
                 self.apply_account_stash_move(peer, account, action);

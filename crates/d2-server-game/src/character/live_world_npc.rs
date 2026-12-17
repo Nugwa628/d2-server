@@ -727,12 +727,34 @@ impl LiveWorld {
                 None => return,
             }
         };
-        let updates = self.link_shop_updates(view.class, view.guid);
+        self.queue_shop_listing(view.class, view.guid, listed);
+    }
+
+    /// Queue `listed` item GUIDs for the vendor's next inventory update, keeping each first position.
+    fn queue_shop_listing(&mut self, class: i32, npc_guid: u32, listed: impl IntoIterator<Item = u32>) {
+        let updates = self.link_shop_updates(class, npc_guid);
         for guid in listed {
             if !updates.contains(&guid) {
                 updates.push(guid);
             }
         }
+    }
+
+    /// Push a rerolled vendor's stock through the shop update path: first remove the dropped
+    /// stock, then list the new stock. Nothing is queued unless the player's store window is open.
+    pub(super) fn push_vendor_refresh(&mut self, player: u32, npc_guid: u32, class: i32, removed: Vec<Item>, added: &[u32]) {
+        let Some(index) = self.game.clients.iter().position(|client| client.guid == player) else { return };
+        let trading = self.area.st.loot.as_mut().is_some_and(|loot| loot.inventory(index).interact == Some((UNIT_MONSTER, npc_guid)))
+            && self.area.quests().and_then(|quests| quests.npc_session_state(npc_guid, index)) == Some(2);
+        if !trading || self.area.npc_view(npc_guid).is_none() {
+            return;
+        }
+        let gone: Vec<u32> = removed.iter().map(|item| item.guid).collect();
+        for mut item in removed {
+            item.mode = mode::CURSOR;
+            self.npc.removals.push(Removal { npc: npc_guid, pending_offer: false, item });
+        }
+        self.queue_shop_listing(class, npc_guid, gone.into_iter().chain(added.iter().copied()));
     }
 }
 
@@ -1998,6 +2020,177 @@ impl LiveWorld {
                     npc.last_tick = tick;
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod vendor_push_tests {
+    use std::collections::BTreeMap;
+
+    use d2_gs::d2gs_messages::{ClientMessage, ServerMessage, c2s};
+
+    use super::super::{LivePlayer, STATE_IN_GAME, itemtail_tests::messages, relocate};
+    use super::*;
+    use crate::{
+        egress::{frame::{Client, NO_PARTY}, vitals::PlayerVitals},
+        multi_peer::{ConnectionId, Peer, PeerIdentity},
+    };
+
+    const CHARSI: i32 = 0x9a;
+    const ADD: u8 = 0x0B;
+    const REMOVE: u8 = 0x0C;
+
+    fn trader(guid: u32, name: &[u8]) -> LivePlayer {
+        let client = Client {
+            guid,
+            char_name: name.to_vec(),
+            level: 1,
+            party_id: NO_PARTY,
+            unit: Some(PlayerVitals { hitpoints: 50 << 8, max_life: 50 << 8, ..PlayerVitals::default() }),
+            ..Client::default()
+        };
+        LivePlayer {
+            native_items: None,
+            client,
+            strength: 30,
+            dexterity: 20,
+            vitality: 25,
+            energy: 10,
+            armor_class: 5,
+            stat_points: 0,
+            new_skills: 0,
+            gold_bank: 0,
+            spoken: 0,
+            intro2: 0,
+            items: None,
+            gold: 1000,
+            expansion: true,
+            difficulty: 0,
+            ladder: false,
+            quest_record: [0; 48],
+            hireling: None,
+            act: 0,
+            skills: Vec::new(),
+            golem: None,
+            hands: None,
+            hotkeys: None,
+            hireling_items: Vec::new(),
+            waypoints: [0x0102, 1, 0, 0, 0, 0, 0, 0],
+            created: false,
+            skill_spends: Default::default(),
+            corpse: None,
+        }
+    }
+
+    fn step(world: &mut LiveWorld) {
+        let frame = world.game.frame + 1;
+        world.frame(frame, BTreeMap::new()).unwrap();
+    }
+
+    /// Two players beside Charsi: the first has her store open, the second is greeted and `second_trades` opens the same store.
+    fn rig(second_trades: bool) -> (LiveWorld, [Peer; 2], u32) {
+        let data = std::env::var_os("D2_SERVER_TEST_DATA").expect("installed MPQ directory");
+        let (first, second) = (trader(1, b"First"), trader(2, b"Second"));
+        let mut world = LiveWorld::create(&crate::data_source::DataRoot::legacy(&data), &first, crate::world::generated::COMMITTED_MAP_SEED).unwrap();
+        let peers = [1, 2].map(|n| Peer { identity: PeerIdentity(n), connection: ConnectionId(u64::from(n)) });
+        for (peer, player) in peers.iter().zip([&first, &second]) {
+            world.admit(*peer, player.client.clone(), player, &[], None, &|_, _, _| Ok(())).unwrap();
+        }
+        for client in &mut world.game.clients {
+            client.connection_state = STATE_IN_GAME;
+        }
+        step(&mut world);
+        let (_, (x, y), room, _) = world.area.npc_player(0).unwrap();
+        let npc_id = world.spawn_quest_monster(CHARSI, room, x + 3, y).expect("Charsi in town");
+        let npc = world.area.npc_view(npc_id).unwrap();
+        world.with_frame_state(|s, a, g| relocate(s, a, g, 1, npc.room.unwrap() as usize, [npc.pos.0, npc.pos.1 + 3])).unwrap().unwrap();
+        step(&mut world);
+        let trade = ClientMessage::NpcTrade(c2s::NpcTrade { action: 1, npc_id, item_id: 0 }).encode();
+        for (index, peer) in peers.into_iter().enumerate() {
+            world.apply(peer, &ClientMessage::Interact(c2s::Interact { unit_type: 1, unit_id: npc_id }).encode());
+            world.apply(peer, &ClientMessage::NpcInit(c2s::NpcInit { unit_type: 1, unit_id: npc_id }).encode());
+            assert_eq!(world.area.quests().unwrap().npc_session_state(npc_id, index), Some(1));
+            if index == 0 || second_trades {
+                world.apply(peer, &trade);
+            }
+        }
+        step(&mut world);
+        for peer in peers {
+            world.flush(peer, false);
+        }
+        (world, peers, npc_id)
+    }
+
+    /// The shop item packets a peer was sent, as `(action, item unit id)`.
+    fn shop(world: &mut LiveWorld, peer: Peer) -> Vec<(u8, u32)> {
+        messages(world, peer)
+            .into_iter()
+            .filter_map(|message| match message {
+                ServerMessage::ItemWorld(item) if matches!(item.action, ADD | REMOVE) => Some((item.action, item.item_id)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The identified generated stock on the shelves, which is all a client was ever shown.
+    fn shelves(world: &mut LiveWorld) -> Vec<u32> {
+        let npc = world.npc.control.npc(CHARSI).unwrap();
+        npc.items.iter().filter(|item| npc.generated.contains(&item.guid) && item.flags & flag::IDENTIFIED != 0).map(|item| item.guid).collect()
+    }
+
+    fn reroll(world: &mut LiveWorld, peer: Peer, npc_id: u32) -> Result<d2_mod::VendorRerollOutcome, d2_mod::BridgeError> {
+        let guid = world.game.clients[world.index(peer).unwrap()].guid;
+        world.with_mod_bridge(Some((peer, None)), |bridge| bridge.vendor_reroll(guid, npc_id))
+    }
+
+    #[test]
+    #[ignore = "requires installed MPQs via D2_SERVER_TEST_DATA"]
+    fn a_reroll_replaces_the_open_stores_stock_for_the_trading_client_only() {
+        let (mut world, [trading, idle], npc_id) = rig(false);
+        let old = shelves(&mut world);
+        assert!(old.len() > 1);
+        reroll(&mut world, trading, npc_id).unwrap();
+        let new = shelves(&mut world);
+        assert!(new.len() > 1 && new.iter().all(|guid| !old.contains(guid)));
+        step(&mut world);
+        let sent = shop(&mut world, trading);
+        let expected: Vec<(u8, u32)> = old.iter().map(|&guid| (REMOVE, guid)).chain(new.iter().map(|&guid| (ADD, guid))).collect();
+        assert_eq!(sent, expected, "every old unit is removed before the new stock is listed");
+        assert!(shop(&mut world, idle).is_empty(), "a player who is not trading hears nothing");
+        step(&mut world);
+        assert!(shop(&mut world, trading).is_empty() && !world.npc.has_shop_updates(), "the refresh is sent once");
+    }
+
+    #[test]
+    #[ignore = "requires installed MPQs via D2_SERVER_TEST_DATA"]
+    fn every_open_window_of_the_vendor_sees_the_same_refresh() {
+        let (mut world, [first, second], npc_id) = rig(true);
+        let old = shelves(&mut world);
+        reroll(&mut world, first, npc_id).unwrap();
+        step(&mut world);
+        let (a, b) = (shop(&mut world, first), shop(&mut world, second));
+        assert_eq!(a.iter().filter(|row| row.0 == REMOVE).map(|row| row.1).collect::<Vec<_>>(), old);
+        assert_eq!(a, b, "the shared stock changes for each trader, so each window refreshes alike");
+    }
+
+    #[test]
+    #[ignore = "requires installed MPQs via D2_SERVER_TEST_DATA"]
+    fn nothing_is_sent_once_the_store_window_is_closed() {
+        let (mut world, [trading, idle], npc_id) = rig(false);
+        world.apply(trading, &ClientMessage::NpcCancel(c2s::NpcCancel { unit_type: 1, unit_id: npc_id }).encode());
+        step(&mut world);
+        for peer in [trading, idle] {
+            world.flush(peer, false);
+        }
+        assert!(reroll(&mut world, trading, npc_id).is_err(), "a closed store cannot be rerolled");
+        let removed: Vec<Item> = world.npc.control.npc(CHARSI).unwrap().items.iter().take(2).cloned().collect();
+        let added: Vec<u32> = removed.iter().map(|item| item.guid).collect();
+        world.push_vendor_refresh(1, npc_id, CHARSI, removed, &added);
+        assert!(!world.npc.has_shop_updates() && world.npc.removals.is_empty());
+        step(&mut world);
+        for peer in [trading, idle] {
+            assert!(shop(&mut world, peer).is_empty());
         }
     }
 }

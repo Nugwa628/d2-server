@@ -354,9 +354,13 @@ mod vendor {
         BridgeHost { policy: SessionPolicy::SinglePlayer, vendor: Some(services), ..BridgeHost::default() }
     }
 
-    fn stock_of(effects: &BridgeEffects) -> Vec<(u32, u32)> {
-        let mut control = effects.vendor.as_ref().unwrap().control.clone();
+    fn stock_in(services: &VendorServices) -> Vec<(u32, u32)> {
+        let mut control = services.control.clone();
         control.npc(CHARSI).unwrap().items.iter().map(|i| (i.guid, i.code)).collect()
+    }
+
+    fn stock_of(effects: &BridgeEffects) -> Vec<(u32, u32)> {
+        stock_in(effects.vendor.as_ref().unwrap())
     }
 
     #[test]
@@ -385,10 +389,49 @@ mod vendor {
     }
 
     #[test]
+    fn a_reroll_records_the_dropped_and_regenerated_stock_for_the_open_store() {
+        let Some((mut area, services)) = fixture(RerollPolicy::default(), 500) else { return };
+        let first_stock = {
+            let mut control = services.control.clone();
+            let npc = control.npc(CHARSI).unwrap();
+            npc.items.iter().map(|item| item.guid).filter(|guid| npc.generated.contains(guid)).collect::<Vec<_>>()
+        };
+        let (outcomes, effects) = area.with_live_world_bridge(host(services), |b| (b.vendor_reroll(ALICE, CHARSI_UNIT), b.vendor_reroll(ALICE, CHARSI_UNIT)));
+        assert!(outcomes.0.is_ok() && outcomes.1.is_ok());
+        let [first, second] = effects.vendor_refreshes.as_slice() else { panic!("one refresh per reroll") };
+        for refresh in [first, second] {
+            assert_eq!((refresh.player, refresh.npc_unit_id, refresh.class), (ALICE, CHARSI_UNIT, CHARSI));
+            assert!(!refresh.added.is_empty() && !refresh.removed.is_empty());
+        }
+        let guids = |refresh: &VendorRefresh| refresh.removed.iter().map(|item| item.guid).collect::<Vec<_>>();
+        assert_eq!(guids(first), first_stock, "the first reroll drops exactly the generated stock");
+        assert_eq!(guids(second), first.added, "the second reroll drops what the first listed");
+        assert!(!guids(first).contains(&5_000) && !first.added.contains(&5_000) && !second.added.contains(&5_000), "a sold-back item is never removed or relisted");
+        let mut control = effects.vendor.unwrap().control;
+        let npc = control.npc(CHARSI).unwrap();
+        assert!(second.added.iter().all(|guid| npc.generated.contains(guid)));
+        let shelved = npc.items.iter().map(|item| item.guid).filter(|guid| npc.generated.contains(guid)).collect::<Vec<_>>();
+        assert_eq!(second.added, shelved);
+    }
+
+    #[test]
+    fn a_refused_reroll_records_no_refresh() {
+        let Some((mut area, services)) = fixture(RerollPolicy { gold_cost: 300 }, 250) else { return };
+        let (poor, effects) = area.with_live_world_bridge(host(services), |b| b.vendor_reroll(ALICE, CHARSI_UNIT));
+        assert!(poor.is_err());
+        assert!(effects.vendor_refreshes.is_empty());
+        let Some((mut area, services)) = fixture(RerollPolicy::default(), 500) else { return };
+        area.st.loot.as_mut().unwrap().inventory(0).interact = None;
+        let (closed, effects) = area.with_live_world_bridge(host(services), |b| b.vendor_reroll(ALICE, CHARSI_UNIT));
+        assert!(closed.is_err());
+        assert!(effects.vendor_refreshes.is_empty());
+    }
+
+    #[test]
     fn a_reroll_charges_the_configured_gold_and_refuses_what_it_cannot_afford() {
         let policy = RerollPolicy { gold_cost: 300 };
         let Some((mut area, services)) = fixture(policy, 250) else { return };
-        let stocked = stock_of(&BridgeEffects { stash_moves: Vec::new(), vendor: Some(VendorServices { control: services.control.clone(), ..clone_services(&services) }) });
+        let stocked = stock_in(&services);
         let (poor, effects) = area.with_live_world_bridge(host(services), |b| b.vendor_reroll(ALICE, CHARSI_UNIT));
         assert!(matches!(poor, Err(BridgeError::Denied(_))), "{poor:?}");
         assert_eq!(stock_of(&effects), stocked, "a refused reroll keeps the stock");
