@@ -766,6 +766,8 @@ pub fn init_server_mods(
     let hooks = Arc::clone(d2_mod::global_hooks());
     let mut manager = ModManager::new(Arc::clone(&hooks));
     manager.set_server_mode(true);
+    // Builtins read the bridge in `on_enable`; the proxy resolves the game bound per frame at call time.
+    manager.set_world_bridge(Arc::new(ServerWorldBridgeProxy));
     manager
         .builtins_mut()
         .register(crate::ragdoll_mod::RAGDOLL_BUILTIN_NAME, || {

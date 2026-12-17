@@ -5180,7 +5180,8 @@ impl PreparedCharacterTables {
             .skill_catalog
             .bootstrap(&self.stat_cost, save.class_id, || {
                 self.validation.experience.level_cap()
-            })?;
+            })?
+            .with_profile(self.validation.data_profile);
         Ok(CharacterSlot {
             save,
             bootstrap,

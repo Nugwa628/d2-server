@@ -3,6 +3,7 @@ use std::{collections::HashMap, io, sync::Arc};
 use d2_save::save_sections::SKILL_COUNT;
 use d2_tables::table::Table;
 use d2_gs::{d2gs_messages::{ServerMessage, s2c}, unit_states::{SendWidth, StateMessage, StateStat}};
+use d2_tables::DataProfile;
 
 use crate::player_classes::PlayerClasses;
 
@@ -39,7 +40,7 @@ impl OwnerAlignment {
         }
     }
 
-    fn packet(self, unit_id: u32) -> io::Result<ServerMessage> {
+    fn packet(self, unit_id: u32, profile: DataProfile) -> io::Result<ServerMessage> {
         let states = if self.metadata.nosend {
             Vec::new()
         } else {
@@ -50,7 +51,7 @@ impl OwnerAlignment {
             unit_id,
             states,
         }
-        .to_server_message(|id| (id == ALIGNMENT_STAT).then_some(self.metadata.width))
+        .to_server_message_for_profile(profile, |id| (id == ALIGNMENT_STAT).then_some(self.metadata.width))
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
     }
 }
@@ -137,6 +138,8 @@ pub(super) struct CharacterBootstrap {
     plain_skill_rows: Option<Arc<[bool]>>,
     level_cap: u8,
     alignment_width: SendWidth,
+    /// Stat-id width of the player's state lists; the client reads them with its installed data profile.
+    profile: DataProfile,
 }
 
 impl CharacterBootstrap {
@@ -252,10 +255,16 @@ impl CharacterBootstrap {
             plain_skill_rows,
             level_cap,
             alignment_width,
+            profile: DataProfile::D2r34Vanilla,
         };
         // Check the installed send widths when opening the application.
-        bootstrap.default_alignment().packet(0)?;
+        bootstrap.default_alignment().packet(0, bootstrap.profile)?;
         Ok(bootstrap)
+    }
+
+    pub(super) fn with_profile(mut self, profile: DataProfile) -> Self {
+        self.profile = profile;
+        self
     }
 
     pub(super) fn skill_count(&self) -> usize {
@@ -310,7 +319,7 @@ impl CharacterBootstrap {
         let unit_id = assignment.unit_id;
         Ok(vec![
             ServerMessage::CreatePlayer(assignment),
-            alignment.packet(unit_id)?,
+            alignment.packet(unit_id, self.profile)?,
             // Clear hover text before loading skill ranks.
             ServerMessage::PlayerInProximity(s2c::PlayerInProximity {
                 unit_type: PLAYER_UNIT_TYPE,
@@ -478,6 +487,7 @@ mod tests {
                     param_bits: 0,
                     signed: false,
                 },
+                profile: DataProfile::D2r34Vanilla,
             };
             let base_skills = bootstrap.base_skill_levels(&[0; SKILL_COUNT]);
             CharacterSlot {
@@ -748,6 +758,34 @@ mod tests {
         assert!(local.realm_save_image().is_none());
         assert_eq!(grouped(local.load()), initial);
         assert_eq!(fs::read(output).unwrap(), b"occupied");
+    }
+
+    #[test]
+    fn the_player_alignment_state_list_uses_the_stat_id_width_of_the_data_profile() {
+        use d2_gs::unit_states::{StateMessage, decode_state_message_for_profile};
+
+        let width = SendWidth { bits: 2, param_bits: 0, signed: false };
+        let bootstrap = |profile| CharacterBootstrap {
+            skill_count: SKILL_COUNT + 1,
+            default_skills: vec![ATTACK],
+            class_skills: std::array::from_fn(|index| index as u16 + 1),
+            plain_skill_rows: None,
+            level_cap: 99,
+            alignment_width: width,
+            profile,
+        };
+        for profile in [DataProfile::D2r34Vanilla, DataProfile::D2r34Extended] {
+            let packets = bootstrap(profile)
+                .packets(s2c::CreatePlayer { unit_id: 7, ..Default::default() }, &[])
+                .unwrap();
+            let bytes = packets[1].encode();
+            let (message, length) =
+                decode_state_message_for_profile(&bytes, profile, |stat| (stat == ALIGNMENT_STAT).then_some(width))
+                    .unwrap_or_else(|error| panic!("{profile:?}: {error}"));
+            assert_eq!(length, bytes.len());
+            let StateMessage::All { states, .. } = message else { panic!("a snapshot") };
+            assert_eq!(states, [(ALIGNMENT_STATE, Some(vec![StateStat { stat: ALIGNMENT_STAT, param: 0, value: PLAYER_ALIGNMENT }]))]);
+        }
     }
 
     #[test]

@@ -1423,3 +1423,61 @@ fn combat_hit_payload_without_owner_field_deserializes_with_zero_owner() {
     let owned = serde_json::to_string(&ServerCombatHitPayload { attacker_owner_guid: 9, ..payload }).unwrap();
     assert_eq!(serde_json::from_str::<ServerCombatHitPayload>(&owned).unwrap().attacker_owner_guid, 9);
 }
+
+#[test]
+fn belt_refill_enabled_from_a_directory_package_reaches_the_world_bridge_bound_later_per_frame() {
+    use std::sync::Mutex;
+
+    use d2_mod::net::builtin_wire::belt_refill::{encode_request, Request};
+    use d2_mod::{
+        BeltSlotInfo, BridgeError, LifecycleFrameTick, LifecycleFrameTickPayload, ModWorldBridge,
+        WorldUnitSnapshot,
+    };
+    use d2_server::mods::{channel_for_mod, dispatch_mod_net_message, with_world_bridge};
+
+    #[derive(Default)]
+    struct Belts(Mutex<Vec<u32>>);
+    impl ModWorldBridge for Belts {
+        fn query_monsters_and_corpses(&self) -> Result<Vec<WorldUnitSnapshot>, String> {
+            Ok(Vec::new())
+        }
+        fn set_corpse_airborne(&self, _: u32, _: bool) -> Result<bool, String> {
+            Ok(false)
+        }
+        fn land_corpse(&self, _: u32, _: i32, _: i32) -> Result<Option<(i32, i32)>, String> {
+            Ok(None)
+        }
+        fn belt_slots(&self, player: u32) -> Result<Vec<BeltSlotInfo>, BridgeError> {
+            self.0.lock().unwrap().push(player);
+            Ok(Vec::new())
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir_all(dir.path().join("median-xl-2012-belt-refill")).unwrap();
+    fs::write(
+        dir.path().join("median-xl-2012-belt-refill/mod.toml"),
+        r#"
+id = "median-xl-2012-belt-refill"
+name = "Belt Refill"
+version = "0.1.0"
+side = "both"
+builtin_plugin = "belt-refill"
+
+[config.belt-refill]
+enabled = true
+"#,
+    )
+    .unwrap();
+    let server_mods = init_server_mods(Some(dir.path()), false, None).unwrap().expect("mods loaded");
+    let channel = channel_for_mod("median-xl-2012-belt-refill").expect("the package owns a channel");
+    dispatch_mod_net_message(5, channel, &encode_request(Request::Set(true))).unwrap();
+
+    let belts = Arc::new(Belts::default());
+    let hooks = d2_mod::global_hooks();
+    with_world_bridge(Arc::clone(&belts) as Arc<dyn ModWorldBridge>, || {
+        hooks.dispatch::<LifecycleFrameTick>(&mut LifecycleFrameTickPayload { frame_index: 1, dt_seconds: 0.04 });
+    });
+    assert_eq!(*belts.0.lock().unwrap(), vec![5], "the opted-in player's belt is read through the per-frame bridge");
+    drop(server_mods);
+}
