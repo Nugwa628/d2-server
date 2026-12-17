@@ -40,7 +40,7 @@ fn tables_for(profile: DataProfile) -> NativeTables {
     let classes = (0..8u16)
         .map(|class| {
             let ranked = std::array::from_fn(|i| 100 + 40 * class + i as u16);
-            Arc::new(CharacterBootstrap::from_skill_ids(420, vec![0], ranked, None, &costs, || Ok(99)).unwrap())
+            Arc::new(CharacterBootstrap::from_skill_ids(420, vec![0], ranked, None, &costs, || Ok(99)).unwrap().with_profile(profile))
         })
         .collect();
     NativeTables {
@@ -255,6 +255,30 @@ fn extended_admission_projects_wide_stats_and_checkpoints_them() {
     assert_eq!(again.save().stats.stats.last().map(|row| row.id), Some(0x3ff));
     let reloaded = again.live_player(NonZeroU32::new(73).unwrap()).unwrap();
     assert!(reloaded.client.changed_stats.contains(&(538, 4000)));
+}
+
+#[test]
+fn the_native_bootstrap_alignment_list_follows_the_installed_data_profile() {
+    use d2_gs::unit_states::{SendWidth, StateMessage, decode_state_message_for_profile};
+
+    for (profile, tables) in [(DataProfile::D2r34Vanilla, tables()), (DataProfile::D2r34Extended, extended_tables())] {
+        let mut admission = if profile.is_extended() {
+            NativeAdmission::from_network_save(&extended_upload(), &game(), 3, &tables).unwrap().unwrap()
+        } else {
+            NativeAdmission::prepare(warlock(), &game(), 3, &tables).unwrap()
+        };
+        let ApplicationLoad::ReadyGrouped(messages) = admission.load_for_peer(NonZeroU32::new(73).unwrap()).unwrap() else {
+            panic!("a grouped bootstrap")
+        };
+        let state = messages.iter().map(ServerMessage::encode).find(|bytes| bytes[0] == 0xAA).expect("the player state list");
+        let width = SendWidth { bits: 3, param_bits: 0, signed: true };
+        let (message, length) = decode_state_message_for_profile(&state, profile, |stat| (stat == 172).then_some(width))
+            .unwrap_or_else(|error| panic!("{profile:?}: {error}"));
+        assert_eq!(length, state.len(), "{profile:?}");
+        let StateMessage::All { states, .. } = message else { panic!("a snapshot") };
+        assert_eq!(states.len(), 1, "{profile:?}");
+        assert_eq!(states[0].1.as_ref().map(|stats| stats[0].stat), Some(172), "{profile:?}");
+    }
 }
 
 #[test]

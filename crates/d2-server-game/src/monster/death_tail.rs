@@ -6,7 +6,7 @@ use crate::egress::writers;
 use crate::monster::live::{Area, PLAYER_FOOTPRINT, set_player_alignment};
 use crate::monster::states::{self, UnitStates};
 use crate::monster::unit_queue::QueuedMsg;
-use crate::world::transition::INIT_ATTRIBUTE_STATS;
+use crate::world::transition::{INIT_ATTRIBUTE_STATS, init_attribute_packet};
 use d2_gs::{d2gs_messages::{ServerMessage, s2c}, movement::ServerMotion};
 
 /// A corpse is a targetable player body in mode 0x11 that cannot be attacked.
@@ -97,8 +97,9 @@ impl Area {
         ];
         // The body is a separate player unit with no level or initial base attributes, even
         // when its owner is the recipient.
+        let profile = game.clients[index].data_profile;
         for stat in INIT_ATTRIBUTE_STATS {
-            packets.push(ServerMessage::UnitStat(s2c::UnitStat { unit_id: guid, stat, value: 0 }).encode());
+            packets.push(init_attribute_packet(profile, guid, stat, 0));
         }
         packets.push(ServerMessage::Motion(ServerMotion::Corpse {
             player_message: true,

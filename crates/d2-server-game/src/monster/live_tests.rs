@@ -906,6 +906,48 @@ fn loaded_body_reveal_uses_owner_party_and_body_stats_and_queue() {
     assert!(!area.st.events.iter().any(|e| matches!(e, Event::Unported { .. })));
 }
 
+/// Player death reveals the body with 11-byte `0x20` stats and a wide `0xAA` list under the extended profile.
+#[test]
+fn the_dead_body_reveal_frames_cleanly_under_the_extended_profile() {
+    use crate::egress::frame::Game;
+    use crate::monster::states::send_width;
+    use d2_gs::{d2gs_messages::{FrameLen, s2c_frame_len_for_profile}, unit_states::{StateMessage, decode_state_message_for_profile}};
+    use d2_tables::DataProfile;
+
+    let profile = DataProfile::D2r34Extended;
+    let mut owner = host_client().client;
+    owner.room = Some(1);
+    owner.data_profile = profile;
+    let mut game = Game { clients: vec![owner], ..Default::default() };
+    let mut area = live::Area::new(fixture_rules(), &game, &[player_spec()], &[]);
+    area.st.rules.states = area.st.rules.states.clone().with_profile(profile);
+    area.place_loaded_body(0, 3, (104, 104), Some(1));
+    area.reveal_corpses(&mut game, 0, &[1]);
+    let bytes = game.clients[0].queue.chain().concat();
+    let mut rest = bytes.as_slice();
+    let mut codes = Vec::new();
+    let mut stats = Vec::new();
+    while !rest.is_empty() {
+        let FrameLen::Complete(size) = s2c_frame_len_for_profile(rest, profile) else {
+            panic!("unframed body packet {:02x?}", &rest[..rest.len().min(16)])
+        };
+        codes.push(rest[0]);
+        match rest[0] {
+            0x20 => stats.push(u16::from_le_bytes([rest[5], rest[6]])),
+            0xAA => {
+                let rules = &area.st.rules.states;
+                let (message, length) = decode_state_message_for_profile(&rest[..size], profile, |stat| send_width(rules, stat)).unwrap();
+                assert_eq!(length, size);
+                assert!(matches!(message, StateMessage::All { unit_id: 3, .. }));
+            }
+            _ => {}
+        }
+        rest = &rest[size..];
+    }
+    assert_eq!(codes, [0x59, 0x75, 0x20, 0x20, 0x20, 0x20, 0x20, 0x74, 0xAA, 0x0D, 0x76]);
+    assert_eq!(stats, [67, 68, 12, 0, 2]);
+}
+
 #[test]
 fn loaded_body_follows_later_room_population_and_precedes_older_objects() {
     use crate::egress::frame::{self, Game, STATE_IN_GAME};

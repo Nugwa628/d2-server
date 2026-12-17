@@ -76,7 +76,7 @@ impl NativeTables {
             .map(|class| {
                 skills
                     .bootstrap(&stat_cost, class as u8, || Ok(level_cap))
-                    .map(Arc::new)
+                    .map(|bootstrap| Arc::new(bootstrap.with_profile(profile)))
             })
             .collect::<io::Result<_>>()?;
         Ok(Self {

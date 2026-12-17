@@ -5280,6 +5280,32 @@ mod player_reveal_tests {
     }
 
     #[test]
+    fn player_reveal_frames_cleanly_under_the_extended_profile() {
+        use d2_gs::d2gs_messages::{FrameLen, s2c_frame_len_for_profile};
+        use d2_tables::DataProfile;
+
+        let profile = DataProfile::D2r34Extended;
+        let (mut game, area, mut players) = fixture();
+        game.clients[1].data_profile = profile;
+        for (label, state_list) in [("live list", Some(vec![0xAA, 0, 11, 0, 0, 0, 8, 0xFF])), ("empty fallback", None)] {
+            players[0].state_list = state_list;
+            let bytes = transition::player_init(&game, Some(&area), &players, 0, 1).concat();
+            let mut rest = bytes.as_slice();
+            let mut stat_ids = Vec::new();
+            while !rest.is_empty() {
+                let FrameLen::Complete(size) = s2c_frame_len_for_profile(rest, profile) else {
+                    panic!("{label}: unframed player init packet {:02x?}", &rest[..rest.len().min(16)])
+                };
+                if rest[0] == 0x20 {
+                    stat_ids.push(u16::from_le_bytes([rest[5], rest[6]]));
+                }
+                rest = &rest[size..];
+            }
+            assert_eq!(stat_ids, [67, 68, 12, 0, 2], "{label}");
+        }
+    }
+
+    #[test]
     fn player_reveal_sends_ongoing_cast_for_visible_and_hidden_targets() {
         let (mut game, mut area, players) = fixture();
         area.st.units[0].mode = pmode::CAST;

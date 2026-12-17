@@ -15,9 +15,10 @@ use std::io;
 
 use crate::egress::{
     frame::{self, Game},
-    overhead,
+    overhead, writers,
 };
 use d2_gs::d2gs_messages::{ServerMessage, s2c};
+use d2_tables::DataProfile;
 
 use super::{
     generated::{TOWN_LEVEL, World},
@@ -55,6 +56,11 @@ const STAT_VELOCITYPERCENT: u8 = 67;
 const STAT_ATTACKRATE: u8 = 68;
 /// Attribute IDs in initialization packet order.
 pub(crate) const INIT_ATTRIBUTE_STATS: [u8; 5] = [STAT_VELOCITYPERCENT, STAT_ATTACKRATE, STAT_LEVEL, STAT_STRENGTH, STAT_DEXTERITY];
+
+/// One initialization attribute (0x20) of `guid` in the stat-ID width of the receiving client.
+pub(crate) fn init_attribute_packet(profile: DataProfile, guid: u32, stat: u8, value: i32) -> Vec<u8> {
+    writers::stat_change_player(profile, 0x20, guid, u16::from(stat), value as u32).expect("initialization stat IDs fit every data profile")
+}
 
 /// Read the parts of a player reveal owned by the area. A skill can change rooms
 /// before the world walker has copied the new position.
@@ -110,8 +116,9 @@ fn player_init_packets(game: &Game, st: Option<&State>, player: &PlayerUnit, uni
         .encode(),
         roster_update(game, recipient, unit),
     ];
+    let profile = game.clients[recipient].data_profile;
     for (stat, value) in INIT_ATTRIBUTE_STATS.into_iter().zip(player.attributes) {
-        out.push(ServerMessage::UnitStat(s2c::UnitStat { unit_id: client.guid, stat, value }).encode());
+        out.push(init_attribute_packet(profile, client.guid, stat, value));
     }
     out.extend(player.items.iter().cloned());
     out.push(player.state_list.clone().unwrap_or_else(|| {
