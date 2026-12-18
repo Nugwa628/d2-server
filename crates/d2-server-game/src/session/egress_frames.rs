@@ -109,8 +109,11 @@ impl EgressFrames {
 
     pub(crate) fn queue<'a>(&mut self, frame: u32, messages: impl IntoIterator<Item = &'a ServerMessage>) {
         self.place(frame);
+        let client = &mut self.game.clients[0];
+        let profile = client.data_profile;
         for message in messages {
-            self.game.clients[0].queue_packet(&message.encode());
+            let packet = encode_for_profile(profile, message).expect("8-bit stat ID fits extended profile");
+            client.queue_packet(&packet);
         }
     }
 
@@ -242,7 +245,8 @@ pub fn queue_load_into(
         .iter()
         .position(|message| matches!(message, ServerMessage::PortalFlags(_)));
     for (index, message) in character.iter().enumerate() {
-        client.queue_packet(&message.encode());
+        let packet = encode_for_profile(client.data_profile, message)?;
+        client.queue_packet(&packet);
         if Some(index) == portal_flags {
             queue_changed_stats(client)?;
         }
@@ -250,9 +254,25 @@ pub fn queue_load_into(
     queue_changed_stats(client)?;
     prime(client);
     for message in act {
-        client.queue_packet(&message.encode());
+        let packet = encode_for_profile(client.data_profile, message)?;
+        client.queue_packet(&packet);
     }
     Ok(())
+}
+
+fn encode_for_profile(profile: writers::DataProfile, message: &ServerMessage) -> io::Result<Vec<u8>> {
+    if !profile.is_extended() {
+        return Ok(message.encode());
+    }
+    let packet = match message {
+        ServerMessage::StatByte(s) => writers::set_attribute(profile, u16::from(s.stat), u32::from(s.value)),
+        ServerMessage::StatWord(s) => writers::set_attribute(profile, u16::from(s.stat), u32::from(s.value)),
+        ServerMessage::StatDword(s) => {
+            writers::set_attribute(profile, u16::from(s.stat), u32::from_le_bytes(s.value.to_le_bytes()))
+        }
+        _ => return Ok(message.encode()),
+    };
+    packet.map_err(io::Error::from)
 }
 
 /// Queue changed attributes without clearing their flags.
@@ -262,4 +282,49 @@ fn queue_changed_stats(client: &mut Client) -> io::Result<()> {
         client.queue_packet(&packet);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use d2_gs::{
+        d2gs::{WorldEvent, decode_world_for_profile},
+        d2gs_messages::{ServerMessage, s2c},
+    };
+
+    use super::*;
+    use crate::item::resistance_scroll;
+
+    #[test]
+    fn queue_load_into_encodes_resistance_scroll_0x1d_for_data_profile() {
+        let (_, updates) = resistance_scroll::grant_bootstrap(1, 20);
+        let mut bootstrap = updates.to_vec();
+        bootstrap.push(ServerMessage::LoadAct(s2c::LoadAct {
+            act: 0,
+            game_seed: 0x1234_5678,
+            town_area: 1,
+            object_seed: 0,
+        }));
+
+        for profile in [writers::DataProfile::D2r34Vanilla, writers::DataProfile::D2r34Extended] {
+            let mut client = Client::default();
+            client.data_profile = profile;
+            queue_load_into(&mut client, &bootstrap, Some(0)).unwrap();
+
+            let stream = client.queue.chain().concat();
+            let mut offset = 0;
+            for stat in [39u8, 41, 43, 45] {
+                let (event, len) = decode_world_for_profile(&stream[offset..], profile).unwrap().unwrap();
+                if profile.is_extended() {
+                    assert_eq!((event, len), (WorldEvent::WideAttribute { id: u16::from(stat), raw: 20 }, 4));
+                } else {
+                    assert_eq!((event, len), (WorldEvent::Attribute { id: stat, raw: 20 }, 3));
+                }
+                offset += len;
+            }
+            let (event, len) = decode_world_for_profile(&stream[offset..], profile).unwrap().unwrap();
+            assert_eq!(event, WorldEvent::ActLoaded { act: 0, area: 1, seed: 0x1234_5678 });
+            offset += len;
+            assert_eq!(offset, stream.len());
+        }
+    }
 }

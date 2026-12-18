@@ -344,9 +344,9 @@ impl Loot {
                 {
                     out.quest_bit_changes.push((quest::PRISON_OF_ICE, 7, true));
                     let bonus = drinker.other_scroll_bonus + crate::quest::a5q3::RESISTANCE_PER_SCROLL;
-                    let (list, updates) = super::resistance_scroll::grant(drinker.guid, bonus);
+                    let (list, updates) = super::resistance_scroll::grant(self.data.tables.data_profile(), drinker.guid, bonus);
                     drinker.states.attach(list);
-                    out.packets.extend(updates.map(|message| message.encode()));
+                    out.packets.extend(updates);
                     out.packets.push(crate::egress::quests::quest_state(QUESTINT_PRISON_OF_ICE, 2, 0, 0));
                     self.consume_item(client, drinker.guid, index, &mut out.packets);
                     return (1, false);
@@ -1743,5 +1743,78 @@ mod tests {
         assert!(update_state(&groups, &rules, &mut states, 2, true));
         assert!(!states.get(2) && states.by_state(2).is_none());
         assert!(!update_state(&groups, &rules, &mut states, 9, false), "out of range");
+    }
+
+    #[test]
+    fn resistance_scroll_use_encodes_0x1d_for_data_profile() {
+        use std::sync::Arc;
+
+        use crate::item::ground::LootData;
+        use crate::item::item_save_replenish_tests::make_item;
+        use crate::item::pickup::PAGE_INVENTORY;
+        use crate::item::tables::{ITEMS_STRIDE, ItemRow, ItemTables};
+        use crate::{DataProfile, RuntimeProfile};
+        use d2_gs::d2gs::{WorldEvent, decode_world_for_profile};
+
+        let mut row = vec![0u8; ITEMS_STRIDE];
+        row[0x80..0x84].copy_from_slice(b"tr2 ");
+        row[0x11D] = 1;
+
+        let mut quest_record = [0u16; 48];
+        quest_record[37] = 1 << 8;
+
+        for profile in [DataProfile::D2r34Vanilla, DataProfile::D2r34Extended] {
+            let tables = ItemTables::synthetic(vec![ItemRow(row.clone())], vec![], vec![]);
+            let data = LootData::new(tables).with_runtime_profile(RuntimeProfile::from_data_profile(profile));
+            let mut loot = Loot::new(Arc::new(data), 1);
+            let item = make_item(&loot.data.tables, 500, b"tr2 ", mode::CONTAINER, PAGE_INVENTORY, 0);
+            loot.inventory(0).items.push(item);
+
+            let mut seed = Seed::from_words(1, 2);
+            let mut vitals = PlayerVitals::default();
+            let mut states = UnitStates::default();
+            let rules = StateRules::default();
+            let mut drinker = Drinker {
+                guid: 1,
+                class_id: 0,
+                vitality: 10,
+                energy: 10,
+                strength: 10,
+                dexterity: 10,
+                level: 10,
+                expansion: true,
+                seed: &mut seed,
+                vitals: &mut vitals,
+                frame: 10,
+                in_town: true,
+                trade_blocks_use: false,
+                states: &mut states,
+                state_rules: &rules,
+                merc: None,
+                blood_golem: None,
+                quest_record: &quest_record,
+                other_scroll_bonus: 10,
+                town_portal: None,
+            };
+
+            let out = loot.use_stored_item(0, &mut drinker, 500);
+            assert_eq!(out.status, Some(Status::Ok));
+            assert_eq!(out.quest_bit_changes, vec![(37, 7, true)]);
+            assert!(loot.inventory(0).items.is_empty());
+
+            let stream = out.packets[..4].concat();
+            let mut offset = 0;
+            for stat in [39u8, 41, 43, 45] {
+                let (event, len) = decode_world_for_profile(&stream[offset..], profile).unwrap().unwrap();
+                if profile.is_extended() {
+                    assert_eq!((event, len), (WorldEvent::WideAttribute { id: u16::from(stat), raw: 20 }, 4));
+                } else {
+                    assert_eq!((event, len), (WorldEvent::Attribute { id: stat, raw: 20 }, 3));
+                }
+                offset += len;
+            }
+            assert_eq!(offset, stream.len());
+            assert_eq!(out.packets[4], [0x5D, QUESTINT_PRISON_OF_ICE, 2, 0, 0, 0]);
+        }
     }
 }

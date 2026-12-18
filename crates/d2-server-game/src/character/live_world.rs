@@ -2784,7 +2784,7 @@ impl LiveWorld {
         client.other_scroll_bonus = player.client.other_scroll_bonus;
         let bonus = resistance_scroll::on_join(self.area.st.rules.expansion, client.other_scroll_bonus, &player.quest_record);
         let scroll_list = (bonus != 0).then(|| {
-            let (list, updates) = resistance_scroll::grant(guid, bonus);
+            let (list, updates) = resistance_scroll::grant_bootstrap(guid, bonus);
             let at = priming_at.unwrap_or_else(|| {
                 bootstrap.iter().position(|m| matches!(m, ServerMessage::LoadAct(_))).unwrap_or(bootstrap.len())
             }).min(bootstrap.len());
