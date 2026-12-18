@@ -22,6 +22,7 @@ pub mod multi_peer;
 pub mod npc;
 mod player_classes;
 pub mod quest;
+pub mod realm_proof;
 pub mod room_object;
 pub mod room_visibility;
 pub mod rules;

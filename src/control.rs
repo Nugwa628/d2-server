@@ -326,11 +326,24 @@ pub fn run(
 
 /// Select one profile for all games served by this control host.
 pub fn run_with_stash(
+    control: Control,
+    out: Box<dyn Write + Send>,
+    input: Box<dyn BufRead + Send>,
+    interrupt: &StopHandle,
+    shared_stash: bool,
+) -> u8 {
+    run_with_options(control, out, input, interrupt, shared_stash, None)
+}
+
+/// Select one profile and optional TLS 1.3 + `bnet-crypt-vm` realm proof gate for all games
+/// served by this control host.
+pub fn run_with_options(
     mut control: Control,
     out: Box<dyn Write + Send>,
     input: Box<dyn BufRead + Send>,
     interrupt: &StopHandle,
     shared_stash: bool,
+    realm_proof: Option<Arc<crate::realm_proof::RealmProofGate>>,
 ) -> u8 {
     let runtime_profile = control.runtime_profile;
     let (notify, inbox) = mpsc::channel();
@@ -368,7 +381,18 @@ pub fn run_with_stash(
         let data_root = control.data_root.clone();
         thread::Builder::new()
             .name("d2-control-host".into())
-            .spawn(move || host_games(&data_root, runtime_profile, shared_stash, &events, &shared, &job_inbox, &notify))
+            .spawn(move || {
+                host_games(
+                    &data_root,
+                    runtime_profile,
+                    shared_stash,
+                    realm_proof,
+                    &events,
+                    &shared,
+                    &job_inbox,
+                    &notify,
+                )
+            })
     };
     let worker = match worker {
         Ok(worker) => worker,
@@ -805,6 +829,7 @@ fn host_games(
     data_root: &DataRoot,
     runtime_profile: RuntimeProfile,
     shared_stash: bool,
+    realm_proof: Option<Arc<crate::realm_proof::RealmProofGate>>,
     events: &Events,
     shared: &Shared,
     jobs: &mpsc::Receiver<Job>,
@@ -838,7 +863,15 @@ fn host_games(
     for job in jobs {
         let settings = prebuilt_settings(&job.session);
         let prepared = next.take().and_then(|preparation| preparation.take(&job.session));
-        host_game(&loading, data_root.is_native_d2r(), prepared, job, events, shared);
+        host_game(
+            &loading,
+            data_root.is_native_d2r(),
+            realm_proof.clone(),
+            prepared,
+            job,
+            events,
+            shared,
+        );
         // The ended game's world is gone; the next one is prepared for the same settings.
         next = Some(Preparation::start(&preloaded, settings, notify));
     }
@@ -915,6 +948,7 @@ impl Preparation {
 fn host_game(
     loading: &Loading<Preloaded>,
     native: bool,
+    realm_proof: Option<Arc<crate::realm_proof::RealmProofGate>>,
     prepared: Option<mpsc::Receiver<io::Result<PreparedWorld>>>,
     job: Job,
     events: &Events,
@@ -948,9 +982,17 @@ fn host_game(
     };
     let started = Instant::now();
     let ended = catch_unwind(AssertUnwindSafe(|| {
-        serve_session_with_world(loading, listener, session, &stop, &ready, None, &reporter, move || {
-            prepared?.recv().ok()?.ok()
-        })
+        serve_session_with_world(
+            loading,
+            listener,
+            session,
+            &stop,
+            &ready,
+            None,
+            &reporter,
+            realm_proof,
+            move || prepared?.recv().ok()?.ok(),
+        )
     }));
     let reason = match ended {
         Ok(Ok(SessionEnd::Stopped)) => "stopped",

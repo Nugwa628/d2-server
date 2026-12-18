@@ -41,7 +41,7 @@ fn a_d2r_data_profile_reaches_the_host_parsers_as_native() {
     let tmp = tempfile::tempdir().unwrap();
     let mut parse_args = remaining.into_iter().skip(1).collect::<Vec<_>>();
     parse_args.extend(["--data-dir".into(), tmp.path().as_os_str().to_owned()]);
-    let (config, _, _) = parse_tcpip_config(parse_args.into_iter()).unwrap();
+    let (config, _, _, _) = parse_tcpip_config(parse_args.into_iter()).unwrap();
     assert_eq!(config.data_root, DataRoot::native_d2r(tmp.path()));
     assert_eq!(DataRoot::native_d2r(tmp.path()).kind, DataKind::D2rNative);
 }
@@ -110,7 +110,7 @@ fn extended_profile_with_classic_rules_propagates_into_host_configs_and_data_roo
     let tmp = tempfile::tempdir().unwrap();
     let mut parse_args = remaining.into_iter().skip(1).collect::<Vec<_>>();
     parse_args.extend(["--data-dir".into(), tmp.path().as_os_str().to_owned()]);
-    let (config, _, _) = parse_tcpip_config(parse_args.into_iter()).unwrap();
+    let (config, _, _, _) = parse_tcpip_config(parse_args.into_iter()).unwrap();
     let config = apply_tcpip_runtime_profile(config, profile).unwrap();
     assert_eq!(config.runtime_profile, profile);
     assert_eq!(config.data_root.data_profile(), DataProfile::D2r34Extended);
