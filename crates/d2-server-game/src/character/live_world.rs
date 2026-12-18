@@ -1725,6 +1725,15 @@ fn relocate(state: &mut FrameState<'_>, area: &mut Area, game: &mut Game, index:
     }
     area.record_player_relocation(index, (target[0], target[1]));
     area.teleport_player_pets(Some(game), index, (i32::from(x), i32::from(y)), new as u32);
+    let old_level = old.and_then(|r| state.room_level(r));
+    let new_level = state.room_level(new);
+    if old_level != new_level {
+        if !area.map().room_in_town(Some(new)) {
+            area.arm_arrival_protection(index);
+        } else {
+            area.clear_arrival_protection(index);
+        }
+    }
     Ok(())
 }
 
@@ -2907,6 +2916,11 @@ impl LiveWorld {
         // the area has not run its first frame yet.
         self.area.st.frame = self.game.frame;
         let unit = self.area.add_player(&self.game, &spec, &[]);
+        if !self.area.map().room_in_town(Some(global_room)) {
+            self.area.arm_arrival_protection(index);
+        } else {
+            self.area.clear_arrival_protection(index);
+        }
         // Queue the new player's alignment change before populating the room. Updates run newest
         // first, so newly spawned units appear before the player's 0xA8.
         frame::link_unit(&mut self.game, index);
@@ -3816,14 +3830,17 @@ impl LiveWorld {
                     _ => return,
                 };
                 if self.accept_point(index, target) {
+                    self.area.clear_arrival_protection(index);
                     self.move_to(index, mode, [target.x, target.y]);
                 }
             }
             // Walk or run toward a unit.
             0x02 => {
+                self.area.clear_arrival_protection(index);
                 self.walk_or_run_to_entity(index, pmode::WALK, packet);
             }
             0x04 => {
+                self.area.clear_arrival_protection(index);
                 self.walk_or_run_to_entity(index, pmode::RUN, packet);
             }
             // Cancel a channeled skill.
@@ -3840,6 +3857,7 @@ impl LiveWorld {
             }
             // Interact by unit type and GUID. Types of 6 or higher are invalid.
             0x13 if packet.len() == 9 => {
+                self.area.clear_arrival_protection(index);
                 self.interact_or_pick(index, word(1), word(5), false, true);
             }
             // Waypoint travel requires the waypoint GUID and destination level.
@@ -3903,6 +3921,7 @@ impl LiveWorld {
             }
             // Use an item by GUID at the target subtile.
             0x20 if packet.len() == 0xD => {
+                self.area.clear_arrival_protection(index);
                 let at = [word(5) as i32, word(9) as i32];
                 if let Err(error) = self.use_stored_item(index, word(1), at) {
                     eprintln!("live world: 0x20 with item {}: {error}", word(1));
@@ -3915,11 +3934,13 @@ impl LiveWorld {
                 if point_cast_needs_coordinate_check(&self.area.st.rules) && !self.accept_point(index, Position { x, y }) {
                     return;
                 }
+                self.area.clear_arrival_protection(index);
                 self.area.player_skill_at_hand(&self.game, index, hand == CastHand::Left, i32::from(x), i32::from(y));
                 self.finish_skill_command(index);
             }
             // Unit skills use nine bytes for either hand.
             0x06 | 0x07 | 0x09 | 0x0A | 0x0D | 0x0E | 0x10 | 0x11 if packet.len() == 9 => {
+                self.area.clear_arrival_protection(index);
                 // Supply the object's fixed position and current target flag.
                 if word(1) == u32::from(portal::UNIT_OBJECT) {
                     let guid = word(5);
@@ -3943,12 +3964,14 @@ impl LiveWorld {
             // Extended interaction includes a cursor flag and rejects invalid types and the
             // player's own unit.
             0x16 if packet.len() == 13 => {
+                self.area.clear_arrival_protection(index);
                 self.interact_or_pick(index, word(1), word(5), word(9) != 0, false);
             }
             // The button ID precedes the high and low halves of the gold amount.
             0x4F if packet.len() == 7 => self.click_button(index, packet),
             // Using an item at player coordinates requires 13 bytes.
             0x26 if packet.len() == 0xD => {
+                self.area.clear_arrival_protection(index);
                 let (item, use_merc) = (word(1), word(5) != 0);
                 let result = self.with_town_portal_cast(index, |area, game, in_town, spawn| {
                     area.use_belt_at(game, index, item, use_merc, in_town, Some(spawn));
@@ -3960,6 +3983,7 @@ impl LiveWorld {
             // Apply a scroll, tome or potion to a carried item. A Town Portal scroll opens a
             // portal.
             0x27 => {
+                self.area.clear_arrival_protection(index);
                 let result = self.with_town_portal_cast(index, |area, game, in_town, spawn| {
                     area.use_item_on_item_at(game, index, packet, Some(in_town), Some(spawn));
                 });
@@ -4634,6 +4658,7 @@ impl LiveWorld {
             transition::update_player_path_visibility(&mut self.game, Some(&self.area), &players, index, path);
         }
         self.area.record_player_relocation(index, (start[0], start[1]));
+        self.area.clear_arrival_protection(index);
         Ok(())
     }
 

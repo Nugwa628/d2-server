@@ -2270,6 +2270,9 @@ impl State {
         if a == t {
             return false;
         }
+        if self.is_arrival_protected(self.attack_target_owner(a)) || self.is_arrival_protected(t) {
+            return false;
+        }
         // Check hostility bit 8 between players.
         if self.units[a as usize].kind == UNIT_PLAYER && self.units[t as usize].kind == UNIT_PLAYER {
             let guid = self.units[t as usize].guid;
