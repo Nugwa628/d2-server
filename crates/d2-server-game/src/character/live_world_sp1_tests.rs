@@ -23,7 +23,7 @@ fn small_vitals(stamina: i32, at: (u32, u32), sp1: Option<(u32, u32)>) -> Vec<u8
     };
     let mut basics = PlayerBasics { health: 400, mana: 15, stamina: (stamina + 1) as u16, ..PlayerBasics::default() };
     let mut queue = PacketQueue::new();
-    assert!(vitals::life_mana_stamina_location_update(Some(&mut basics), &unit, 0, true, &mut queue));
+    assert!(vitals::life_mana_stamina_location_update(crate::DataProfile::D2r34Vanilla, Some(&mut basics), &unit, 0, true, &mut queue));
     let chain = queue.chain();
     assert_eq!(chain.len(), 1, "one node");
     chain[0].clone()

@@ -1094,6 +1094,7 @@ pub fn server_game_loop(game: &mut Game, now_ms: u32) -> Result<(), Halt> {
 
 /// Send the vitals portion of a client's status update without the optional nearby bundle.
 pub fn send_player_vital_stats(client: &mut Client, frame: u32) {
+    let profile = client.data_profile;
     let Client {
         room_ticker,
         basics,
@@ -1101,5 +1102,5 @@ pub fn send_player_vital_stats(client: &mut Client, frame: u32) {
         queue,
         ..
     } = client;
-    vitals::send_player_vital_stats(room_ticker, basics, unit.as_ref(), frame as i32, queue);
+    vitals::send_player_vital_stats(profile, room_ticker, basics, unit.as_ref(), frame as i32, queue);
 }

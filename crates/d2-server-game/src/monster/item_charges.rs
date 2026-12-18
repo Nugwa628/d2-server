@@ -215,7 +215,8 @@ impl Ctx<'_> {
         let value = (max << 8).wrapping_add(left as u32 & 0xFF);
         target.mods[list].set(STAT_ITEM_CHARGED_SKILL, layer, value as i32);
         let guid = target.guid;
-        let packet = crate::item::stack::update_item_stats(guid, true, STAT_ITEM_CHARGED_SKILL, value, layer as u16);
+        let profile = self.st.rules.data_profile();
+        let packet = crate::item::stack::update_item_stats(profile, guid, true, STAT_ITEM_CHARGED_SKILL, value, layer as u16);
         self.st.combat.direct.push((client, packet));
         if value & 0xFF == 0 {
             self.remove_item_skill(player, skill_id, owner);

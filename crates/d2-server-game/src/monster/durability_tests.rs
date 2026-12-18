@@ -31,7 +31,7 @@ fn set_stat(area: &mut Area, guid: u32, id: u32, value: i32) {
 }
 
 fn stat_update(guid: u32, id: u32, value: i32) -> (usize, Vec<u8>) {
-    (0, update_item_stats(guid, true, id, value as u32, 0))
+    (0, update_item_stats(crate::DataProfile::D2r34Vanilla, guid, true, id, value as u32, 0))
 }
 
 /// Choose a starting armor slot below seven, then walk the slots against a weighted roll before

@@ -198,9 +198,10 @@ fn flush_one(
     let frame_no = game.frame;
     let client = &mut game.clients[index];
     let state = client.connection_state;
+    let profile = client.data_profile;
     let Client { queue, room_ticker, basics, unit, .. } = client;
     let mut status = |queue: &mut _| {
-        vitals::send_player_vital_stats(room_ticker, basics, unit.as_ref(), frame_no as i32, queue);
+        vitals::send_player_vital_stats(profile, room_ticker, basics, unit.as_ref(), frame_no as i32, queue);
     };
     let mut send_halt = None;
     let mut send = |bytes: &[u8]| match direct::send_packet_to_client(
@@ -276,9 +277,9 @@ pub(crate) fn serve_level_encounter(
         )?;
         expect_command(&mut connection.reader, &mut connection.input, 0x68)?;
         let fixture = &config.clients[index];
-        let Client { basics, unit, queue, .. } = &mut game.clients[index];
+        let Client { data_profile, basics, unit, queue, .. } = &mut game.clients[index];
         if let Some(unit) = fixture.prime.as_ref().or(unit.as_ref()) {
-            vitals::life_mana_stamina_location_update(Some(basics), unit, 0, true, queue);
+            vitals::life_mana_stamina_location_update(*data_profile, Some(basics), unit, 0, true, queue);
         }
         flush_one(&mut game, index, &mut connection.socket, codebook, &mut report)?;
         connections.push(connection);

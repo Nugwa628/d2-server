@@ -148,11 +148,39 @@ fn unit_size_overlap_matches_the_collision_sizes() {
 /// 9.
 #[test]
 fn quantity_update_packet_is_hand_assembled() {
-    let packet = update_item_stats(0x10, true, 70, 9, 0);
+    let packet = update_item_stats(DataProfile::D2r34Vanilla, 0x10, true, 70, 9, 0);
     assert_eq!(packet.len(), 0x22);
     assert_eq!(&packet[..7], &[0x3E, 0x07, 0x20, 0x1A, 0x91, 0x00, 0x00]);
     assert!(packet[7..].iter().all(|&b| b == 0));
-    assert_eq!(update_item_stats(0x10, true, 70, 0x1234, 0)[1], 8);
+    assert_eq!(update_item_stats(DataProfile::D2r34Vanilla, 0x10, true, 70, 0x1234, 0)[1], 8);
+}
+
+#[test]
+fn update_item_stats_round_trips_for_vanilla_and_extended_profiles() {
+    use d2_gs::item_commands::{ItemGuid, ItemStat, parse_item_stat_for_profile};
+
+    for (guid, stat_id, value, layer) in [
+        (0x10u32, cstat::QUANTITY, 9u32, 0u32),
+        (0x1234, cstat::DURABILITY, 300, 0),
+        (0x1234_5678, 538, 0x0102_0304, 0x0123),
+    ] {
+        let pkt = update_item_stats(DataProfile::D2r34Extended, guid, true, stat_id, value, layer);
+        assert_eq!(pkt.len(), 0x22);
+        assert_eq!(
+            parse_item_stat_for_profile(&pkt[..usize::from(pkt[1])], DataProfile::D2r34Extended),
+            Some(ItemStat { item: ItemGuid(guid), stat: stat_id as u16, value, layer: layer as u16 }),
+            "extended stat {stat_id}"
+        );
+    }
+    for (guid, stat_id, value, layer) in [(0x10u32, cstat::QUANTITY, 9u32, 0u32), (0x1234, cstat::DURABILITY, 300, 0x100)] {
+        let pkt = update_item_stats(DataProfile::D2r34Vanilla, guid, true, stat_id, value, layer);
+        assert_eq!(pkt.len(), 0x22);
+        assert_eq!(
+            parse_item_stat_for_profile(&pkt[..usize::from(pkt[1])], DataProfile::D2r34Vanilla),
+            Some(ItemStat { item: ItemGuid(guid), stat: stat_id as u16, value, layer: layer as u16 }),
+            "vanilla stat {stat_id}"
+        );
+    }
 }
 
 /// 0x75 (13 bytes), the 0x0D player mode message (life percent `(hp >> 8) * 100 /
@@ -394,7 +422,7 @@ fn party_kill_experience_dark_wood_victim_range_and_private_awards() {
             let unit = client.unit.as_ref().unwrap();
             assert_eq!(unit.experience - client.basics.experience, gain, "distance² {distance_sq}, player {}", client.guid);
             let mut ticker = 20;
-            send_player_vital_stats(&mut ticker, &mut client.basics, Some(unit), 0, &mut client.queue);
+            send_player_vital_stats(client.data_profile, &mut ticker, &mut client.basics, Some(unit), 0, &mut client.queue);
             let notices: Vec<_> = split_packets(&client.queue.chain().concat()).into_iter()
                 .filter(|p| matches!(p[0], 0x1A..=0x1C)).collect();
             let expected = if gain == 0 { vec![] } else { vec![vec![0x1A, gain as u8]] };
@@ -1396,7 +1424,7 @@ fn replenish_adds_quantity_until_the_stack_is_full() {
     };
     run(&mut area, 61);
     assert_eq!(area.st.combat.arms[&0].weapon.as_ref().unwrap().stat(cstat::QUANTITY), 59);
-    assert_eq!(area.st.combat.direct, vec![(0, update_item_stats(WEAPON_GUID, true, cstat::QUANTITY, 59, 0))]);
+    assert_eq!(area.st.combat.direct, vec![(0, update_item_stats(area.st.rules.data_profile(), WEAPON_GUID, true, cstat::QUANTITY, 59, 0))]);
     assert_eq!(pending(&area), 61 + 0x7D);
     run(&mut area, 61 + 0x7D);
     run(&mut area, 61 + 2 * 0x7D);
@@ -1613,7 +1641,7 @@ fn quantity_updates(guid: u32, values: &[u32]) -> Vec<Vec<u8>> {
     values
         .iter()
         .map(|&q| {
-            let packet = update_item_stats(guid, true, cstat::QUANTITY, q, 0);
+            let packet = update_item_stats(DataProfile::D2r34Vanilla, guid, true, cstat::QUANTITY, q, 0);
             packet[..usize::from(packet[1])].to_vec()
         })
         .collect()
@@ -1877,7 +1905,7 @@ fn archer_throws_javelins_and_the_stack_replenishes() {
     }).collect();
     assert_eq!(fifth_modes, [pmode::THROW, pmode::NEUTRAL], "{log}");
     let mut want = quantity_updates(WEAPON_GUID, &[2, 1, 0, 1, 0]);
-    let broken = update_item_stats(WEAPON_GUID, true, cstat::DURABILITY, 0, 0);
+    let broken = update_item_stats(DataProfile::D2r34Vanilla, WEAPON_GUID, true, cstat::DURABILITY, 0, 0);
     want.insert(3, broken[..usize::from(broken[1])].to_vec());
     assert_eq!(quantities(&archer), want);
     assert_eq!(count(&observer, &cast_packet(skill::THROW as u16, 1)), 4, "{observer:02x?}");

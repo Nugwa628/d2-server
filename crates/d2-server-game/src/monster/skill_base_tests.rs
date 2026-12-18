@@ -864,8 +864,9 @@ fn left_hand_throw_reports_the_spent_stack_only_to_its_owner() {
     assert_eq!((items[0].stat(cstat::QUANTITY), items[1].stat(cstat::QUANTITY)), (12, 19));
     assert_eq!(items[1].stat(cstat::DURABILITY), max);
     flush_direct(&mut area.st, &mut game);
-    let quantity = update_item_stats(ids[1], true, cstat::QUANTITY, 19, 0);
-    let durability = update_item_stats(ids[1], true, cstat::DURABILITY, max as u32, 0);
+    let profile = area.st.rules.data_profile();
+    let quantity = update_item_stats(profile, ids[1], true, cstat::QUANTITY, 19, 0);
+    let durability = update_item_stats(profile, ids[1], true, cstat::DURABILITY, max as u32, 0);
     assert_eq!(game.clients[0].queue.chain().concat(), [quantity, durability].concat());
     assert!(game.clients[1].queue.chain().is_empty());
 }
@@ -890,7 +891,7 @@ fn left_hand_throw_spends_after_aim_validation_before_missile_creation() {
         if remaining == 20 {
             assert!(area.st.combat.direct.is_empty());
         } else {
-            assert_eq!(area.st.combat.direct, [(0, update_item_stats(ids[1], true, cstat::QUANTITY, 19, 0))]);
+            assert_eq!(area.st.combat.direct, [(0, update_item_stats(area.st.rules.data_profile(), ids[1], true, cstat::QUANTITY, 19, 0))]);
         }
     }
 }

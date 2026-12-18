@@ -78,7 +78,7 @@ impl Loot {
                 let book = &mut inventory.items[si];
                 let quantity = (super::stack::current(book, stat::QUANTITY) - 1).max(0);
                 book.set(stat::QUANTITY, quantity);
-                out.packets.push(super::stack::update_item_stats(scroll, true, stat::QUANTITY, quantity as u32, 0));
+                out.packets.push(super::stack::update_item_stats(tables.data_profile(), scroll, true, stat::QUANTITY, quantity as u32, 0));
                 return (false, false);
             }
             return (false, true);
@@ -111,7 +111,7 @@ impl Loot {
                 let book = &mut inventory.items[si];
                 book.set(stat::QUANTITY, book.stat(stat::QUANTITY).wrapping_sub(1));
                 let quantity = super::stack::current(book, stat::QUANTITY);
-                out.packets.push(super::stack::update_item_stats(scroll, true, stat::QUANTITY, quantity as u32, 0));
+                out.packets.push(super::stack::update_item_stats(tables.data_profile(), scroll, true, stat::QUANTITY, quantity as u32, 0));
                 self.lower_cast_skill(client, player_guid, si, out);
                 out.packets.push(use_done(scroll));
             }

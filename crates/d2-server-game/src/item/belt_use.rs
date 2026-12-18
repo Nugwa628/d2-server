@@ -465,7 +465,7 @@ impl Loot {
         }
         book.set(stat::QUANTITY, book.stat(stat::QUANTITY).wrapping_sub(1));
         let quantity = super::stack::current(book, stat::QUANTITY);
-        out.packets.push(super::stack::update_item_stats(guid, true, stat::QUANTITY, quantity as u32, 0));
+        out.packets.push(super::stack::update_item_stats(tables.data_profile(), guid, true, stat::QUANTITY, quantity as u32, 0));
         // Notify the client of the tome's use.
         let mut packet = vec![0x7C, UNIT_ITEM];
         packet.extend_from_slice(&guid.to_le_bytes());

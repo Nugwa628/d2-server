@@ -274,7 +274,8 @@ impl Ctx<'_> {
     /// The item stat update (0x3E, equipped) of `guid` to the owner's client.
     fn send_item_stat(&mut self, owner: UnitId, guid: u32, stat_id: u32, value: i32) {
         if let Some(client) = self.u(owner).client {
-            self.st.combat.direct.push((client, update_item_stats(guid, true, stat_id, value as u32, 0)));
+            let profile = self.st.rules.data_profile();
+            self.st.combat.direct.push((client, update_item_stats(profile, guid, true, stat_id, value as u32, 0)));
         }
     }
 

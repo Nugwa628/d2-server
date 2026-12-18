@@ -521,7 +521,7 @@ fn item_charge_arithmetic() {
             fails.push(format!("value {value:#x} want {value_w:#x}"));
         }
         let sent: Vec<Vec<u8>> = area.st.combat.direct.iter().map(|(_, p)| p.clone()).collect();
-        let packet = update_item_stats(wand, true, STAT_ITEM_CHARGED_SKILL, value_w as u32, CHARGE_LAYER as u16);
+        let packet = update_item_stats(area.st.rules.data_profile(), wand, true, STAT_ITEM_CHARGED_SKILL, value_w as u32, CHARGE_LAYER as u16);
         if sent != [packet] {
             fails.push(format!("value {value_w:#x}: sent {sent:02x?}"));
         }
@@ -770,7 +770,7 @@ fn charge_regen_tcp_cases() {
         [(5u32 << 8) | 1, 5 << 8]
             .into_iter()
             .filter(|&v| {
-                let d = update_item_stats(wand, true, STAT_ITEM_CHARGED_SKILL, v, CHARGE_LAYER as u16);
+                let d = update_item_stats(crate::DataProfile::D2r34Vanilla, wand, true, STAT_ITEM_CHARGED_SKILL, v, CHARGE_LAYER as u16);
                 stream.iter().filter(|p| p[..] == d[..usize::from(d[1])]).count() == 1
             })
             .collect()

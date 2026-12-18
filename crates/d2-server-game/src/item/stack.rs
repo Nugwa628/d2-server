@@ -7,6 +7,7 @@ use super::ground::Loot;
 use super::pickup::{Inventory, PAGE_INVENTORY, UNIT_PLAYER};
 use super::serialize::BitWriter;
 use super::tables::{ItemTables, item_type};
+use crate::DataProfile;
 use crate::path::CollisionMap;
 
 /// Indestructible item stat.
@@ -93,11 +94,18 @@ fn write_value_by_size(w: &mut BitWriter, value: u32) {
 }
 
 /// Item stat update 0x3E occupies 34 bytes. Byte 1 counts the used body bytes plus two.
-pub(crate) fn update_item_stats(guid: u32, equipped: bool, stat_id: u32, value: u32, layer: u16) -> Vec<u8> {
+pub(crate) fn update_item_stats(
+    profile: DataProfile,
+    guid: u32,
+    equipped: bool,
+    stat_id: u32,
+    value: u32,
+    layer: u16,
+) -> Vec<u8> {
     let mut w = BitWriter::default();
     write_value_by_size(&mut w, guid);
     w.write(u32::from(equipped), 1);
-    w.write(stat_id, 9);
+    w.write(stat_id, u32::from(profile.stat_id_bits()));
     write_value_by_size(&mut w, value);
     if layer < 0x100 {
         w.write(0, 1);
@@ -348,7 +356,7 @@ impl Loot {
         target.set(stat::QUANTITY, target.stat(stat::QUANTITY).wrapping_add(1));
         let (guid, quantity) = (target.guid, current(target, stat::QUANTITY));
         let book_item = target.clone();
-        inventory.direct.push(update_item_stats(guid, true, stat::QUANTITY, quantity as u32, 0));
+        inventory.direct.push(update_item_stats(tables.data_profile(), guid, true, stat::QUANTITY, quantity as u32, 0));
         inventory.update_book_skill_quantity(tables, player_guid, 1, &book_item);
         true
     }
@@ -368,9 +376,9 @@ impl Loot {
             let target = &mut inventory.items[book];
             target.set(stat::QUANTITY, max);
             let book_item = target.clone();
-            inventory.direct.push(update_item_stats(book_item.guid, true, stat::QUANTITY, max as u32, 0));
+            inventory.direct.push(update_item_stats(tables.data_profile(), book_item.guid, true, stat::QUANTITY, max as u32, 0));
             let left = dst - max + src;
-            inventory.direct.push(update_item_stats(source.guid, true, stat::QUANTITY, left as u32, 0));
+            inventory.direct.push(update_item_stats(tables.data_profile(), source.guid, true, stat::QUANTITY, left as u32, 0));
             inventory.update_book_skill_quantity(tables, player_guid, max - dst, &book_item);
             self.items[index].item.set(stat::QUANTITY, left);
             return true;
@@ -378,7 +386,7 @@ impl Loot {
         let target = &mut inventory.items[book];
         target.set(stat::QUANTITY, total);
         let book_item = target.clone();
-        inventory.direct.push(update_item_stats(book_item.guid, true, stat::QUANTITY, total as u32, 0));
+        inventory.direct.push(update_item_stats(tables.data_profile(), book_item.guid, true, stat::QUANTITY, total as u32, 0));
         inventory.update_book_skill_quantity(tables, player_guid, src, &book_item);
         let removed = self.take_from_ground(map, index);
         self.cancel_item_replenish(&removed);
@@ -415,13 +423,13 @@ impl Loot {
                         if src_dura < current(dst_item, stat::DURABILITY) {
                             dst_item.set(stat::DURABILITY, src_dura);
                             let guid = dst_item.guid;
-                            inventory.direct.push(update_item_stats(guid, true, stat::DURABILITY, src_dura as u32, 0));
+                            inventory.direct.push(update_item_stats(tables.data_profile(), guid, true, stat::DURABILITY, src_dura as u32, 0));
                         }
                     }
                     let dst_item = &mut inventory.items[dst_index];
                     dst_item.set(stat::QUANTITY, total);
                     let dst_item = dst_item.clone();
-                    inventory.direct.push(update_item_stats(dst_item.guid, true, stat::QUANTITY, total as u32, 0));
+                    inventory.direct.push(update_item_stats(tables.data_profile(), dst_item.guid, true, stat::QUANTITY, total as u32, 0));
                     if books {
                         inventory.update_book_skill_quantity(tables, player_guid, src, &dst_item);
                     }
@@ -433,7 +441,7 @@ impl Loot {
                 let dst_item = &mut inventory.items[dst_index];
                 dst_item.set(stat::QUANTITY, max);
                 let dst_item = dst_item.clone();
-                inventory.direct.push(update_item_stats(dst_item.guid, true, stat::QUANTITY, max as u32, 0));
+                inventory.direct.push(update_item_stats(tables.data_profile(), dst_item.guid, true, stat::QUANTITY, max as u32, 0));
                 if books {
                     inventory.update_book_skill_quantity(tables, player_guid, max - dst, &dst_item);
                 }
@@ -454,7 +462,7 @@ mod tests {
     fn update_item_stats_widths_follow_write_value_by_size() {
         // guid 5 (9 bits), equipped 1, stat 0x46 (9 bits), value 20 (9 bits), layer 0 (9 bits):
         // 37 bits = 5 bytes, byte 1 = 7.
-        let p = update_item_stats(5, true, 0x46, 20, 0);
+        let p = update_item_stats(DataProfile::D2r34Vanilla, 5, true, 0x46, 20, 0);
         assert_eq!(p.len(), 34);
         assert_eq!(p[0], 0x3E);
         assert_eq!(p[1], 7);
@@ -462,8 +470,36 @@ mod tests {
         assert_eq!(p[2], 5 << 1);
         assert_eq!(p[3] & 0x3, 0b10);
         // guid 0x1234 takes 1 + 1 + 16 bits.
-        let p = update_item_stats(0x1234, true, 0x46, 300, 0x100);
+        let p = update_item_stats(DataProfile::D2r34Vanilla, 0x1234, true, 0x46, 300, 0x100);
         assert_eq!(p[1], ((18 + 1 + 9 + 18 + 17) as usize).div_ceil(8) as u8 + 2);
+    }
+
+    #[test]
+    fn update_item_stats_round_trips_for_vanilla_and_extended_profiles() {
+        use d2_gs::item_commands::{ItemGuid, ItemStat, parse_item_stat_for_profile};
+
+        for (guid, stat_id, value, layer) in [
+            (5u32, stat::QUANTITY, 20u32, 0u16),
+            (0x1234, stat::DURABILITY, 300, 0),
+            (0x1234_5678, 538, 0x0102_0304, 0x0123),
+        ] {
+            let pkt = update_item_stats(DataProfile::D2r34Extended, guid, true, stat_id, value, layer);
+            assert_eq!(pkt.len(), 34);
+            assert_eq!(
+                parse_item_stat_for_profile(&pkt[..usize::from(pkt[1])], DataProfile::D2r34Extended),
+                Some(ItemStat { item: ItemGuid(guid), stat: stat_id as u16, value, layer }),
+                "extended stat {stat_id}"
+            );
+        }
+        for (guid, stat_id, value, layer) in [(5u32, stat::QUANTITY, 20u32, 0u16), (0x1234, stat::DURABILITY, 300, 0x100)] {
+            let pkt = update_item_stats(DataProfile::D2r34Vanilla, guid, true, stat_id, value, layer);
+            assert_eq!(pkt.len(), 34);
+            assert_eq!(
+                parse_item_stat_for_profile(&pkt[..usize::from(pkt[1])], DataProfile::D2r34Vanilla),
+                Some(ItemStat { item: ItemGuid(guid), stat: stat_id as u16, value, layer }),
+                "vanilla stat {stat_id}"
+            );
+        }
     }
 
     #[test]

@@ -155,6 +155,7 @@ impl EgressFrames {
         };
         let frame_no = self.game.frame as i32;
         let state = client.connection_state;
+        let profile = client.data_profile;
         let Client {
             queue,
             room_ticker,
@@ -163,7 +164,7 @@ impl EgressFrames {
             ..
         } = client;
         let mut status = |queue: &mut PacketQueue| {
-            vitals::send_player_vital_stats(room_ticker, basics, unit.as_ref(), frame_no, queue);
+            vitals::send_player_vital_stats(profile, room_ticker, basics, unit.as_ref(), frame_no, queue);
         };
         let mut failure = None;
         let mut send = |bytes: &[u8]| {
@@ -207,6 +208,7 @@ impl EgressFrames {
 /// Force an initial vitals update before placement so the cached position and velocity start at
 /// zero.
 pub(crate) fn prime(client: &mut Client) {
+    let profile = client.data_profile;
     let Client {
         basics,
         unit,
@@ -218,7 +220,7 @@ pub(crate) fn prime(client: &mut Client) {
             position: (0, 0),
             ..*unit
         };
-        vitals::life_mana_stamina_location_update(Some(basics), &unplaced, 0, true, queue);
+        vitals::life_mana_stamina_location_update(profile, Some(basics), &unplaced, 0, true, queue);
     }
 }
 

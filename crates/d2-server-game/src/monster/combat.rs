@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use d2_gs::{d2gs_messages::s2c, skill_casts::CastPacket};
 
 use crate::egress::frame::{Game, PlayerParts};
-use crate::egress::writers::BitBuffer;
+use crate::egress::writers::{BitBuffer, DataProfile};
 use crate::unit_timers::TimerFamily;
 
 use crate::monster::ai::{STATE_STUNNED, UNIT_MONSTER, UNIT_PLAYER, UnitId, mode};
@@ -1934,11 +1934,18 @@ fn write_value_by_size(bits: &mut BitBuffer, value: u32) {
 
 /// Item update 0x3E always sends 34 bytes. Byte 1 counts used bytes plus two. Pad the remaining bit
 /// buffer with zeros.
-pub(crate) fn update_item_stats(guid: u32, equipped: bool, stat: u32, value: u32, layer: u32) -> Vec<u8> {
+pub(crate) fn update_item_stats(
+    profile: DataProfile,
+    guid: u32,
+    equipped: bool,
+    stat: u32,
+    value: u32,
+    layer: u32,
+) -> Vec<u8> {
     let mut bits = BitBuffer::new(0x20);
     write_value_by_size(&mut bits, guid);
     bits.write(u32::from(equipped), 1);
-    bits.write(stat, 9);
+    bits.write(stat, usize::from(profile.stat_id_bits()));
     write_value_by_size(&mut bits, value);
     if layer < 0x100 {
         bits.write(0, 1);
@@ -3116,9 +3123,10 @@ impl Ctx<'_> {
             self.mirror_item_stat(player, guid, cstat::DURABILITY, max_durability);
         }
         if let Some(client) = client {
-            self.st.combat.direct.push((client, update_item_stats(guid, true, cstat::QUANTITY, new as u32, 0)));
+            let profile = self.st.rules.data_profile();
+            self.st.combat.direct.push((client, update_item_stats(profile, guid, true, cstat::QUANTITY, new as u32, 0)));
             if durability != max_durability {
-                self.st.combat.direct.push((client, update_item_stats(guid, true, cstat::DURABILITY, max_durability as u32, 0)));
+                self.st.combat.direct.push((client, update_item_stats(profile, guid, true, cstat::DURABILITY, max_durability as u32, 0)));
             }
         }
         if new == 0 {
@@ -3171,7 +3179,8 @@ impl Ctx<'_> {
         self.mirror_item_stat(player, guid, cstat::QUANTITY, new);
         let client = self.st.units[player as usize].client;
         if let Some(client) = client {
-            self.st.combat.direct.push((client, update_item_stats(guid, true, cstat::QUANTITY, new as u32, 0)));
+            let profile = self.st.rules.data_profile();
+            self.st.combat.direct.push((client, update_item_stats(profile, guid, true, cstat::QUANTITY, new as u32, 0)));
         }
         self.st.combat.events.push(MissileEvent::Replenish { frame, item: guid, quantity: new });
         let delay = (0x9C4 / rate + 1).max(0x7D);

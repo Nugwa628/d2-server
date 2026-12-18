@@ -1631,7 +1631,7 @@ fn consume_key(loot: &mut crate::item::ground::Loot, client: usize, player_guid:
     let key = &mut inventory.items[index];
     if stack::current(key, stat::QUANTITY) - 1 > 0 {
         key.set(stat::QUANTITY, key.stat(stat::QUANTITY).wrapping_sub(1));
-        packets.push(stack::update_item_stats(key.guid, true, stat::QUANTITY, stack::current(key, stat::QUANTITY) as u32, 0));
+        packets.push(stack::update_item_stats(tables.data_profile(), key.guid, true, stat::QUANTITY, stack::current(key, stat::QUANTITY) as u32, 0));
         return true;
     }
     // The last key leaves storage with its previous page, even if it was
@@ -4723,9 +4723,10 @@ impl LiveWorld {
         let frame_no = self.game.frame as i32;
         let client = &mut self.game.clients[index];
         let state = client.connection_state;
+        let profile = client.data_profile;
         let Client { queue, room_ticker, basics, unit, .. } = client;
         let mut status = |queue: &mut PacketQueue| {
-            vitals::send_player_vital_stats(room_ticker, basics, unit.as_ref(), frame_no, queue);
+            vitals::send_player_vital_stats(profile, room_ticker, basics, unit.as_ref(), frame_no, queue);
         };
         flush::flush_client_with_save(
             queue, game_type, send_status_updates, state, &mut status, send, transfer,

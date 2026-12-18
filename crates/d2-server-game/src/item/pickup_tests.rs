@@ -109,10 +109,11 @@ fn installed_scrolls_and_quivers_stack_on_pickup() {
     assert_eq!(loot.interact(&mut map, 0, &p, 4, scroll, false, &open), Status::Ok);
     assert!(loot.find(scroll).is_none());
     assert!(loot.deleted.iter().any(|d| d.2 == scroll));
+    let profile = loot.data.tables.data_profile();
     let inventory = loot.inventory(0);
     assert_eq!(inventory.items.len(), 1, "the scroll is not carried on its own");
     assert_eq!(inventory.items[0].stat(stat::QUANTITY), 6);
-    assert!(inventory.direct.contains(&stack::update_item_stats(tome, true, stat::QUANTITY, 6, 0)), "{:02x?}", inventory.direct);
+    assert!(inventory.direct.contains(&stack::update_item_stats(profile, tome, true, stat::QUANTITY, 6, 0)), "{:02x?}", inventory.direct);
     loot.end_frame();
     loot.inventory(0).direct.clear();
 
@@ -129,7 +130,7 @@ fn installed_scrolls_and_quivers_stack_on_pickup() {
     assert!(inventory.items.iter().all(|i| i.guid != other), "the full merge frees the source");
     let merged = inventory.items.iter().find(|i| i.guid == quiver).unwrap();
     assert_eq!(merged.stat(stat::QUANTITY), 190);
-    assert!(inventory.direct.contains(&stack::update_item_stats(quiver, true, stat::QUANTITY, 190, 0)), "{:02x?}", inventory.direct);
+    assert!(inventory.direct.contains(&stack::update_item_stats(profile, quiver, true, stat::QUANTITY, 190, 0)), "{:02x?}", inventory.direct);
 }
 
 /// With empty hands the short sword equips in the right arm (0x9D action 6, player owner).
@@ -652,7 +653,7 @@ fn installed_tome_of_town_portal_spends_a_charge_per_cast() {
         out.packets,
         vec![
             item_cast.clone(),
-            stack::update_item_stats(tome, true, stat::QUANTITY, 1, 0),
+            stack::update_item_stats(loot.data.tables.data_profile(), tome, true, stat::QUANTITY, 1, 0),
             item_cast.clone(),
             stack::update_item_skill(0, PLAYER, skill, 1),
         ]
@@ -823,6 +824,7 @@ fn installed_ground_scroll_auto_belts_into_matching_column_and_updates_skill() {
     assert_eq!(loot3.interact(&mut map3, 0, &p, 4, tp_tome, false, &open), Status::Ok);
     assert!(loot3.inventory(0).belt_cell(4).is_none());
     assert_eq!(loot3.inventory(0).items.iter().find(|i| i.guid == tome).unwrap().stat(stat::QUANTITY), 4);
-    assert!(loot3.inventory(0).direct.contains(&stack::update_item_stats(tome, true, stat::QUANTITY, 4, 0)));
+    let profile = loot3.data.tables.data_profile();
+    assert!(loot3.inventory(0).direct.contains(&stack::update_item_stats(profile, tome, true, stat::QUANTITY, 4, 0)));
     assert!(loot.unported.is_empty() && loot2.unported.is_empty() && loot3.unported.is_empty());
 }

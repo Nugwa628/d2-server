@@ -94,7 +94,7 @@ fn replenish_item_stat(
         let mut max_durability = None;
         if let Some(direct) = direct {
             // Send the updated item stat (0x3E).
-            direct.push(update_item_stats(item.guid, true, value_stat, new as u32, 0));
+            direct.push(update_item_stats(tables.data_profile(), item.guid, true, value_stat, new as u32, 0));
             if new >= 1 && item.flags & FLAG_BROKEN != 0 {
                 // Restore the broken item.
                 item.flags |= FLAG_RESTORED;
@@ -103,7 +103,7 @@ fn replenish_item_stat(
                 let max_dur = super::affix::max_durability(tables, item);
                 if max_dur > 0 {
                     item.set(stat::DURABILITY, max_dur);
-                    direct.push(update_item_stats(item.guid, true, stat::DURABILITY, max_dur as u32, 0));
+                    direct.push(update_item_stats(tables.data_profile(), item.guid, true, stat::DURABILITY, max_dur as u32, 0));
                     max_durability = Some(max_dur);
                 }
             }

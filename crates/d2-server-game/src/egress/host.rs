@@ -176,6 +176,7 @@ fn flush_one(
         .map(|placed| nearby_players(game, index, placed));
     let client = &mut game.clients[index];
     let state = client.connection_state;
+    let profile = client.data_profile;
     let Client {
         queue,
         room_ticker,
@@ -195,7 +196,7 @@ fn flush_one(
             }
         }
         let before = *room_ticker;
-        vitals::send_player_vital_stats(room_ticker, basics, unit.as_ref(), frame_no as i32, queue);
+        vitals::send_player_vital_stats(profile, room_ticker, basics, unit.as_ref(), frame_no as i32, queue);
         evaluated = before != 0 && *room_ticker == 0;
     };
     let mut send_halt = None;
@@ -294,13 +295,14 @@ pub fn serve_frame_host(listener: &TcpListener, config: &FrameHost) -> io::Resul
         expect_command(&mut connection.reader, &mut connection.input, 0x68)?;
         let fixture = &config.clients[index];
         let Client {
+            data_profile,
             basics,
             unit,
             queue,
             ..
         } = &mut game.clients[index];
         if let Some(unit) = fixture.prime.as_ref().or(unit.as_ref()) {
-            vitals::life_mana_stamina_location_update(Some(basics), unit, 0, true, queue);
+            vitals::life_mana_stamina_location_update(*data_profile, Some(basics), unit, 0, true, queue);
         }
         flush_one(&mut game, index, &mut connection.socket, codebook, None, &mut report)?;
         connections.push(connection);

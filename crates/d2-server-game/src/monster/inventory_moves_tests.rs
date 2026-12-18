@@ -255,7 +255,7 @@ fn amazon_reloads_reequips_and_leaves_her_items_in_the_body() {
     // Each throw consumes one javelin. Track quantity separately from durability updates (stat 72).
     let durability = |p: &Vec<u8>| {
         [first, second].iter().any(|&g| (0..=255u32).any(|v| {
-            let d = update_item_stats(g, true, cstat::DURABILITY, v, 0);
+            let d = update_item_stats(crate::DataProfile::D2r34Vanilla, g, true, cstat::DURABILITY, v, 0);
             p[..] == d[..usize::from(d[1])]
         }))
     };

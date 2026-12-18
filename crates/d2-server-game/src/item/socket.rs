@@ -119,7 +119,7 @@ fn roll_runeword_with(tables: &ItemTables, container: &mut Item, mut observe: im
 
 /// Refill depleted charged skills from the packed maximum above the low byte. Queue 0x3E for each
 /// updated entry.
-pub(crate) fn recharge_item(item: &mut Item, direct: &mut Vec<Vec<u8>>) {
+pub(crate) fn recharge_item(profile: crate::DataProfile, item: &mut Item, direct: &mut Vec<Vec<u8>>) {
     let guid = item.guid;
     for list in &mut item.mods {
         for &mut (key, ref mut value) in &mut list.stats {
@@ -131,7 +131,7 @@ pub(crate) fn recharge_item(item: &mut Item, direct: &mut Vec<Vec<u8>>) {
             if current < max {
                 let recharged = (max & 0xFF) | (max << 8);
                 *value = recharged;
-                direct.push(update_item_stats(guid, true, STAT_CHARGED_SKILL, recharged as u32, (key & 0xFFFF) as u16));
+                direct.push(update_item_stats(profile, guid, true, STAT_CHARGED_SKILL, recharged as u32, (key & 0xFFFF) as u16));
             }
         }
     }
@@ -253,7 +253,7 @@ impl Loot {
             if roll_runeword(tables, container) {
                 replenish_container = Some(container.clone());
                 if recharge {
-                    recharge_item(container, &mut direct);
+                    recharge_item(tables.data_profile(), container, &mut direct);
                 }
             }
         } else if !apply_runeword {

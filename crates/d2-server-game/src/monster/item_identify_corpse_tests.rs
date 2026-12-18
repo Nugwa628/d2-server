@@ -203,7 +203,7 @@ fn identify_scroll_and_tome_on_carried_items() {
     let used = take_queued(&mut game);
     assert_ne!(item(&area, axe).unwrap().flags & flag::IDENTIFIED, 0);
     assert_eq!(crate::item::stack::current(item(&area, tome).unwrap(), QUANTITY), 4);
-    let charge = crate::item::stack::update_item_stats(tome, true, QUANTITY, 4, 0);
+    let charge = crate::item::stack::update_item_stats(area.st.rules.data_profile(), tome, true, QUANTITY, 4, 0);
     let at = |p: &Vec<u8>| used.iter().position(|q| q == p);
     let (charge_at, done_at) = (at(&charge), at(&use_done(tome)));
     assert!(charge_at.is_some() && done_at.is_some() && charge_at < done_at, "{used:02x?}");

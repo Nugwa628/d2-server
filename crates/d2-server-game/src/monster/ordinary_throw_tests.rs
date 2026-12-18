@@ -81,7 +81,7 @@ fn launch(area: &mut Area, game: &Game, target: Target, skill_id: i32, stack: u3
     };
     assert_eq!((*quantity, *actual), (remaining, aim));
     assert_eq!(combat.flights[guid].skill, skill_id);
-    let spent = update_item_stats(stack, true, cstat::QUANTITY, remaining as u32, 0);
+    let spent = update_item_stats(area.st.rules.data_profile(), stack, true, cstat::QUANTITY, remaining as u32, 0);
     assert_eq!(combat.direct.first(), Some(&(0, spent)));
     assert!(combat.direct.iter().all(|(client, _)| *client == 0));
     *guid

@@ -277,7 +277,7 @@ fn druid_shapeshift_rescales_life_and_sends_vitals() {
             assert_eq!((vitals.max_life, vitals.hitpoints), (max, life));
             client.room_ticker = 1;
             crate::egress::vitals::send_player_vital_stats(
-                &mut client.room_ticker, &mut client.basics, Some(vitals), game.frame as i32, &mut client.queue,
+                client.data_profile, &mut client.room_ticker, &mut client.basics, Some(vitals), game.frame as i32, &mut client.queue,
             );
             assert_eq!((client.room_ticker, client.basics.health), (0, (life >> 8) as u16));
             let node = client.queue.pop_dispatch().unwrap();
@@ -321,7 +321,7 @@ fn druid_shapeshift_rescales_stamina_and_sends_vitals() {
         assert_eq!((vitals.max_stamina, vitals.stamina), (maximum, remaining));
         client.room_ticker = 20;
         crate::egress::vitals::send_player_vital_stats(
-            &mut client.room_ticker, &mut client.basics, Some(vitals), game.frame as i32, &mut client.queue,
+            client.data_profile, &mut client.room_ticker, &mut client.basics, Some(vitals), game.frame as i32, &mut client.queue,
         );
         assert_eq!(client.basics.stamina, (remaining >> 8) as u16);
         let sent = client.queue.pop_dispatch().map(|node| {

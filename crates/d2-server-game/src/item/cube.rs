@@ -682,13 +682,13 @@ pub(crate) fn process_item_flags(tables: &ItemTables, item: &mut Item) -> Option
     let max = affix::max_durability(tables, item);
     if max > 0 {
         item.set(stat::DURABILITY, max);
-        return Some(update_item_stats(item.guid, true, stat::DURABILITY, max as u32, 0));
+        return Some(update_item_stats(tables.data_profile(), item.guid, true, stat::DURABILITY, max as u32, 0));
     }
     None
 }
 
 /// Refill depleted skill charges and return the owner's 0x3E updates.
-pub(crate) fn recharge_item(item: &mut Item) -> Vec<Vec<u8>> {
+pub(crate) fn recharge_item(profile: crate::DataProfile, item: &mut Item) -> Vec<Vec<u8>> {
     let mut packets = Vec::new();
     for (layer, value) in charged_skill_stats(item) {
         let max_charges = value >> 8;
@@ -696,7 +696,7 @@ pub(crate) fn recharge_item(item: &mut Item) -> Vec<Vec<u8>> {
         if cur_charges < max_charges {
             let _ = set_charged_skill_charges(item, layer, max_charges);
             let packed = ((max_charges as u32) << 8).wrapping_add((max_charges as u32) & 0xFF);
-            packets.push(update_item_stats(item.guid, true, STAT_ITEM_CHARGED_SKILL, packed, layer));
+            packets.push(update_item_stats(profile, item.guid, true, STAT_ITEM_CHARGED_SKILL, packed, layer));
         }
     }
     packets
@@ -1011,7 +1011,7 @@ impl Loot {
             }
             if out.flags & output_flag::RCH != 0 {
                 steps.push(CubeStep::Recharge { unit });
-                rep_packets.extend(recharge_item(item));
+                rep_packets.extend(recharge_item(tables.data_profile(), item));
             }
             if !rep_packets.is_empty() || rep_refresh {
                 let inventory = self.inventory(client);

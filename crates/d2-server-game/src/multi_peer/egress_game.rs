@@ -307,6 +307,7 @@ impl EgressGame {
         let frame_no = self.game.frame as i32;
         let client = &mut self.game.clients[index];
         let state = client.connection_state;
+        let profile = client.data_profile;
         let Client {
             queue,
             room_ticker,
@@ -315,7 +316,7 @@ impl EgressGame {
             ..
         } = client;
         let mut status = |queue: &mut PacketQueue| {
-            vitals::send_player_vital_stats(room_ticker, basics, unit.as_ref(), frame_no, queue);
+            vitals::send_player_vital_stats(profile, room_ticker, basics, unit.as_ref(), frame_no, queue);
         };
         flush::flush_client_with_receipts(
             queue,

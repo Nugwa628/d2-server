@@ -65,7 +65,7 @@ fn learned_and_item_pierce_hit_two_targets_on_consecutive_game_frames() {
     let arrow = &area.st.combat.flights[&guid];
     assert_eq!((arrow.remaining, arrow.stat(cstat::PIERCE_IDX)), (40, 1));
     assert!(arrow.saved.is_empty());
-    let update = update_item_stats(quiver, true, cstat::QUANTITY, 19, 0);
+    let update = update_item_stats(area.st.rules.data_profile(), quiver, true, cstat::QUANTITY, 19, 0);
     assert_eq!(quantity(&area), 19);
     assert_eq!(game.clients[0].queue.chain().concat(), update);
 

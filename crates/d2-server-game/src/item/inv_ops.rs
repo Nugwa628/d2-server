@@ -147,7 +147,7 @@ impl Loot {
         target.set(stat::QUANTITY, target.stat(stat::QUANTITY).wrapping_add(1));
         let qty = current(target, stat::QUANTITY);
         let book_clone = target.clone();
-        inv.direct.push(update_item_stats(book_guid, true, stat::QUANTITY, qty as u32, 0));
+        inv.direct.push(update_item_stats(tables.data_profile(), book_guid, true, stat::QUANTITY, qty as u32, 0));
         inv.update_book_skill_quantity(tables, player_guid, 1, &book_clone);
         Status::Ok
     }
@@ -301,12 +301,12 @@ impl Loot {
             dst.set(stat::QUANTITY, max);
             dst.flags |= flag::IGNORE;
             let dst_clone = dst.clone();
-            inv.direct.push(update_item_stats(dst_guid, true, stat::QUANTITY, max as u32, 0));
+            inv.direct.push(update_item_stats(tables.data_profile(), dst_guid, true, stat::QUANTITY, max as u32, 0));
 
             let left = dst_qty.wrapping_sub(max).wrapping_add(src_qty);
             let src = &mut inv.items[src_idx];
             src.set(stat::QUANTITY, left);
-            inv.direct.push(update_item_stats(src_guid, true, stat::QUANTITY, left as u32, 0));
+            inv.direct.push(update_item_stats(tables.data_profile(), src_guid, true, stat::QUANTITY, left as u32, 0));
 
             if both_books {
                 inv.update_book_skill_quantity(tables, player_guid, max.wrapping_sub(dst_qty), &dst_clone);
@@ -322,12 +322,12 @@ impl Loot {
             };
             if let Some(src_dura) = transfer_dura {
                 inv.items[dst_idx].set(stat::DURABILITY, src_dura);
-                inv.direct.push(update_item_stats(dst_guid, true, stat::DURABILITY, src_dura as u32, 0));
+                inv.direct.push(update_item_stats(tables.data_profile(), dst_guid, true, stat::DURABILITY, src_dura as u32, 0));
             }
             let dst = &mut inv.items[dst_idx];
             dst.set(stat::QUANTITY, combined);
             let dst_clone = dst.clone();
-            inv.direct.push(update_item_stats(dst_guid, true, stat::QUANTITY, combined as u32, 0));
+            inv.direct.push(update_item_stats(tables.data_profile(), dst_guid, true, stat::QUANTITY, combined as u32, 0));
             if both_books {
                 inv.update_book_skill_quantity(tables, player_guid, src_qty, &dst_clone);
             }

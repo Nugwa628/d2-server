@@ -1009,7 +1009,7 @@ impl LiveWorld {
                 let Some(target) = loot.inventory(index).items.iter_mut().find(|i| i.guid == stack) else { return };
                 target.set(stat::QUANTITY, target.stat(stat::QUANTITY).wrapping_add(count));
                 let current = crate::item::stack::current(target, stat::QUANTITY);
-                let packet = crate::item::stack::update_item_stats(stack, true, stat::QUANTITY, current as u32, 0);
+                let packet = crate::item::stack::update_item_stats(t.data_profile(), stack, true, stat::QUANTITY, current as u32, 0);
                 if let Some(unit) = self.player_unit_id(index) {
                     crate::monster::live::combat::item_bridge::sync_arms(&mut self.area.st, unit);
                 }
@@ -1091,7 +1091,7 @@ impl LiveWorld {
         item.set(stat::QUANTITY, item.stat(stat::QUANTITY).wrapping_add(amount));
         let current = crate::item::stack::current(item, stat::QUANTITY);
         let snapshot = item.clone();
-        let mut packets = vec![crate::item::stack::update_item_stats(book, true, stat::QUANTITY, current as u32, 0)];
+        let mut packets = vec![crate::item::stack::update_item_stats(t.data_profile(), book, true, stat::QUANTITY, current as u32, 0)];
         let queued = inventory.direct.len();
         inventory.update_book_skill_quantity(t, player, amount, &snapshot);
         packets.extend(inventory.direct.split_off(queued));
@@ -1709,7 +1709,7 @@ impl LiveWorld {
                         target.set(stat::DURABILITY, durability);
                     }
                 }
-                let packet = crate::item::stack::update_item_stats(item_guid, true, stat::DURABILITY, durability as u32, 0);
+                let packet = crate::item::stack::update_item_stats(t.data_profile(), item_guid, true, stat::DURABILITY, durability as u32, 0);
                 self.npc_reply(index, &packet);
                 return self.npc_transaction(index, result::REPAIRED, -1, REPAIR_TRADE_TYPE);
             }
@@ -1735,7 +1735,7 @@ impl LiveWorld {
         }
         let mut durability = None;
         for (id, value, layer) in repaired.sent {
-            let packet = crate::item::stack::update_item_stats(guid, true, id, value as u32, layer as u16);
+            let packet = crate::item::stack::update_item_stats(t.data_profile(), guid, true, id, value as u32, layer as u16);
             if repaired.restored && id == stat::DURABILITY {
                 durability = Some(packet);
             } else {

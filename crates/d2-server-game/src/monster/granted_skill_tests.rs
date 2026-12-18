@@ -755,7 +755,7 @@ fn enigma_equipment_moves_rescale_wounded_life_in_owner_vitals() {
         let client = &mut game.clients[0];
         client.room_ticker = ticker;
         crate::egress::vitals::send_player_vital_stats(
-            &mut client.room_ticker, &mut client.basics, client.unit.as_ref(), game.frame as i32, &mut client.queue,
+            client.data_profile, &mut client.room_ticker, &mut client.basics, client.unit.as_ref(), game.frame as i32, &mut client.queue,
         );
         amazon_summons::take_packets(game, 0)
             .iter()

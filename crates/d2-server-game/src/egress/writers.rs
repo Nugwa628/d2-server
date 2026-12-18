@@ -3,7 +3,7 @@
 
 use d2_gs::d2gs_send as send;
 pub use d2_gs::d2gs_send::{
-    byte_int, corpse_assign, experience, gold, health_update, npc_wants_interact, player_flags, player_join,
+    byte_int, corpse_assign, experience, health_update, npc_wants_interact, player_flags, player_join,
     player_party, player_relationship, remove_client, roster_update, score_update, state_command, vitals_big,
     vitals_medium, vitals_small, ChatStart, EventMessage, PlayerJoin, STAT_GOLD,
 };
@@ -16,6 +16,11 @@ impl From<send::Halt> for Halt {
     fn from(halt: send::Halt) -> Self {
         Halt(halt.0)
     }
+}
+
+/// Gold update: 0x19 for a small gain, else 0x1D through 0x1F with the profile's stat ID width.
+pub fn gold(profile: DataProfile, new_value: u32, current_value: u32) -> Vec<u8> {
+    send::gold_for_profile(profile, new_value, current_value)
 }
 
 /// Attribute packets 0x1D through 0x1F: a one-byte stat ID below 0xFF, or 16 bits under the extended profile.

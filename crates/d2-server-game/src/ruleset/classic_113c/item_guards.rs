@@ -79,8 +79,8 @@ mod tests {
     fn durability_update_carries_the_server_value_in_its_wire_width() {
         for (before, after, wide) in [(255_i32, 254_i32, false), (300, 299, true), (65_535, 65_534, true)] {
             let packets = [
-                update_item_stats(0x2A, true, STAT_DURABILITY, after as u32, 0),
-                stack_update_item_stats(0x2A, true, STAT_DURABILITY, after as u32, 0),
+                update_item_stats(crate::DataProfile::D2r34Vanilla, 0x2A, true, STAT_DURABILITY, after as u32, 0),
+                stack_update_item_stats(crate::DataProfile::D2r34Vanilla, 0x2A, true, STAT_DURABILITY, after as u32, 0),
             ];
             for packet in packets {
                 assert_eq!((packet.len(), packet[0]), (34, 0x3E), "{before} -> {after}");

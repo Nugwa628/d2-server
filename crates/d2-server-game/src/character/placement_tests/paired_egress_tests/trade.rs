@@ -160,8 +160,8 @@ fn prepared_pair_gold_trade_over_tcp() {
         }
         first.drain(host);
         second.drain(host);
-        assert_eq!(first.gold, [writers::gold(GOLD[0] - OFFER, GOLD[0])]);
-        assert_eq!(second.gold, [writers::gold(OFFER, 0)]);
+        assert_eq!(first.gold, [writers::gold(writers::DataProfile::D2r34Vanilla, GOLD[0] - OFFER, GOLD[0])]);
+        assert_eq!(second.gold, [writers::gold(writers::DataProfile::D2r34Vanilla, OFFER, 0)]);
 
         // Within 5000 ms of the partner's accept tick: the 0x5A type 9 refusal, named.
         host.submit(&mut first.peer, interact(1));

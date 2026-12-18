@@ -895,23 +895,23 @@ fn state_stat_lists_follow_the_profiles_id_width_and_terminator() {
 #[test]
 fn gold_and_experience_writers_pick_delta_or_absolute_forms() {
     assert_eq!(
-        writers::gold(0x0f1b30, 0),
+        writers::gold(DataProfile::D2r34Vanilla, 0x0f1b30, 0),
         hex("1f0e301b0f00"),
         "record 128"
     );
-    assert_eq!(writers::gold(10, 9), hex("1901"));
-    assert_eq!(writers::gold(0x10E, 0x10), hex("19fe"));
+    assert_eq!(writers::gold(DataProfile::D2r34Vanilla, 10, 9), hex("1901"));
+    assert_eq!(writers::gold(DataProfile::D2r34Vanilla, 0x10E, 0x10), hex("19fe"));
     assert_eq!(
-        writers::gold(0x10F, 0x10),
+        writers::gold(DataProfile::D2r34Vanilla, 0x10F, 0x10),
         hex("1e0e0f01"),
         "delta 0xFF uses the absolute value"
     );
     assert_eq!(
-        writers::gold(5, 10),
+        writers::gold(DataProfile::D2r34Vanilla, 5, 10),
         hex("1d0e05"),
         "a decrease uses the absolute value"
     );
-    assert_eq!(writers::gold(0xFFFF, 0), hex("1f0effff0000"));
+    assert_eq!(writers::gold(DataProfile::D2r34Vanilla, 0xFFFF, 0), hex("1f0effff0000"));
     assert_eq!(
         writers::experience(0xe4bf4009, 0),
         hex("1c0940bfe4"),
@@ -997,6 +997,7 @@ fn primed(unit: &PlayerVitals) -> PlayerBasics {
     let mut basics = PlayerBasics::default();
     let mut queue = PacketQueue::new();
     assert!(vitals::life_mana_stamina_location_update(
+        DataProfile::D2r34Vanilla,
         Some(&mut basics),
         unit,
         0,
@@ -1013,6 +1014,7 @@ fn forced_evaluation_without_changes_counts_skips_and_returns_one() {
     let mut queue = PacketQueue::new();
     for skip in 1..=4 {
         assert!(vitals::life_mana_stamina_location_update(
+            DataProfile::D2r34Vanilla,
             Some(&mut basics),
             &unit,
             0,
@@ -1031,6 +1033,7 @@ fn unforced_evaluation_needs_a_ten_percent_life_change() {
     let mut queue = PacketQueue::new();
     unit.hitpoints += 0x9a << 8; // 154 / 1536 = 10.0 % -> integer 10
     assert!(!vitals::life_mana_stamina_location_update(
+        DataProfile::D2r34Vanilla,
         Some(&mut basics),
         &PlayerVitals {
             hitpoints: unit.hitpoints - (1 << 8),
@@ -1041,6 +1044,7 @@ fn unforced_evaluation_needs_a_ten_percent_life_change() {
         &mut queue
     ));
     assert!(vitals::life_mana_stamina_location_update(
+        DataProfile::D2r34Vanilla,
         Some(&mut basics),
         &unit,
         0,
@@ -1053,12 +1057,13 @@ fn unforced_evaluation_needs_a_ten_percent_life_change() {
     let mut dead = sorceress();
     dead.hitpoints = 0x80;
     assert!(
-        !vitals::life_mana_stamina_location_update(Some(&mut basics), &dead, 0, false, &mut queue),
+        !vitals::life_mana_stamina_location_update(DataProfile::D2r34Vanilla, Some(&mut basics), &dead, 0, false, &mut queue),
         "life 0 with cached life"
     );
     let mut zero_max = sorceress();
     zero_max.max_life = 0xff;
     assert!(!vitals::life_mana_stamina_location_update(
+        DataProfile::D2r34Vanilla,
         Some(&mut basics),
         &zero_max,
         0,
@@ -1066,7 +1071,12 @@ fn unforced_evaluation_needs_a_ten_percent_life_change() {
         &mut queue
     ));
     assert!(!vitals::life_mana_stamina_location_update(
-        None, &unit, 0, true, &mut queue
+        DataProfile::D2r34Vanilla,
+        None,
+        &unit,
+        0,
+        true,
+        &mut queue
     ));
 }
 
@@ -1082,7 +1092,7 @@ fn packet_choice_follows_regen_then_life_mana_then_stamina_then_movement() {
     });
     let mut basics = primed(&unit);
     let mut queue = PacketQueue::new();
-    vitals::life_mana_stamina_location_update(Some(&mut basics), &pot, 50, true, &mut queue);
+    vitals::life_mana_stamina_location_update(DataProfile::D2r34Vanilla, Some(&mut basics), &pot, 50, true, &mut queue);
     let packet = queue.chain().remove(0);
     let fields = read_bits(&packet, &BIG);
     assert_eq!(fields[0], 0x18);
@@ -1096,7 +1106,7 @@ fn packet_choice_follows_regen_then_life_mana_then_stamina_then_movement() {
     tired.stamina -= 3 << 8;
     let mut basics = primed(&unit);
     let mut queue = PacketQueue::new();
-    vitals::life_mana_stamina_location_update(Some(&mut basics), &tired, 0, true, &mut queue);
+    vitals::life_mana_stamina_location_update(DataProfile::D2r34Vanilla, Some(&mut basics), &tired, 0, true, &mut queue);
     assert_eq!(
         read_bits(&queue.chain()[0], &SMALL),
         vec![0x96, 0x230 - 3, 0x12ff, 0x1615, 0xff, 0x15]
@@ -1105,16 +1115,16 @@ fn packet_choice_follows_regen_then_life_mana_then_stamina_then_movement() {
     let mut basics = primed(&unit);
     let mut queue = PacketQueue::new();
     for _ in 0..4 {
-        vitals::life_mana_stamina_location_update(Some(&mut basics), &unit, 0, true, &mut queue);
+        vitals::life_mana_stamina_location_update(DataProfile::D2r34Vanilla, Some(&mut basics), &unit, 0, true, &mut queue);
     }
     let mut near = unit;
     near.position.0 += 1;
-    vitals::life_mana_stamina_location_update(Some(&mut basics), &near, 0, true, &mut queue);
+    vitals::life_mana_stamina_location_update(DataProfile::D2r34Vanilla, Some(&mut basics), &near, 0, true, &mut queue);
     assert!(queue.chain().is_empty());
     assert_eq!(basics.skip_tick, 5);
     let mut moved = unit;
     moved.position.1 += 2;
-    vitals::life_mana_stamina_location_update(Some(&mut basics), &moved, 0, true, &mut queue);
+    vitals::life_mana_stamina_location_update(DataProfile::D2r34Vanilla, Some(&mut basics), &moved, 0, true, &mut queue);
     assert_eq!(
         read_bits(&queue.chain()[0], &SMALL)[..4],
         [0x96, 0x230, 0x12ff, 0x1617]
@@ -1131,7 +1141,7 @@ fn gold_and_experience_follow_the_vitals_packet() {
     changed.gold = 25;
     changed.experience = 300;
     let mut queue = PacketQueue::new();
-    vitals::life_mana_stamina_location_update(Some(&mut basics), &changed, 0, true, &mut queue);
+    vitals::life_mana_stamina_location_update(DataProfile::D2r34Vanilla, Some(&mut basics), &changed, 0, true, &mut queue);
     let chain = queue.chain();
     assert_eq!(chain[0][0], 0x95);
     assert_eq!(&chain[0][13..], &hex("19191b2c01")[..]);
@@ -1140,14 +1150,66 @@ fn gold_and_experience_follow_the_vitals_packet() {
     let mut richer = unit;
     richer.gold = 1;
     let mut queue = PacketQueue::new();
-    vitals::life_mana_stamina_location_update(Some(&mut basics), &richer, 0, true, &mut queue);
+    vitals::life_mana_stamina_location_update(DataProfile::D2r34Vanilla, Some(&mut basics), &richer, 0, true, &mut queue);
     assert_eq!(queue.chain(), vec![hex("1901")]);
+}
+
+#[test]
+fn vitals_gold_updates_follow_the_data_profile() {
+    use d2_gs::d2gs::{WorldEvent, decode_world_for_profile};
+
+    let base = sorceress();
+    for (before, after, expected_op, expected_ext_len) in [
+        (0u32, 2000u32, 0x1Eu8, 5usize),
+        (2000, 3000, 0x1E, 5),
+        (3000, 100, 0x1D, 4),
+        (0, 70_000, 0x1F, 7),
+        (0, 100_000, 0x1F, 7),
+    ] {
+        let mut basics = primed(&PlayerVitals { gold: before, ..base });
+        let updated = PlayerVitals { gold: after, ..base };
+        let mut queue = PacketQueue::new();
+        assert!(vitals::life_mana_stamina_location_update(
+            DataProfile::D2r34Extended,
+            Some(&mut basics),
+            &updated,
+            0,
+            true,
+            &mut queue
+        ));
+        let bytes = queue.chain().concat();
+        assert_eq!((bytes[0], bytes.len()), (expected_op, expected_ext_len), "{before} -> {after}");
+        let decoded = decode_world_for_profile(&bytes, DataProfile::D2r34Extended).unwrap();
+        assert_eq!(
+            decoded,
+            Some((WorldEvent::WideAttribute { id: u16::from(writers::STAT_GOLD), raw: after }, expected_ext_len)),
+            "{before} -> {after}"
+        );
+    }
+
+    let mut basics = primed(&base);
+    let updated = PlayerVitals { gold: 2000, ..base };
+    let mut queue = PacketQueue::new();
+    assert!(vitals::life_mana_stamina_location_update(
+        DataProfile::D2r34Vanilla,
+        Some(&mut basics),
+        &updated,
+        0,
+        true,
+        &mut queue
+    ));
+    let vanilla = queue.chain().concat();
+    assert_eq!(vanilla, hex("1e0ed007"));
+    assert_eq!(
+        decode_world_for_profile(&vanilla, DataProfile::D2r34Vanilla).unwrap(),
+        Some((WorldEvent::Attribute { id: writers::STAT_GOLD, raw: 2000 }, 4))
+    );
 }
 
 #[test]
 fn split_funded_purchase_reports_carried_gold_on_the_next_forced_status_pass() {
     let stash = writers::set_attribute(DataProfile::D2r34Vanilla, 15, 160_000).unwrap();
-    let carried = writers::gold(0, 10_000);
+    let carried = writers::gold(DataProfile::D2r34Vanilla, 0, 10_000);
     for purchase_tick in [9, 10] {
         let mut buyer = placed(1, b"Buyer");
         buyer.basics = primed(&PlayerVitals { gold: 10_000, ..sorceress() });
@@ -1208,23 +1270,23 @@ fn vitals_force_rule_and_ticker_reset() {
     let mut basics = primed(&unit);
     let mut queue = PacketQueue::new();
     let mut ticker = 19;
-    vitals::send_player_vital_stats(&mut ticker, &mut basics, Some(&unit), 0, &mut queue);
+    vitals::send_player_vital_stats(DataProfile::D2r34Vanilla, &mut ticker, &mut basics, Some(&unit), 0, &mut queue);
     assert_eq!(
         ticker, 19,
         "no head, ticker < 20: unforced, no change, returns 0"
     );
     ticker = 20;
-    vitals::send_player_vital_stats(&mut ticker, &mut basics, Some(&unit), 0, &mut queue);
+    vitals::send_player_vital_stats(DataProfile::D2r34Vanilla, &mut ticker, &mut basics, Some(&unit), 0, &mut queue);
     assert_eq!(ticker, 0);
     queue.queue(&[0x67]);
     ticker = 10;
-    vitals::send_player_vital_stats(&mut ticker, &mut basics, Some(&unit), 0, &mut queue);
+    vitals::send_player_vital_stats(DataProfile::D2r34Vanilla, &mut ticker, &mut basics, Some(&unit), 0, &mut queue);
     assert_eq!(ticker, 0, "head and ticker >= 10");
     ticker = 9;
-    vitals::send_player_vital_stats(&mut ticker, &mut basics, Some(&unit), 0, &mut queue);
+    vitals::send_player_vital_stats(DataProfile::D2r34Vanilla, &mut ticker, &mut basics, Some(&unit), 0, &mut queue);
     assert_eq!(ticker, 9);
     ticker = 30;
-    vitals::send_player_vital_stats(&mut ticker, &mut basics, None, 0, &mut queue);
+    vitals::send_player_vital_stats(DataProfile::D2r34Vanilla, &mut ticker, &mut basics, None, 0, &mut queue);
     assert_eq!(ticker, 30, "no control unit");
 }
 
@@ -1253,7 +1315,7 @@ fn town_mana_waits_for_the_next_status_check_and_stops_at_full() {
             if queued {
                 queue.queue(&prefix);
             }
-            vitals::send_player_vital_stats(&mut ticker, &mut basics, Some(&unit), frame, &mut queue);
+            vitals::send_player_vital_stats(DataProfile::D2r34Vanilla, &mut ticker, &mut basics, Some(&unit), frame, &mut queue);
             let bytes = queue.chain().concat();
             let packet = bytes.strip_prefix(prefix.as_slice()).unwrap();
             if !packet.is_empty() {

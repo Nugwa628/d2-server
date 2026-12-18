@@ -1466,7 +1466,8 @@ impl Ctx<'_> {
         self.st.combat.broken.push((frame, player, guid));
         let carried = self.break_carried_item(player, guid);
         if let Some(client) = client {
-            self.st.combat.direct.push((client, update_item_stats(guid, true, cstat::DURABILITY, 0, 0)));
+            let profile = self.st.rules.data_profile();
+            self.st.combat.direct.push((client, update_item_stats(profile, guid, true, cstat::DURABILITY, 0, 0)));
         }
         if !carried {
             self.unported(player, "cannot refresh equipment stats and set bonuses without a carried item");

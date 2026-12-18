@@ -1885,7 +1885,7 @@ fn broken_weapon_leaves_the_item_stats() {
     let inv = inventory(&area);
     assert_ne!(inv.item_stats, before);
     assert!(inv.updates.contains(&(sword, Update::UnitEx(action::UPDATE_STATS))), "{:?}", inv.updates);
-    let durability = update_item_stats(sword, true, cstat::DURABILITY, 0, 0);
+    let durability = update_item_stats(area.st.rules.data_profile(), sword, true, cstat::DURABILITY, 0, 0);
     assert!(area.st.combat.direct.iter().any(|(c, p)| *c == 0 && *p == durability));
     assert!(!area.st.events.iter().any(|e| matches!(e, Event::Unported { what, .. } if what.contains("BreakItem"))), "{:?}", area.st.events);
 }

@@ -210,10 +210,11 @@ fn native_live_stats_charge_update_uses_the_full_layer_in_both_writers() {
     let mut list = affix::ModList { flags: 0x40, ..Default::default() };
     list.set(204, u32::from(CHARGES), 0x1403);
     item.mods.push(list);
+    let profile = loot.data.tables.data_profile();
     let mut direct = Vec::new();
-    recharge_item(&mut item, &mut direct);
+    recharge_item(profile, &mut item, &mut direct);
     let [block] = direct.as_slice() else { panic!("expected one recharge") };
-    assert_eq!(*block, combat::update_item_stats(guid, true, 204, 0x1414, u32::from(CHARGES)));
+    assert_eq!(*block, combat::update_item_stats(profile, guid, true, 204, 0x1414, u32::from(CHARGES)));
     let FrameLen::Complete(size) = s2c_frame_len(block) else { panic!("incomplete update") };
     let (frame, padding) = block.split_at(size);
     assert!(padding.iter().all(|&b| b == 0));

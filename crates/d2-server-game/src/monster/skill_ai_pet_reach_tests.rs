@@ -1004,7 +1004,7 @@ fn ai_pet_reach_tcp_cases() {
     let updates: Vec<u32> = [(5u32 << 8) | 1, 5 << 8]
         .into_iter()
         .filter(|&v| {
-            let d = update_item_stats(wand_guid, true, STAT_ITEM_CHARGED_SKILL, v, CHARGE_LAYER_FIREBOLT as u16);
+            let d = update_item_stats(crate::DataProfile::D2r34Vanilla, wand_guid, true, STAT_ITEM_CHARGED_SKILL, v, CHARGE_LAYER_FIREBOLT as u16);
             run_right.own.iter().filter(|p| p[..] == d[..usize::from(d[1])]).count() == 1
         })
         .collect();

@@ -319,9 +319,10 @@ fn flush_one(game: &mut Game, index: usize, socket: &mut TcpClient, report: &mut
     let frame_no = game.frame;
     let client = &mut game.clients[index];
     let state = client.connection_state;
+    let profile = client.data_profile;
     let Client { queue, room_ticker, basics, unit, .. } = client;
     let mut status = |queue: &mut _| {
-        vitals::send_player_vital_stats(room_ticker, basics, unit.as_ref(), frame_no as i32, queue);
+        vitals::send_player_vital_stats(profile, room_ticker, basics, unit.as_ref(), frame_no as i32, queue);
     };
     let mut send_halt = None;
     let mut send =
@@ -1366,10 +1367,10 @@ pub(crate) fn serve_world_multi_acts<'a>(listener: &TcpListener, config: &WorldH
             }
         }
         // Prime vitals before placing the player.
-        let Client { basics, unit, queue, .. } = &mut game.clients[index];
+        let Client { data_profile, basics, unit, queue, .. } = &mut game.clients[index];
         if let Some(unit) = unit.as_ref() {
             let unplaced = vitals::PlayerVitals { position: (0, 0), ..*unit };
-            vitals::life_mana_stamina_location_update(Some(basics), &unplaced, 0, true, queue);
+            vitals::life_mana_stamina_location_update(*data_profile, Some(basics), &unplaced, 0, true, queue);
         }
         flush_one(&mut game, index, &mut connection.socket, &mut report)?;
         connections.push(connection);

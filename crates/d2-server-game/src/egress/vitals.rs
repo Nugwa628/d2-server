@@ -167,6 +167,7 @@ pub fn mp_regen_percent(unit: &PlayerVitals, frame: i32) -> u8 {
 
 /// Return true for a completed evaluation, even when only the skip counter changed.
 pub fn life_mana_stamina_location_update(
+    profile: DataProfile,
     basics: Option<&mut PlayerBasics>,
     unit: &PlayerVitals,
     frame: i32,
@@ -236,7 +237,7 @@ pub fn life_mana_stamina_location_update(
         basics.skip_tick = 0;
     }
     if unit.gold != basics.gold {
-        queue.queue(&writers::gold(unit.gold, basics.gold));
+        queue.queue(&writers::gold(profile, unit.gold, basics.gold));
         basics.gold = unit.gold;
     }
     if unit.experience != basics.experience {
@@ -254,6 +255,7 @@ pub fn life_mana_stamina_location_update(
 /// Force evaluation at ticker 10 with queued packets or at 20 even with an empty queue.
 /// A completed evaluation resets the ticker.
 pub fn send_player_vital_stats(
+    profile: DataProfile,
     room_ticker: &mut i32,
     basics: &mut PlayerBasics,
     unit: Option<&PlayerVitals>,
@@ -262,7 +264,7 @@ pub fn send_player_vital_stats(
 ) {
     let Some(unit) = unit else { return };
     let force = (queue.has_dispatch_head() && *room_ticker >= 10) || *room_ticker >= 0x14;
-    if life_mana_stamina_location_update(Some(basics), unit, frame, force, queue) {
+    if life_mana_stamina_location_update(profile, Some(basics), unit, frame, force, queue) {
         *room_ticker = 0;
     }
 }

@@ -36,8 +36,9 @@ fn check_repair(loot: &mut Loot, guid: u32, due: u32, value: i32) {
     assert_eq!(loot.tick_replenish(due), [tick]);
     assert_eq!(loot.replenish_timers.get(&guid), Some(&(due + 251)));
     assert_eq!(loot.corpses[0].inventory.items[0].stat(stat::DURABILITY), value);
+    let profile = loot.data.tables.data_profile();
     let direct = std::mem::take(&mut loot.inventory(OWNER).direct);
-    assert_eq!(direct, [update_item_stats(guid, true, stat::DURABILITY, value as u32, 0)]);
+    assert_eq!(direct, [update_item_stats(profile, guid, true, stat::DURABILITY, value as u32, 0)]);
     assert!(loot.inventory(OBSERVER).direct.is_empty());
     let body = &loot.corpses[0].inventory;
     assert!(!body.refresh);
@@ -108,9 +109,10 @@ fn replenishing_a_broken_stack_refreshes_only_the_body_equipment() {
     assert_eq!(body.items[0].stat(stat::QUANTITY), 1);
     assert_eq!(body.items[0].stat(stat::DURABILITY), 10);
     assert!(!loot.inventory(OWNER).refresh);
+    let profile = loot.data.tables.data_profile();
     assert_eq!(loot.inventory(OWNER).direct, [
-        update_item_stats(guid, true, stat::QUANTITY, 1, 0),
-        update_item_stats(guid, true, stat::DURABILITY, 10, 0),
+        update_item_stats(profile, guid, true, stat::QUANTITY, 1, 0),
+        update_item_stats(profile, guid, true, stat::DURABILITY, 10, 0),
     ]);
     assert!(loot.inventory(OBSERVER).direct.is_empty());
 }
@@ -182,8 +184,9 @@ fn superior_enhanced_durability_repairs_and_restores_to_enhanced_max() {
         let ticks = loot.tick_replenish(frame);
         assert_eq!(ticks, [ReplenishTick { client: OWNER, guid: 400, stat_id: stat::DURABILITY, value: expected, restored: false, max_durability: None }]);
         assert_eq!(loot.inventory(OWNER).items[0].stat(stat::DURABILITY), expected);
+        let profile = loot.data.tables.data_profile();
         let direct = std::mem::take(&mut loot.inventory(OWNER).direct);
-        assert_eq!(direct, [update_item_stats(400, true, stat::DURABILITY, expected as u32, 0)]);
+        assert_eq!(direct, [update_item_stats(profile, 400, true, stat::DURABILITY, expected as u32, 0)]);
     }
     frame += 126;
     assert!(loot.tick_replenish(frame).is_empty(), "stops at enhanced max durability 23");
@@ -209,9 +212,10 @@ fn superior_enhanced_durability_repairs_and_restores_to_enhanced_max() {
     let restored = loot.inventory(OWNER).items.iter().find(|i| i.guid == 401).unwrap();
     assert_eq!(restored.flags & flag::BROKEN, 0);
     assert_eq!(restored.stat(stat::DURABILITY), 23);
+    let profile = loot.data.tables.data_profile();
     let direct = std::mem::take(&mut loot.inventory(OWNER).direct);
     assert_eq!(direct, [
-        update_item_stats(401, true, stat::QUANTITY, 1, 0),
-        update_item_stats(401, true, stat::DURABILITY, 23, 0),
+        update_item_stats(profile, 401, true, stat::QUANTITY, 1, 0),
+        update_item_stats(profile, 401, true, stat::DURABILITY, 23, 0),
     ]);
 }
