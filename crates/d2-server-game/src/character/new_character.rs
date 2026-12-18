@@ -1019,6 +1019,7 @@ mod tests {
             default_belt_boxes: 4,
             skill_count: 0,
             single_skill_stat: 107,
+            plain_variants: false,
         };
         let make_facts = |primary_type: &str, durability: u32, width: u8, height: u8, min_ac: i32, max_ac: i32| ItemFacts {
             primary_type: primary_type.to_owned(),
