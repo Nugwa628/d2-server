@@ -13,7 +13,45 @@ const PET: UnitId = 3;
 const UNITFLAG_TARGETABLE: u32 = 2;
 const UNITFLAG_CANBEATTACKED: u32 = 4;
 const UNITFLAG_ISVALIDTARGET: u32 = 8;
+const UNITFLAG_NOXP: u32 = 0x0001_0000;
 const UNITFLAG_NOTC: u32 = 0x0002_0000;
+
+fn game_for_area(area: &Area) -> Game {
+    let mut game = Game::default();
+    for unit in area.st.units.iter().filter(|u| u.kind == UNIT_PLAYER) {
+        let mut vitals = crate::egress::vitals::PlayerVitals::default();
+        vitals.position = (unit.pos.0 as u32, unit.pos.1 as u32);
+        vitals.hitpoints = unit.stat(stat::HITPOINTS);
+        vitals.max_life = unit.stat(stat::MAXHP);
+        let client = crate::egress::frame::Client {
+            guid: unit.guid,
+            room: unit.room,
+            unit: Some(vitals),
+            ..crate::egress::frame::Client::default()
+        };
+        game.clients.push(client);
+    }
+    game
+}
+
+fn bare_arms() -> combat::Arms {
+    let record = AnimRecord::default_record();
+    combat::Arms {
+        weapon: None,
+        other: None,
+        attack: record.clone(),
+        throw: record.clone(),
+        cast: record.clone(),
+        sequence: record.clone(),
+        skill1: record.clone(),
+        kick: record.clone(),
+        skill2: record,
+        boots: None,
+        weapon_anim_class: 0,
+        reserve: Vec::new(),
+        reequip_weapon: None,
+    }
+}
 
 fn field_area_with_pet() -> Area {
     let mut area = kill_award_area();
@@ -158,4 +196,102 @@ fn arrival_protection_expires_automatically_and_clears_immediately() {
         ctx.apply_damage_to_unit(MONSTER, PLAYER, &mut damage, false);
         assert_eq!(ctx.u(PLAYER).stat(stat::HITPOINTS), hp_before - 256);
     });
+}
+
+#[test]
+fn ai_view_rmw_set_unit_flags_while_protected_preserves_can_be_attacked() {
+    let mut area = field_area_with_pet();
+    area.st.frame = 50;
+    area.arm_arrival_protection(0);
+    let until = area.st.units[PLAYER as usize].arrival_protect_until.expect("protection armed");
+
+    area.with_ctx(|ctx| {
+        let mut view = AiView { ctx, unit: MONSTER };
+        let flags = view.unit_flags(ai_id(PET));
+        assert_eq!(flags & UNITFLAG_CANBEATTACKED, 0);
+        view.set_unit_flags(ai_id(PET), flags | UNITFLAG_NOTC);
+        let after = view.unit_flags(ai_id(PET));
+        assert_ne!(after & UNITFLAG_NOTC, 0);
+        assert_eq!(after & UNITFLAG_CANBEATTACKED, 0);
+    });
+
+    area.st.frame = until;
+    assert!(!area.st.is_arrival_protected(PLAYER));
+    assert!(can_be_attacked(&area.st, PET));
+    area.with_ctx(|ctx| {
+        let view = AiView { ctx, unit: MONSTER };
+        let flags = view.unit_flags(ai_id(PET));
+        assert_ne!(flags & UNITFLAG_CANBEATTACKED, 0);
+        assert_ne!(flags & UNITFLAG_NOTC, 0);
+    });
+
+    area.arm_arrival_protection(0);
+    area.with_ctx(|ctx| {
+        let mut view = AiView { ctx, unit: MONSTER };
+        let flags = view.unit_flags(ai_id(PET));
+        assert_eq!(flags & UNITFLAG_CANBEATTACKED, 0);
+        view.set_unit_flags(ai_id(PET), flags | UNITFLAG_NOXP);
+    });
+    area.clear_arrival_protection(0);
+    assert!(can_be_attacked(&area.st, PET));
+    area.with_ctx(|ctx| {
+        let view = AiView { ctx, unit: MONSTER };
+        let flags = view.unit_flags(ai_id(PET));
+        assert_ne!(flags & UNITFLAG_CANBEATTACKED, 0);
+        assert_ne!(flags & UNITFLAG_NOXP, 0);
+    });
+}
+
+#[test]
+fn rejected_attack_and_skill_keep_arrival_protection_while_accepted_action_clears_it() {
+    let mut area = field_area_with_pet();
+    let game = game_for_area(&area);
+    let monster_guid = area.st.units[MONSTER as usize].guid;
+    area.st.frame = 50;
+    area.arm_arrival_protection(0);
+
+    // Invalid target GUID and out-of-range or rejected point skills must not strip arrival protection.
+    assert!(area.player_attack_hand(&game, 0, 0x07, UNIT_MONSTER, 0xDEAD_BEEF).is_none());
+    assert!(area.st.is_arrival_protected(PLAYER));
+
+    area.player_skill_at_hand(&game, 0, true, 1000, 1000);
+    assert!(area.st.is_arrival_protected(PLAYER));
+
+    area.player_skill_at_hand(&game, 0, false, 100, 100);
+    assert!(area.st.is_arrival_protected(PLAYER));
+
+    // No combat rules installed yet, so point Attack is rejected inside player_skill_at_hand.
+    area.player_skill_at_hand(&game, 0, true, 101, 100);
+    assert!(area.st.is_arrival_protected(PLAYER));
+
+    // Accepted shift-attack clears arrival protection immediately.
+    assert!(area.player_attack_hand(&game, 0, 0x07, UNIT_MONSTER, monster_guid).is_none());
+    assert!(!area.st.is_arrival_protected(PLAYER));
+
+    // Accepted approach attack clears arrival protection and returns a WalkRequest.
+    area.st.units[PLAYER as usize].mode = PLAYER_NEUTRAL;
+    area.arm_arrival_protection(0);
+    assert!(area.player_attack_hand(&game, 0, 0x06, UNIT_MONSTER, monster_guid).is_some());
+    assert!(!area.st.is_arrival_protected(PLAYER));
+
+    // Rejected usability check (not enough mana) must keep arrival protection armed.
+    area.st.units[PLAYER as usize].mode = PLAYER_NEUTRAL;
+    let mut attack_row = combat::SkillRow::default();
+    attack_row.flags = 0x400;
+    let mut spell_row = combat::SkillRow::default();
+    spell_row.flags = 0x400;
+    spell_row.mana = 50;
+    let mut rules = combat::CombatRules::default();
+    rules.skills = std::sync::Arc::new(vec![attack_row, spell_row]);
+    area.st.combat.rules = Some(rules);
+    area.st.combat.arms.insert(PLAYER, bare_arms());
+    area.st.combat.skill_levels.entry(PLAYER).or_default().insert(1, 1);
+    area.st.combat.right_skill.insert(PLAYER, 1);
+    area.arm_arrival_protection(0);
+    area.player_skill_at_hand(&game, 0, false, 101, 100);
+    assert!(area.st.is_arrival_protected(PLAYER));
+
+    // Accepted point skill clears arrival protection once usability and state checks pass.
+    area.player_skill_at_hand(&game, 0, true, 101, 100);
+    assert!(!area.st.is_arrival_protected(PLAYER));
 }

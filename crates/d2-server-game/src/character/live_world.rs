@@ -1339,6 +1339,7 @@ fn interact_object(state: &mut FrameState<'_>, area: &mut Area, game: &mut Game,
             let slot = state.slots[index].as_mut().expect("checked above");
             let target = object.position.map(|v| v as u16);
             if start_move(&mut slot.walker, area, game, index, pmode::RUN, target, Some((world, &object))) {
+                area.clear_arrival_protection(index);
                 slot.walker.target = Some(guid);
             }
             // Even a refused mode change replaces the interaction, leaving the old path intact.
@@ -1372,6 +1373,7 @@ fn interact_warp(state: &mut FrameState<'_>, area: &mut Area, game: &mut Game, i
             }
             let slot = state.slots[index].as_mut().expect("checked above");
             if start_move(&mut slot.walker, area, game, index, pmode::RUN, target.map(|v| v as u16), None) {
+                area.clear_arrival_protection(index);
                 crate::item::walk::cancel(&mut area.st, index);
                 slot.walker.warp_target = Some(guid);
             }
@@ -1418,6 +1420,7 @@ fn take_stairs_now(state: &mut FrameState<'_>, area: &mut Area, game: &mut Game,
     }) {
         return Ok(());
     }
+    area.clear_arrival_protection(index);
     relocate(state, area, game, index, base + landing.room, landing.point)?;
     let final_x = (landing.point[0] + landing.exit_walk[0]) as u16;
     let final_y = (landing.point[1] + landing.exit_walk[1]) as u16;
@@ -1545,6 +1548,14 @@ fn operate_world_object(state: &mut FrameState<'_>, area: &mut Area, game: &mut 
     area.set_object_interaction(index, world.interact_info(index).is_some());
     if outcome.portal {
         return operate_portal(state, area, game, index, guid);
+    }
+    if outcome.result
+        || !outcome.sounds.is_empty()
+        || !outcome.packets.is_empty()
+        || outcome.kick.is_some()
+        || outcome.player_move.is_some()
+    {
+        area.clear_arrival_protection(index);
     }
     if outcome.kick.is_some() {
         state.act_slot(act).world.push_rooms(area);
@@ -1913,6 +1924,7 @@ fn operate_portal(state: &mut FrameState<'_>, area: &mut Area, game: &mut Game, 
         eprintln!("live world: portal {guid} has no free destination");
         return Ok(());
     };
+    area.clear_arrival_protection(index);
     relocate(state, area, game, index, free, point)?;
     area.attach_player_event_sound(game, index, portal::SOUND_ENTER, false);
     // Walk five subtiles along each axis and send 0x0D to the traveler.
@@ -3836,11 +3848,9 @@ impl LiveWorld {
             }
             // Walk or run toward a unit.
             0x02 => {
-                self.area.clear_arrival_protection(index);
                 self.walk_or_run_to_entity(index, pmode::WALK, packet);
             }
             0x04 => {
-                self.area.clear_arrival_protection(index);
                 self.walk_or_run_to_entity(index, pmode::RUN, packet);
             }
             // Cancel a channeled skill.
@@ -3857,7 +3867,6 @@ impl LiveWorld {
             }
             // Interact by unit type and GUID. Types of 6 or higher are invalid.
             0x13 if packet.len() == 9 => {
-                self.area.clear_arrival_protection(index);
                 self.interact_or_pick(index, word(1), word(5), false, true);
             }
             // Waypoint travel requires the waypoint GUID and destination level.
@@ -3921,7 +3930,6 @@ impl LiveWorld {
             }
             // Use an item by GUID at the target subtile.
             0x20 if packet.len() == 0xD => {
-                self.area.clear_arrival_protection(index);
                 let at = [word(5) as i32, word(9) as i32];
                 if let Err(error) = self.use_stored_item(index, word(1), at) {
                     eprintln!("live world: 0x20 with item {}: {error}", word(1));
@@ -3934,13 +3942,11 @@ impl LiveWorld {
                 if point_cast_needs_coordinate_check(&self.area.st.rules) && !self.accept_point(index, Position { x, y }) {
                     return;
                 }
-                self.area.clear_arrival_protection(index);
                 self.area.player_skill_at_hand(&self.game, index, hand == CastHand::Left, i32::from(x), i32::from(y));
                 self.finish_skill_command(index);
             }
             // Unit skills use nine bytes for either hand.
             0x06 | 0x07 | 0x09 | 0x0A | 0x0D | 0x0E | 0x10 | 0x11 if packet.len() == 9 => {
-                self.area.clear_arrival_protection(index);
                 // Supply the object's fixed position and current target flag.
                 if word(1) == u32::from(portal::UNIT_OBJECT) {
                     let guid = word(5);
@@ -3964,14 +3970,12 @@ impl LiveWorld {
             // Extended interaction includes a cursor flag and rejects invalid types and the
             // player's own unit.
             0x16 if packet.len() == 13 => {
-                self.area.clear_arrival_protection(index);
                 self.interact_or_pick(index, word(1), word(5), word(9) != 0, false);
             }
             // The button ID precedes the high and low halves of the gold amount.
             0x4F if packet.len() == 7 => self.click_button(index, packet),
             // Using an item at player coordinates requires 13 bytes.
             0x26 if packet.len() == 0xD => {
-                self.area.clear_arrival_protection(index);
                 let (item, use_merc) = (word(1), word(5) != 0);
                 let result = self.with_town_portal_cast(index, |area, game, in_town, spawn| {
                     area.use_belt_at(game, index, item, use_merc, in_town, Some(spawn));
@@ -3983,7 +3987,6 @@ impl LiveWorld {
             // Apply a scroll, tome or potion to a carried item. A Town Portal scroll opens a
             // portal.
             0x27 => {
-                self.area.clear_arrival_protection(index);
                 let result = self.with_town_portal_cast(index, |area, game, in_town, spawn| {
                     area.use_item_on_item_at(game, index, packet, Some(in_town), Some(spawn));
                 });

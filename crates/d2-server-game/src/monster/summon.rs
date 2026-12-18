@@ -1811,6 +1811,7 @@ impl Ctx<'_> {
         if !self.skill_row(skill_id).target_item() {
             return;
         }
+        self.um(player).arrival_protect_until = None;
         self.cancel_interaction(player);
         self.st.combat.summon.item_target.insert(player, guid);
         self.st.combat.sorc.cursor.insert(player, pos);
@@ -1830,6 +1831,7 @@ impl Ctx<'_> {
         if !self.skill_row(skill_id).target_item() {
             return;
         }
+        self.um(player).arrival_protect_until = None;
         self.cancel_interaction(player);
         // The click still starts mode processing. Target validation clears an
         // unselectable object before the start function tests for a target.

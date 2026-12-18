@@ -7216,6 +7216,7 @@ impl Ctx<'_> {
                 _ => false,
             };
             if approach {
+                self.um(player).arrival_protect_until = None;
                 return Some(WalkRequest { client, unit_type: unit_type as u8, guid, action: WalkAction::Skill { id: skill_id, left } });
             }
         }
@@ -7243,6 +7244,7 @@ impl Ctx<'_> {
         if !self.can_start_skill_command(player, skill_id) {
             return;
         }
+        self.um(player).arrival_protect_until = None;
         if !self.bow_attack_with_hand(player, target, left, skill_id) {
             self.melee_attack1(player, target);
         }
