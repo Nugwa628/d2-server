@@ -3708,6 +3708,12 @@ impl CharacterAdmission {
             if let Some((difficulty, waypoints)) = live.waypoints {
                 writer = writer.with_waypoints(difficulty, waypoints);
             }
+            if let Some(words) = live.waypoints_all_difficulties {
+                writer = writer.with_waypoints_all_difficulties(words);
+            }
+            if live.unlock_act_tabs_all_difficulties {
+                writer = writer.with_unlock_act_tabs_all_difficulties();
+            }
             if let Some(pets) = &live.pets {
                 writer = writer.with_pets(pets.clone());
             }

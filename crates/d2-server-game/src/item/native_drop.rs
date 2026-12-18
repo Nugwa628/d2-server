@@ -3,12 +3,40 @@
 
 use std::io;
 
+use super::affix::CTX_FORCE_NAMED_ROW;
 use super::generate::GenContext;
 use super::tables::{ItemTables, c_str, i32_at};
 use crate::preset_resources::table_records;
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod forced_condition_tests {
+    use super::*;
+    use crate::item::{drop::quality, generate::drop_context};
+
+    #[test]
+    fn forced_named_flag_bypasses_hell_and_spawnable_but_preserves_normal_drops() {
+        let normal_hell = drop_context(0, quality::UNIQUE, 2, 0, 0, 75, (0, 0), true, 0);
+        assert!(!Condition::Hell.allows_named(&normal_hell, 1, true));
+        assert!(Condition::Always.allows_named(&normal_hell, 1, false));
+        assert!(!Condition::Disabled.allows_named(&normal_hell, 1, true));
+
+        let mut forced = normal_hell;
+        forced.flags |= CTX_FORCE_NAMED_ROW;
+        assert!(Condition::Hell.allows_named(&forced, 1, false));
+        assert!(Condition::Always.allows_named(&forced, 1, false));
+        assert!(!Condition::Hell.allows_named(&forced, 0, true));
+        assert!(!Condition::Disabled.allows_named(&forced, 1, true));
+
+        let mut unforced_random = drop_context(0, quality::UNIQUE, 0, CTX_FORCE_NAMED_ROW as i32, 0, 75, (0, 0), true, 0);
+        assert!(!Condition::Hell.allows_named(&unforced_random, 1, true));
+        assert!(!Condition::Always.allows_named(&unforced_random, 1, false));
+        unforced_random.difficulty = 2;
+        assert!(Condition::Hell.allows_named(&unforced_random, 1, true));
+    }
+}
 
 #[derive(Clone, Debug)]
 pub(super) struct DropRules {
@@ -25,11 +53,15 @@ pub(super) enum Condition {
 }
 
 impl Condition {
-    /// An explicit request is one-based. It replaces the random spawn pool,
-    /// so a failed request cannot select a different item with the same base.
     pub(super) fn allows_named(self, ctx: &GenContext, index: usize, spawnable: bool) -> bool {
-        let selected = if ctx.file_index > 0 { (ctx.file_index - 1) as usize == index } else { spawnable };
-        selected && self.allows(ctx.difficulty)
+        if ctx.file_index > 0 {
+            let selected = (ctx.file_index - 1) as usize == index;
+            if ctx.flags & CTX_FORCE_NAMED_ROW != 0 {
+                return selected && !matches!(self, Self::Disabled);
+            }
+            return selected && self.allows(ctx.difficulty);
+        }
+        spawnable && self.allows(ctx.difficulty)
     }
 
     pub(super) fn allows(self, difficulty: u8) -> bool {

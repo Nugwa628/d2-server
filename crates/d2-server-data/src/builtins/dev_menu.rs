@@ -15,11 +15,12 @@ use super::BuiltinConfigStore;
 
 pub const DEV_MENU_NAME: &str = "dev-menu";
 pub use wire::{
-    check_raise, class_ok, code_string, encode_reply, make_code, parse_catalog, plan_sockets, spawn_sockets, use_npc_travel,
-    xp_to_reach, Catalog, Category, Item, Kit, Level, Raise, SocketPlan, SpawnSpec, Uber, CATALOG_FORMAT, CATALOG_PATH, CLASS_COUNT,
-    MAX_LEVEL, MAX_PAYLOAD, MAX_RUNES, OP_REPLY, OP_SET_LEVEL, OP_SET_STAT, OP_SPAWN, OP_TRAVEL, QUALITY_NORMAL, QUALITY_SET,
-    QUALITY_UNIQUE, STATUS_BAD_TARGET, STATUS_DENIED, STATUS_MALFORMED, STATUS_NOT_HOST, STATUS_NO_CATALOG, STATUS_OK,
-    STATUS_RATE_LIMITED, STATUS_REFUSED, STATUS_UNKNOWN_OPCODE, STATUS_UNSUPPORTED,
+    check_raise, class_ok, code_string, decode_reply, encode_reply, make_code, parse_catalog, parse_uber_levels_config, plan_sockets, spawn_sockets,
+    use_npc_travel, xp_to_reach, Catalog, Category, Item, Kit, Level, Raise, SocketPlan, SpawnSpec, Uber, ACT_TAB_QUEST_BITS,
+    ACT_TAB_QUEST_WORDS, CATALOG_FORMAT, CATALOG_PATH, CLASS_COUNT, MAX_LEVEL, MAX_PAYLOAD, MAX_RUNES, OP_COMPLETE_QUESTS, OP_REPLY,
+    OP_SET_LEVEL, OP_SET_STAT, OP_SPAWN, OP_TRAVEL, OP_TRAVEL_UBER, OP_UNLOCK_WAYPOINTS, QUALITY_NORMAL, QUALITY_SET, QUALITY_UNIQUE,
+    STATUS_BAD_TARGET, STATUS_DENIED, STATUS_MALFORMED, STATUS_NOT_HOST, STATUS_NO_CATALOG, STATUS_OK, STATUS_RATE_LIMITED,
+    STATUS_REFUSED, STATUS_UNKNOWN_OPCODE, STATUS_UNSUPPORTED,
 };
 use wire::{decode_request, Request, RequestError, MAX_CATALOG_BYTES};
 
@@ -33,6 +34,7 @@ pub struct PlayerProgress {
     pub level: u8,
     pub experience: u64,
     pub area: i32,
+    pub max_level: u8,
 }
 
 /// What the server game offers the builtin; every call defaults to refusing, and no host means no host seat.
@@ -41,6 +43,13 @@ pub trait DevMenuHost: Send + Sync {
     fn host_seat(&self) -> Option<u32> {
         None
     }
+
+    /// When true, the host sends the authoritative `OP_REPLY` once a queued verb executes.
+    fn defers_reply(&self) -> bool {
+        false
+    }
+
+    fn begin_request(&self, _channel: u16, _request_op: u8, _label: &str) {}
 
     fn progress(&self, player: u32) -> Result<PlayerProgress, BridgeError> {
         Err(BridgeError::UnknownUnit(player))
@@ -51,7 +60,7 @@ pub trait DevMenuHost: Send + Sync {
         Err(BridgeError::Unsupported)
     }
 
-    /// `area` is already routed to an entry area; `npc_route` picks NPC travel over the waypoint move.
+    /// Warps `player` to `area`; `npc_route` picks NPC travel over the waypoint move.
     fn travel(&self, player: u32, area: i32, npc_route: bool) -> Result<(), BridgeError> {
         let _ = (player, area, npc_route);
         Err(BridgeError::Unsupported)
@@ -64,6 +73,16 @@ pub trait DevMenuHost: Send + Sync {
 
     fn set_stat(&self, player: u32, stat_id: u16, value: i32) -> Result<(), BridgeError> {
         let _ = (player, stat_id, value);
+        Err(BridgeError::Unsupported)
+    }
+
+    fn unlock_all_waypoints(&self, player: u32, waypoints: &[u8]) -> Result<(), BridgeError> {
+        let _ = (player, waypoints);
+        Err(BridgeError::Unsupported)
+    }
+
+    fn complete_quests(&self, player: u32) -> Result<(), BridgeError> {
+        let _ = player;
         Err(BridgeError::Unsupported)
     }
 }
@@ -176,25 +195,29 @@ impl DevMenuPlugin {
         }
     }
 
-    fn handle(&self, host: &dyn DevMenuHost, sender: u32, payload: &[u8]) -> Outcome {
+    fn handle(&self, host: &dyn DevMenuHost, sender: u32, channel: u16, payload: &[u8]) -> Outcome {
         if !self.catalog.ok {
             return refuse(STATUS_NO_CATALOG, &self.catalog.error);
         }
         match decode_request(payload) {
-            Ok(Request::Spawn { kind, index }) => self.spawn(host, sender, kind, usize::from(index)),
-            Ok(Request::Travel { level }) => self.travel(host, sender, i32::from(level)),
-            Ok(Request::SetLevel { target }) => self.set_level(host, sender, i32::from(target)),
-            Ok(Request::SetStat { stat, value }) => {
+            Ok(req @ Request::Spawn { kind, index }) => self.spawn(host, sender, channel, req.op(), kind, usize::from(index)),
+            Ok(req @ Request::Travel { level }) => self.travel(host, sender, channel, req.op(), i32::from(level)),
+            Ok(req @ Request::TravelUber { index }) => self.travel_uber(host, sender, channel, req.op(), usize::from(index)),
+            Ok(req @ Request::SetLevel { target }) => self.set_level(host, sender, channel, req.op(), i32::from(target)),
+            Ok(req @ Request::SetStat { stat, value }) => {
+                host.begin_request(channel, req.op(), &format!("stat {stat}"));
                 host.set_stat(sender, stat, value).map_err(bridge_refusal)?;
                 Ok("stat set".to_owned())
             }
+            Ok(req @ Request::UnlockWaypoints) => self.unlock_waypoints(host, sender, channel, req.op()),
+            Ok(req @ Request::CompleteQuests) => self.complete_quests(host, sender, channel, req.op()),
             Err(RequestError::Malformed) if payload.len() == 7 && payload[0] == OP_SET_STAT => refuse(RequestError::Malformed.status(), "stat id out of range"),
             Err(RequestError::Malformed) => refuse(RequestError::Malformed.status(), "wrong request length"),
             Err(RequestError::UnknownOpcode) => refuse(RequestError::UnknownOpcode.status(), "unknown request"),
         }
     }
 
-    fn spawn(&self, host: &dyn DevMenuHost, sender: u32, kind: u8, index: usize) -> Outcome {
+    fn spawn(&self, host: &dyn DevMenuHost, sender: u32, channel: u16, op: u8, kind: u8, index: usize) -> Outcome {
         let c = &self.catalog;
         let (spec, name) = match kind {
             0 => c.items.get(index).map(|it| {
@@ -207,47 +230,85 @@ impl DevMenuPlugin {
             _ => return refuse(STATUS_MALFORMED, "unknown spawn kind"),
         }
         .ok_or((STATUS_BAD_TARGET, "that entry is not valid any more".to_owned()))?;
+        host.begin_request(channel, op, name);
         host.spawn_item(sender, &spec).map_err(bridge_refusal)?;
         Ok(format!("spawned {name}"))
     }
 
-    fn travel(&self, host: &dyn DevMenuHost, sender: u32, id: i32) -> Outcome {
+    fn travel(&self, host: &dyn DevMenuHost, sender: u32, channel: u16, op: u8, id: i32) -> Outcome {
         let c = &self.catalog;
-        let gated = |level: i32| c.ubers.iter().any(|u| u.id == level) || c.find_level(level).is_some_and(|l| l.note == 1);
-        let (target, message) = match c.ubers.iter().find(|u| u.id == id) {
-            Some(uber) => {
-                let Some(entry) = c.find_level(uber.entry).filter(|l| !gated(l.id)) else {
-                    return refuse(STATUS_BAD_TARGET, "that entry is not valid any more");
-                };
-                let door = if uber.how == 1 { "red portal" } else { "entrance" };
-                (entry, format!("arrived in {}, right before {}: its {door} is in this area", entry.name, uber.name))
-            }
-            None => match c.find_level(id) {
-                Some(level) if level.note != 1 => (level, format!("travelled to {}", level.name)),
-                Some(_) => return refuse(STATUS_BAD_TARGET, "that level can only be entered through its entry"),
-                None => return refuse(STATUS_BAD_TARGET, "that entry is not valid any more"),
-            },
+        let Some(level) = c.find_level(id) else {
+            return refuse(STATUS_BAD_TARGET, "that entry is not valid any more");
         };
         let from_act = host.progress(sender).ok().and_then(|p| c.find_level(p.area)).map(|l| l.act);
-        let npc_route = from_act.is_some_and(|act| use_npc_travel(act, target.act));
-        host.travel(sender, target.id, npc_route).map_err(bridge_refusal)?;
+        let npc_route = from_act.is_some_and(|act| use_npc_travel(act, level.act));
+        let message = if level.note == 1 {
+            format!("travelled to {} (map only: the fight needs its normal summon)", level.name)
+        } else {
+            format!("travelled to {}", level.name)
+        };
+        host.begin_request(channel, op, &message);
+        host.travel(sender, level.id, npc_route).map_err(bridge_refusal)?;
         Ok(message)
     }
 
-    fn set_level(&self, host: &dyn DevMenuHost, sender: u32, target: i32) -> Outcome {
+    fn travel_uber(&self, host: &dyn DevMenuHost, sender: u32, channel: u16, op: u8, index: usize) -> Outcome {
+        let c = &self.catalog;
+        let Some(uber) = c.ubers.get(index) else {
+            return refuse(STATUS_BAD_TARGET, "that entry is not valid any more");
+        };
+        let Some(entry) = c.find_level(uber.entry) else {
+            return refuse(STATUS_BAD_TARGET, "that entry is not valid any more");
+        };
+        let from_act = host.progress(sender).ok().and_then(|p| c.find_level(p.area)).map(|l| l.act);
+        let npc_route = from_act.is_some_and(|act| use_npc_travel(act, entry.act));
+        let door = if uber.how == 1 { "red portal" } else { "entrance" };
+        let message = format!("arrived in {}, right before {}: its {door} is in this area", entry.name, uber.name);
+        host.begin_request(channel, op, &message);
+        host.travel(sender, entry.id, npc_route).map_err(bridge_refusal)?;
+        Ok(message)
+    }
+
+    fn set_level(&self, host: &dyn DevMenuHost, sender: u32, channel: u16, op: u8, target: i32) -> Outcome {
         let progress = host.progress(sender).map_err(bridge_refusal)?;
+        let max_level = if progress.max_level > 0 { i32::from(progress.max_level) } else { i32::from(self.catalog.max_level()) };
+        if target < 1 {
+            return refuse(STATUS_BAD_TARGET, "that level is out of range");
+        }
         let class = i32::from(progress.class);
         let table = class_ok(class).then(|| &self.catalog.thresholds[usize::from(progress.class)]);
-        let xp = table.map_or(0, |t| xp_to_reach(t, target, i64::try_from(progress.experience).unwrap_or(i64::MAX)));
         let table_ok = table.is_some_and(|t| t[0] >= 0);
-        match check_raise(i32::from(progress.level), target, MAX_LEVEL as i32, table_ok) {
-            Raise::Ok if xp > 0 => {}
-            Raise::Ok | Raise::NotHigher => return refuse(STATUS_BAD_TARGET, "the character is at or above that level"),
-            Raise::TooHigh => return refuse(STATUS_BAD_TARGET, "that level is above the cap"),
+        match check_raise(i32::from(progress.level), target, max_level, table_ok) {
+            Raise::Ok => {}
+            Raise::NotHigher => return refuse(STATUS_REFUSED, "the character is already at or above that level"),
+            Raise::TooHigh => return refuse(STATUS_BAD_TARGET, &format!("that level is above the cap ({max_level})")),
             Raise::NoTable => return refuse(STATUS_NO_CATALOG, "no experience table for this class"),
         }
+        let table = table.expect("table_ok implies table is Some");
+        let threshold = usize::try_from(target - 1).ok().and_then(|i| table.get(i)).copied().unwrap_or(-1);
+        if threshold < 0 {
+            return refuse(STATUS_BAD_TARGET, "that level is above the experience table");
+        }
+        let xp = xp_to_reach(table, target, i64::try_from(progress.experience).unwrap_or(i64::MAX));
+        if xp <= 0 {
+            return refuse(STATUS_REFUSED, "the character already has enough experience for that level");
+        }
+        host.begin_request(channel, op, &format!("level {target}"));
         host.grant_experience(sender, xp.unsigned_abs()).map_err(bridge_refusal)?;
         Ok(format!("raised to level {target}"))
+    }
+
+    fn unlock_waypoints(&self, host: &dyn DevMenuHost, sender: u32, channel: u16, op: u8) -> Outcome {
+        let waypoints = self.catalog.waypoint_numbers();
+        host.begin_request(channel, op, "all waypoints");
+        host.unlock_all_waypoints(sender, &waypoints).map_err(bridge_refusal)?;
+        Ok(format!("unlocked {} waypoints", waypoints.len()))
+    }
+
+    fn complete_quests(&self, host: &dyn DevMenuHost, sender: u32, channel: u16, op: u8) -> Outcome {
+        host.begin_request(channel, op, "quests");
+        host.complete_quests(sender).map_err(bridge_refusal)?;
+        Ok("completed quests".to_owned())
     }
 }
 
@@ -264,7 +325,16 @@ impl ModPlugin for DevMenuPlugin {
             return Ok(());
         }
         self.catalog = Self::load_catalog(ctx);
-        if !self.catalog.ok {
+        if self.catalog.ok {
+            let cfg = self
+                .store
+                .config(ctx.plugin_id().as_str())
+                .filter(|c| !parse_uber_levels_config(c).is_empty())
+                .or_else(|| self.store.config(DEV_MENU_NAME));
+            if let Some(cfg) = cfg {
+                self.catalog.apply_uber_config(&cfg);
+            }
+        } else {
             ctx.log(LogLevel::Warn, &format!("dev-menu catalog refused: {}", self.catalog.error));
         }
         let frame = Arc::clone(&self.frame);
@@ -293,16 +363,22 @@ impl ModPlugin for DevMenuPlugin {
         if !self.store.is_enabled(ctx.plugin_id().as_str(), DEV_MENU_NAME) || payload.is_empty() || payload.len() > MAX_PAYLOAD {
             return Ok(());
         }
-        let outcome = self.authorize(ctx, sender_id).and_then(|host| {
-            if self.rate_limited(sender_id) {
-                return Err((STATUS_RATE_LIMITED, "wait before the next dev menu action".to_owned()));
+        let reply = match self.authorize(ctx, sender_id) {
+            Err((status, message)) => Some((status, message)),
+            Ok(_) if self.rate_limited(sender_id) => {
+                Some((STATUS_RATE_LIMITED, "wait before the next dev menu action".to_owned()))
             }
-            self.handle(host.as_ref(), sender_id, payload)
-        });
-        let (status, message) = outcome.map_or_else(|refusal| refusal, |message| (STATUS_OK, message));
-        let reply = encode_reply(payload[0], status, &message);
-        if let Err(error) = ctx.send_mod_message_on_channel(ModNetTarget::Player(sender_id), channel_id, &reply) {
-            ctx.log(LogLevel::Warn, &format!("dev-menu reply to {sender_id} failed: {error}"));
+            Ok(host) => match self.handle(host.as_ref(), sender_id, channel_id, payload) {
+                Ok(_) if host.defers_reply() => None,
+                Ok(message) => Some((STATUS_OK, message)),
+                Err((status, message)) => Some((status, message)),
+            },
+        };
+        if let Some((status, message)) = reply {
+            let frame = encode_reply(payload[0], status, &message);
+            if let Err(error) = ctx.send_mod_message_on_channel(ModNetTarget::Player(sender_id), channel_id, &frame) {
+                ctx.log(LogLevel::Warn, &format!("dev-menu reply to {sender_id} failed: {error}"));
+            }
         }
         Ok(())
     }
@@ -416,6 +492,18 @@ mod tests {
         seat: Option<u32>,
         progress: Mutex<PlayerProgress>,
         calls: Mutex<Vec<String>>,
+        begins: Mutex<Vec<(u16, u8, String)>>,
+        defer_reply: bool,
+        fail_with: Mutex<Option<BridgeError>>,
+    }
+
+    impl MockHost {
+        fn next_error(&self) -> Result<(), BridgeError> {
+            match self.fail_with.lock().unwrap().take() {
+                Some(err) => Err(err),
+                None => Ok(()),
+            }
+        }
     }
 
     impl DevMenuHost for MockHost {
@@ -423,27 +511,51 @@ mod tests {
             self.seat
         }
 
+        fn defers_reply(&self) -> bool {
+            self.defer_reply
+        }
+
+        fn begin_request(&self, channel: u16, request_op: u8, label: &str) {
+            self.begins.lock().unwrap().push((channel, request_op, label.to_owned()));
+        }
+
         fn progress(&self, _: u32) -> Result<PlayerProgress, BridgeError> {
             Ok(*self.progress.lock().unwrap())
         }
 
         fn spawn_item(&self, player: u32, spec: &SpawnSpec) -> Result<(), BridgeError> {
+            self.next_error()?;
             self.calls.lock().unwrap().push(format!("spawn {player} {spec:?}"));
             Ok(())
         }
 
         fn travel(&self, player: u32, area: i32, npc_route: bool) -> Result<(), BridgeError> {
+            self.next_error()?;
             self.calls.lock().unwrap().push(format!("travel {player} {area} {npc_route}"));
             Ok(())
         }
 
         fn grant_experience(&self, player: u32, experience: u64) -> Result<(), BridgeError> {
+            self.next_error()?;
             self.calls.lock().unwrap().push(format!("xp {player} {experience}"));
             Ok(())
         }
 
         fn set_stat(&self, player: u32, stat_id: u16, value: i32) -> Result<(), BridgeError> {
+            self.next_error()?;
             self.calls.lock().unwrap().push(format!("stat {player} {stat_id} {value}"));
+            Ok(())
+        }
+
+        fn unlock_all_waypoints(&self, player: u32, waypoints: &[u8]) -> Result<(), BridgeError> {
+            self.next_error()?;
+            self.calls.lock().unwrap().push(format!("waypoints {player} {waypoints:?}"));
+            Ok(())
+        }
+
+        fn complete_quests(&self, player: u32) -> Result<(), BridgeError> {
+            self.next_error()?;
+            self.calls.lock().unwrap().push(format!("quests {player}"));
             Ok(())
         }
     }
@@ -492,18 +604,27 @@ mod tests {
 
     impl Rig {
         fn new(policy: SessionPolicy, catalog: &str, enabled: bool) -> Self {
+            Self::build(policy, catalog, enabled, "", false)
+        }
+
+        fn build(policy: SessionPolicy, catalog: &str, enabled: bool, extra_toml: &str, defer_reply: bool) -> Self {
             let dir = tempfile::tempdir().unwrap();
             let file = dir.path().join(CATALOG_PATH);
             std::fs::create_dir_all(file.parent().unwrap()).unwrap();
             std::fs::write(file, catalog).unwrap();
-            let toml = format!("id = 'dev'\nname = 'Dev'\nbuiltin_plugin = '{DEV_MENU_NAME}'\n[config.dev-menu]\nenabled = {enabled}");
+            let toml = format!(
+                "id = 'dev'\nname = 'Dev'\nbuiltin_plugin = '{DEV_MENU_NAME}'\n[config.dev-menu]\nenabled = {enabled}\n{extra_toml}"
+            );
             let manifest = ModManifest::parse_toml(&toml).unwrap();
             let store = BuiltinConfigStore::new();
             store.set("dev", manifest.config.clone());
             let host = Arc::new(MockHost {
                 seat: Some(HOST_SEAT),
-                progress: Mutex::new(PlayerProgress { class: 0, level: 10, experience: 9000, area: 1 }),
+                progress: Mutex::new(PlayerProgress { class: 0, level: 10, experience: 9000, area: 1, max_level: 0 }),
                 calls: Mutex::default(),
+                begins: Mutex::default(),
+                defer_reply,
+                fail_with: Mutex::default(),
             });
             let slot: DevMenuHostSlot = Arc::new(RwLock::new(Some(Arc::clone(&host) as Arc<dyn DevMenuHost>)));
             let hooks = Arc::new(HookRegistry::new());
@@ -537,6 +658,10 @@ mod tests {
         fn calls(&self) -> Vec<String> {
             self.host.calls.lock().unwrap().clone()
         }
+
+        fn begins(&self) -> Vec<(u16, u8, String)> {
+            self.host.begins.lock().unwrap().clone()
+        }
     }
 
     fn status(reply: &[u8]) -> u8 {
@@ -557,6 +682,10 @@ mod tests {
         [&[OP_TRAVEL][..], &level.to_le_bytes()].concat()
     }
 
+    fn travel_uber_req(index: u16) -> Vec<u8> {
+        [&[OP_TRAVEL_UBER][..], &index.to_le_bytes()].concat()
+    }
+
     fn stat_req(stat: u16, value: i32) -> Vec<u8> {
         [&[OP_SET_STAT][..], &stat.to_le_bytes(), &value.to_le_bytes()].concat()
     }
@@ -569,8 +698,11 @@ mod tests {
         assert_eq!(status(&rig.request(HOST_SEAT, &spawn_req(0, 2))), STATUS_OK);
         assert_eq!(status(&rig.request(HOST_SEAT, &spawn_req(1, 0))), STATUS_OK);
         assert_eq!(status(&rig.request(HOST_SEAT, &travel_req(111))), STATUS_OK);
+        assert_eq!(status(&rig.request(HOST_SEAT, &travel_uber_req(0))), STATUS_OK);
         assert_eq!(status(&rig.request(HOST_SEAT, &[OP_SET_LEVEL, 50])), STATUS_OK);
         assert_eq!(status(&rig.request(HOST_SEAT, &stat_req(12, -5))), STATUS_OK);
+        assert_eq!(status(&rig.request(HOST_SEAT, &[OP_UNLOCK_WAYPOINTS])), STATUS_OK);
+        assert_eq!(status(&rig.request(HOST_SEAT, &[OP_COMPLETE_QUESTS])), STATUS_OK);
         assert_eq!(
             rig.calls(),
             [
@@ -578,8 +710,25 @@ mod tests {
                 format!("spawn 7 Item {{ code: {}, quality: 5, row: 0, sockets: SocketPlan {{ socket_count: 0, property_id: 133, property_value: 4 }} }}", make_code(b"lrg")),
                 format!("spawn 7 Runeword {{ base: {}, sockets: 2, runes: [{}, {}] }}", make_code(b"crs"), make_code(b"r01"), make_code(b"r02")),
                 "travel 7 111 true".to_owned(),
+                "travel 7 55 true".to_owned(),
                 "xp 7 40000".to_owned(),
                 "stat 7 12 -5".to_owned(),
+                "waypoints 7 [0, 31, 34]".to_owned(),
+                "quests 7".to_owned(),
+            ]
+        );
+        assert_eq!(
+            rig.begins(),
+            [
+                (1, OP_SPAWN, "Large Shield".to_owned()),
+                (1, OP_SPAWN, "Sample Set Shield".to_owned()),
+                (1, OP_SPAWN, "Sample Word".to_owned()),
+                (1, OP_TRAVEL, "travelled to Frigid Highlands".to_owned()),
+                (1, OP_TRAVEL_UBER, "arrived in Tomb Level 1, right before Hidden Grove: its entrance is in this area".to_owned()),
+                (1, OP_SET_LEVEL, "level 50".to_owned()),
+                (1, OP_SET_STAT, "stat 12".to_owned()),
+                (1, OP_UNLOCK_WAYPOINTS, "all waypoints".to_owned()),
+                (1, OP_COMPLETE_QUESTS, "quests".to_owned()),
             ]
         );
     }
@@ -603,7 +752,15 @@ mod tests {
     fn lan_host_seat_is_allowed_and_joiners_are_refused() {
         let mut rig = Rig::new(SessionPolicy::LanHost, &sample(), true);
         assert_eq!(status(&rig.request(HOST_SEAT, &spawn_req(0, 4))), STATUS_OK);
-        for payload in [spawn_req(0, 4), travel_req(111), vec![OP_SET_LEVEL, 50], stat_req(1, 1)] {
+        for payload in [
+            spawn_req(0, 4),
+            travel_req(111),
+            travel_uber_req(0),
+            vec![OP_SET_LEVEL, 50],
+            stat_req(1, 1),
+            vec![OP_UNLOCK_WAYPOINTS],
+            vec![OP_COMPLETE_QUESTS],
+        ] {
             let reply = rig.request(JOINER, &payload);
             assert_eq!((reply[1], status(&reply)), (payload[0], STATUS_NOT_HOST));
         }
@@ -613,7 +770,15 @@ mod tests {
     #[test]
     fn single_player_refuses_every_seat_but_the_host() {
         let mut rig = Rig::new(SessionPolicy::SinglePlayer, &sample(), true);
-        for payload in [spawn_req(0, 4), travel_req(111), vec![OP_SET_LEVEL, 50], stat_req(1, 1)] {
+        for payload in [
+            spawn_req(0, 4),
+            travel_req(111),
+            travel_uber_req(0),
+            vec![OP_SET_LEVEL, 50],
+            stat_req(1, 1),
+            vec![OP_UNLOCK_WAYPOINTS],
+            vec![OP_COMPLETE_QUESTS],
+        ] {
             let reply = rig.request(JOINER, &payload);
             assert_eq!((reply[1], status(&reply)), (payload[0], STATUS_NOT_HOST));
         }
@@ -671,7 +836,16 @@ mod tests {
     fn server_managed_is_refused_for_everyone() {
         let mut rig = Rig::new(SessionPolicy::ServerManaged, &sample(), true);
         for sender in [HOST_SEAT, JOINER] {
-            for payload in [spawn_req(0, 4), travel_req(111), vec![OP_SET_LEVEL, 50], stat_req(1, 1), vec![0x7F]] {
+            for payload in [
+                spawn_req(0, 4),
+                travel_req(111),
+                travel_uber_req(0),
+                vec![OP_SET_LEVEL, 50],
+                stat_req(1, 1),
+                vec![OP_UNLOCK_WAYPOINTS],
+                vec![OP_COMPLETE_QUESTS],
+                vec![0x7F],
+            ] {
                 assert_eq!(status(&rig.request(sender, &payload)), STATUS_REFUSED);
             }
         }
@@ -679,37 +853,154 @@ mod tests {
     }
 
     #[test]
-    fn gated_levels_travel_to_their_entry_and_never_inside() {
+    fn travel_uber_routes_to_entry_and_direct_travel_reaches_areas() {
         let mut rig = Rig::new(SessionPolicy::SinglePlayer, &sample(), true);
-        let reply = rig.request(HOST_SEAT, &travel_req(59));
+        let reply = rig.request(HOST_SEAT, &travel_uber_req(0));
         assert_eq!(status(&reply), STATUS_OK);
         assert_eq!(message(&reply), "arrived in Tomb Level 1, right before Hidden Grove: its entrance is in this area");
-        let reply = rig.request(HOST_SEAT, &travel_req(125));
+        let reply = rig.request(HOST_SEAT, &travel_uber_req(2));
+        assert_eq!(status(&reply), STATUS_OK);
         assert!(message(&reply).contains("Frigid Highlands, right before Sunless Isle: its red portal"));
-        assert_eq!(status(&rig.request(HOST_SEAT, &travel_req(116))), STATUS_OK);
-        assert_eq!(rig.calls(), ["travel 7 55 true", "travel 7 111 true", "travel 7 115 true"]);
+        assert_eq!(status(&rig.request(HOST_SEAT, &travel_uber_req(1))), STATUS_OK);
+        assert_eq!(status(&rig.request(HOST_SEAT, &travel_uber_req(99))), STATUS_BAD_TARGET);
+
+        let direct_map_only = rig.request(HOST_SEAT, &travel_req(125));
+        assert_eq!(status(&direct_map_only), STATUS_OK);
+        assert!(message(&direct_map_only).contains("Sunless Isle"));
+        assert!(message(&direct_map_only).contains("map only"));
+        let direct_regular = rig.request(HOST_SEAT, &travel_req(59));
+        assert_eq!(status(&direct_regular), STATUS_OK);
+        assert_eq!(message(&direct_regular), "travelled to Hidden Grove");
         assert_eq!(status(&rig.request(HOST_SEAT, &travel_req(4242))), STATUS_BAD_TARGET);
-        assert_eq!(rig.calls().len(), 3);
+
+        assert_eq!(
+            rig.calls(),
+            ["travel 7 55 true", "travel 7 111 true", "travel 7 115 true", "travel 7 125 true", "travel 7 59 true"]
+        );
     }
 
     #[test]
-    fn a_map_only_level_without_an_uber_entry_is_refused() {
-        let text = sample().replace("U\t125\t111\t1\tSunless Isle\n", "");
+    fn travel_uber_with_missing_entry_level_is_refused() {
+        let text = sample().replace("U\t125\t111\t1\tSunless Isle", "U\t125\t999\t1\tSunless Isle");
         let mut rig = Rig::new(SessionPolicy::SinglePlayer, &text, true);
-        assert_eq!(status(&rig.request(HOST_SEAT, &travel_req(125))), STATUS_BAD_TARGET);
-        let chained = sample().replace("U\t125\t111\t1", "U\t125\t59\t1");
-        let mut rig = Rig::new(SessionPolicy::SinglePlayer, &chained, true);
-        assert_eq!(status(&rig.request(HOST_SEAT, &travel_req(125))), STATUS_BAD_TARGET);
+        assert_eq!(status(&rig.request(HOST_SEAT, &travel_uber_req(2))), STATUS_BAD_TARGET);
         assert!(rig.calls().is_empty());
+        assert!(rig.begins().is_empty());
+    }
+
+    #[test]
+    fn unlock_waypoints_passes_sorted_deduped_numbers_and_enforces_gates() {
+        let extra = format!("{}\nL\t200\t0\t0\t31\tDuplicate Wp\nL\t201\t0\t0\t5\tMid Wp\n", sample().trim_end());
+        let mut rig = Rig::new(SessionPolicy::LanHost, &extra, true);
+        assert_eq!(status(&rig.request(JOINER, &[OP_UNLOCK_WAYPOINTS])), STATUS_NOT_HOST);
+        let reply = rig.request_at(100, HOST_SEAT, &[OP_UNLOCK_WAYPOINTS]);
+        assert_eq!((status(&reply), message(&reply)), (STATUS_OK, "unlocked 4 waypoints".to_owned()));
+        assert_eq!(status(&rig.request_at(100 + COOLDOWN_FRAMES - 1, HOST_SEAT, &[OP_UNLOCK_WAYPOINTS])), STATUS_RATE_LIMITED);
+        assert_eq!(rig.calls(), ["waypoints 7 [0, 5, 31, 34]"]);
+    }
+
+    #[test]
+    fn complete_quests_invokes_host_and_enforces_gates() {
+        let mut rig = Rig::new(SessionPolicy::LanHost, &sample(), true);
+        assert_eq!(status(&rig.request(JOINER, &[OP_COMPLETE_QUESTS])), STATUS_NOT_HOST);
+        let reply = rig.request_at(100, HOST_SEAT, &[OP_COMPLETE_QUESTS]);
+        assert_eq!((status(&reply), message(&reply)), (STATUS_OK, "completed quests".to_owned()));
+        assert_eq!(status(&rig.request_at(100 + COOLDOWN_FRAMES - 1, HOST_SEAT, &[OP_COMPLETE_QUESTS])), STATUS_RATE_LIMITED);
+        assert_eq!(rig.calls(), ["quests 7"]);
     }
 
     #[test]
     fn level_raises_follow_the_experience_table() {
         let mut rig = Rig::new(SessionPolicy::SinglePlayer, &sample(), true);
-        for (target, expected) in [(10u8, STATUS_BAD_TARGET), (5, STATUS_BAD_TARGET), (121, STATUS_BAD_TARGET), (0, STATUS_BAD_TARGET), (11, STATUS_OK)] {
+        for (target, expected) in [
+            (10u8, STATUS_REFUSED),
+            (5, STATUS_REFUSED),
+            (121, STATUS_BAD_TARGET),
+            (0, STATUS_BAD_TARGET),
+            (11, STATUS_OK),
+        ] {
             assert_eq!(status(&rig.request(HOST_SEAT, &[OP_SET_LEVEL, target])), expected, "{target}");
         }
         assert_eq!(rig.calls(), ["xp 7 1000"]);
+    }
+
+    #[test]
+    fn dynamic_max_level_uses_progress_override_and_catalog_fallback() {
+        let mut rig = Rig::new(SessionPolicy::SinglePlayer, &sample(), true);
+        rig.host.progress.lock().unwrap().max_level = 99;
+        assert_eq!(status(&rig.request(HOST_SEAT, &[OP_SET_LEVEL, 100])), STATUS_BAD_TARGET);
+        assert_eq!(status(&rig.request(HOST_SEAT, &[OP_SET_LEVEL, 99])), STATUS_OK);
+        assert_eq!(status(&rig.request(HOST_SEAT, &[OP_SET_LEVEL, 10])), STATUS_REFUSED);
+
+        rig.host.progress.lock().unwrap().max_level = 120;
+        assert_eq!(status(&rig.request(HOST_SEAT, &[OP_SET_LEVEL, 120])), STATUS_OK);
+        assert_eq!(status(&rig.request(HOST_SEAT, &[OP_SET_LEVEL, 121])), STATUS_BAD_TARGET);
+
+        let trimmed_cells: Vec<String> = (0..MAX_LEVEL).map(|i| if i < 99 { (i * 1000).to_string() } else { "-1".to_owned() }).collect();
+        let trimmed_catalog = sample().replace(&xline(0), &format!("X\t0\t{}", trimmed_cells.join("\t"))).replace(&xline(4), "");
+        let mut fallback_rig = Rig::new(SessionPolicy::SinglePlayer, &trimmed_catalog, true);
+        assert_eq!(status(&fallback_rig.request(HOST_SEAT, &[OP_SET_LEVEL, 100])), STATUS_BAD_TARGET);
+        assert_eq!(status(&fallback_rig.request(HOST_SEAT, &[OP_SET_LEVEL, 99])), STATUS_OK);
+        assert_eq!(rig.calls(), ["xp 7 89000", "xp 7 110000"]);
+        assert_eq!(fallback_rig.calls(), ["xp 7 89000"]);
+    }
+
+    #[test]
+    fn deferred_reply_host_suppresses_ok_but_sends_immediate_errors() {
+        let mut rig = Rig::build(SessionPolicy::LanHost, &sample(), true, "", true);
+
+        assert!(rig.request_at(100, HOST_SEAT, &spawn_req(0, 8)).is_empty());
+        assert_eq!(rig.calls().len(), 1);
+        assert_eq!(rig.begins(), [(1, OP_SPAWN, "Large Shield".to_owned())]);
+
+        let limited = rig.request_at(100 + COOLDOWN_FRAMES - 1, HOST_SEAT, &stat_req(1, 1));
+        assert_eq!(status(&limited), STATUS_RATE_LIMITED);
+
+        let not_host = rig.request(JOINER, &travel_req(111));
+        assert_eq!(status(&not_host), STATUS_NOT_HOST);
+
+        let malformed = rig.request(HOST_SEAT, &[OP_TRAVEL, 1]);
+        assert_eq!(status(&malformed), STATUS_MALFORMED);
+
+        let bad_target = rig.request(HOST_SEAT, &travel_uber_req(99));
+        assert_eq!(status(&bad_target), STATUS_BAD_TARGET);
+
+        *rig.host.fail_with.lock().unwrap() = Some(BridgeError::Denied("backpack full".to_owned()));
+        let host_err = rig.request(HOST_SEAT, &spawn_req(0, 8));
+        assert_eq!((status(&host_err), message(&host_err)), (STATUS_DENIED, "denied: backpack full".to_owned()));
+
+        let mut bad_cat = Rig::build(SessionPolicy::SinglePlayer, "#devmenu\t3\tabc\n", true, "", true);
+        let no_cat = bad_cat.request(HOST_SEAT, &[OP_UNLOCK_WAYPOINTS]);
+        assert_eq!(status(&no_cat), STATUS_NO_CATALOG);
+    }
+
+    #[test]
+    fn config_uber_levels_overrides_catalog_ubers_and_marks_map_only() {
+        let extra_toml = r#"
+[[config.dev-menu.uber_levels]]
+name = 'Custom Sanctum'
+level_id = 59
+entry_level_id = 55
+portal = true
+map_only = true
+"#;
+        let mut rig = Rig::build(SessionPolicy::SinglePlayer, &sample(), true, extra_toml, false);
+        let reply = rig.request(HOST_SEAT, &travel_uber_req(0));
+        assert_eq!(status(&reply), STATUS_OK);
+        assert_eq!(message(&reply), "arrived in Tomb Level 1, right before Custom Sanctum: its red portal is in this area");
+        assert_eq!(status(&rig.request(HOST_SEAT, &travel_uber_req(1))), STATUS_BAD_TARGET);
+
+        let direct = rig.request(HOST_SEAT, &travel_req(59));
+        assert_eq!(status(&direct), STATUS_OK);
+        assert!(message(&direct).contains("map only"));
+        assert_eq!(rig.calls(), ["travel 7 55 true", "travel 7 59 true"]);
+        assert_eq!(
+            rig.begins(),
+            [
+                (1, OP_TRAVEL_UBER, "arrived in Tomb Level 1, right before Custom Sanctum: its red portal is in this area".to_owned()),
+                (1, OP_TRAVEL, message(&direct)),
+            ]
+        );
     }
 
     #[test]
@@ -727,15 +1018,19 @@ mod tests {
     #[test]
     fn malformed_and_unknown_requests_do_nothing() {
         let mut rig = Rig::new(SessionPolicy::SinglePlayer, &sample(), true);
-        let cases: [(Vec<u8>, u8); 9] = [
+        let cases: [(Vec<u8>, u8); 13] = [
             (vec![OP_SPAWN, 0, 1], STATUS_MALFORMED),
             (vec![OP_SPAWN, 0, 1, 0, 0], STATUS_MALFORMED),
             (vec![OP_TRAVEL, 1], STATUS_MALFORMED),
             (vec![OP_SET_LEVEL], STATUS_MALFORMED),
+            (vec![OP_UNLOCK_WAYPOINTS, 0], STATUS_MALFORMED),
+            (vec![OP_COMPLETE_QUESTS, 0], STATUS_MALFORMED),
+            (vec![OP_TRAVEL_UBER, 0], STATUS_MALFORMED),
             (stat_req(MAX_STAT_ID + 1, 0), STATUS_MALFORMED),
             (spawn_req(7, 0), STATUS_MALFORMED),
             (spawn_req(0, 999), STATUS_BAD_TARGET),
             (spawn_req(1, 5), STATUS_BAD_TARGET),
+            (travel_uber_req(99), STATUS_BAD_TARGET),
             (vec![0x7F, 1, 2], STATUS_UNKNOWN_OPCODE),
         ];
         for (payload, expected) in cases {
@@ -744,6 +1039,7 @@ mod tests {
         assert!(rig.request(HOST_SEAT, &[]).is_empty());
         assert!(rig.request(HOST_SEAT, &[OP_REPLY; MAX_PAYLOAD + 1]).is_empty());
         assert!(rig.calls().is_empty());
+        assert!(rig.begins().is_empty());
         let reply = rig.request(HOST_SEAT, &[0x7F; MAX_PAYLOAD]);
         assert_eq!(status(&reply), STATUS_UNKNOWN_OPCODE);
     }
@@ -751,7 +1047,15 @@ mod tests {
     #[test]
     fn a_malformed_catalog_refuses_every_request() {
         let mut rig = Rig::new(SessionPolicy::SinglePlayer, "#devmenu\t3\tabc\n", true);
-        for payload in [spawn_req(0, 0), travel_req(1), vec![OP_SET_LEVEL, 5], stat_req(1, 1)] {
+        for payload in [
+            spawn_req(0, 0),
+            travel_req(1),
+            travel_uber_req(0),
+            vec![OP_SET_LEVEL, 5],
+            stat_req(1, 1),
+            vec![OP_UNLOCK_WAYPOINTS],
+            vec![OP_COMPLETE_QUESTS],
+        ] {
             let reply = rig.request(HOST_SEAT, &payload);
             assert_eq!((status(&reply), message(&reply)), (STATUS_NO_CATALOG, "unknown catalog format".to_owned()));
         }

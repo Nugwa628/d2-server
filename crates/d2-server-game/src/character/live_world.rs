@@ -287,6 +287,8 @@ pub struct LiveSave {
     /// The unit's waypoint record of the game's difficulty `(difficulty, words)`
     /// (`0x102` signature plus seven bit words).
     pub(crate) waypoints: Option<(u8, [u16; 8])>,
+    pub(crate) waypoints_all_difficulties: Option<[u16; 8]>,
+    pub(crate) unlock_act_tabs_all_difficulties: bool,
     /// Hotkeys with live assignments and current carried item indices.
     pub(crate) hotkeys: Option<super::hotkeys::HotkeyImage>,
     /// Updated 30-byte class skill ranks after allocation or a respec.
@@ -473,6 +475,8 @@ struct Slot {
     /// Skill allocation or a respec changed the base ranks.
     pub(super) skills_dirty: bool,
     progression: u8,
+    pub(super) waypoints_all_difficulties: Option<[u16; 8]>,
+    pub(super) unlock_act_tabs_all_difficulties: bool,
     /// Death has set the save header's dead flag.
     pub(super) died: bool,
     /// Frame of the last accepted movement coordinate.
@@ -2848,6 +2852,8 @@ impl LiveWorld {
             cutscene_pending: false,
             skills_dirty: false,
             progression: 0,
+            waypoints_all_difficulties: None,
+            unlock_act_tabs_all_difficulties: false,
             died: false,
             coordinate_movement: Default::default(),
         }));
@@ -3229,7 +3235,9 @@ impl LiveWorld {
                 crate::mods::dispatch_mod_net_message(sender_id, channel_id, payload)
             })
         });
+        outbox.append(&mut self.mod_outbox);
         self.mod_outbox = outbox;
+        injections.append(&mut self.packet_injections);
         self.packet_injections = injections;
         if let Err(error) = result {
             eprintln!("live world: mod message error on channel {channel_id}: {error}");
@@ -3763,7 +3771,9 @@ impl LiveWorld {
             crate::mods::with_mod_frame_io(&mut outbox, &mut injections, None, || {
                 self.apply_in_act(index, packet)
             });
+            outbox.append(&mut self.mod_outbox);
             self.mod_outbox = outbox;
+            injections.append(&mut self.packet_injections);
             self.packet_injections = injections;
             self.flush_mod_outbox();
         } else {
@@ -4320,7 +4330,9 @@ impl LiveWorld {
             let result = crate::mods::with_mod_frame_io(&mut outbox, &mut injections, None, || {
                 self.frame_inner(game_frame, room_output)
             });
+            outbox.append(&mut self.mod_outbox);
             self.mod_outbox = outbox;
+            injections.append(&mut self.packet_injections);
             self.packet_injections = injections;
             self.flush_mod_outbox();
             result
@@ -4864,6 +4876,8 @@ impl LiveWorld {
         if let Some(slot) = self.slots.get(index).and_then(Option::as_ref) {
             save.died = slot.died;
             save.progression = slot.progression;
+            save.waypoints_all_difficulties = slot.waypoints_all_difficulties;
+            save.unlock_act_tabs_all_difficulties = slot.unlock_act_tabs_all_difficulties;
         }
         save
     }

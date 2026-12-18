@@ -927,6 +927,13 @@ pub(crate) struct NpcIntroBanks {
     pub(crate) intro2: u64,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct AllDifficultyUnlocks {
+    pub(super) waypoints: Option<[u16; 8]>,
+    pub(super) act_tabs: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) fn write_session_save(
     bytes: &[u8],
     tables: &SaveFileTables<'_>,
@@ -941,6 +948,7 @@ pub(super) fn write_session_save(
     skills: Option<&[u8]>,
     act: Option<u8>,
     corpse: Option<Option<(u32, u32, &[u8])>>,
+    all_difficulties: AllDifficultyUnlocks,
 ) -> io::Result<Vec<u8>> {
     let mut state = PlayerSaveState::from_image(bytes, tables, game, GoldFixup::Keep)?;
     // The header stores `act | 0x80` in the current difficulty's act slot.
@@ -977,6 +985,18 @@ pub(super) fn write_session_save(
             bytes.copy_from_slice(&word.to_le_bytes());
         }
     }
+    if all_difficulties.act_tabs {
+        let mask = crate::builtins::dev_menu::ACT_TAB_QUEST_BITS.iter().fold(0u16, |acc, &bit| acc | (1u16 << bit));
+        for bank in &mut state.quests {
+            for &word in &crate::builtins::dev_menu::ACT_TAB_QUEST_WORDS {
+                let offset = usize::from(word) * 2;
+                if let Some(slice) = bank.get_mut(offset..offset + 2) {
+                    let merged = u16::from_le_bytes([slice[0], slice[1]]) | mask;
+                    slice.copy_from_slice(&merged.to_le_bytes());
+                }
+            }
+        }
+    }
     // Replace waypoints for the active difficulty.
     if let Some((difficulty, words)) = waypoints
         && let Some(record) = state.waypoints.get_mut(usize::from(difficulty))
@@ -985,6 +1005,15 @@ pub(super) fn write_session_save(
             bytes.copy_from_slice(&word.to_le_bytes());
         }
         record[0..2].copy_from_slice(&WAYPOINT_SIGNATURE.to_le_bytes());
+    }
+    if let Some(words) = all_difficulties.waypoints {
+        for record in &mut state.waypoints {
+            record[0..2].copy_from_slice(&WAYPOINT_SIGNATURE.to_le_bytes());
+            for (bytes, &word) in record[2..].chunks_exact_mut(2).zip(&words[1..]) {
+                let merged = u16::from_le_bytes([bytes[0], bytes[1]]) | word;
+                bytes.copy_from_slice(&merged.to_le_bytes());
+            }
+        }
     }
     for &(id, value) in stats {
         state.set_stat(id, 0, value);

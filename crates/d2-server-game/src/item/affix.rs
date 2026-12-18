@@ -5,6 +5,9 @@ use super::drop::quality;
 use super::generate::{GenContext, Item, flag, has_durability, max_sock_count, stat};
 use super::tables::{ItemTables, MagicAffix, Property, item_type};
 
+/// GenContext flag that lets explicit forced dev-menu rows bypass level, Hell-only, and spawnable gates.
+pub(crate) const CTX_FORCE_NAMED_ROW: u32 = 0x1000_0000;
+
 /// Item types used in affix eligibility checks.
 mod itype {
     pub(super) const SHIELD: i32 = 2;
@@ -1298,6 +1301,7 @@ pub(crate) fn generate_crafted(t: &ItemTables, item: &mut Item, ctx: &GenContext
 /// Roll a unique item. The optional bitmask tracks which uniques have already dropped this game.
 pub(crate) fn roll_unique(t: &ItemTables, item: &mut Item, ctx: &GenContext, spawned: Option<&mut [u32]>) -> bool {
     let Some(row) = t.item(item.class_id).cloned() else { return false };
+    let force_named = ctx.file_index > 0 && ctx.flags & CTX_FORCE_NAMED_ROW != 0;
     let mut candidates: Vec<(usize, u32)> = Vec::new();
     let mut total: u32 = 0;
     let mut chosen: i64 = -1;
@@ -1309,14 +1313,19 @@ pub(crate) fn roll_unique(t: &ItemTables, item: &mut Item, ctx: &GenContext, spa
         }
         let spawnable = r[0x2C] & 1 != 0;
         let ladder_only = r[0x2C] & 8 != 0;
-        let eligible = t.native_drops.as_ref().map_or(
-            spawnable && !(ctx.closed_non_ladder && ladder_only),
-            |rules| rules.uniques[index].allows_named(ctx, index, spawnable),
-        );
+        let eligible = if force_named {
+            (ctx.file_index - 1) as usize == index
+                && t.native_drops.as_ref().is_none_or(|rules| rules.uniques[index].allows_named(ctx, index, spawnable))
+        } else {
+            t.native_drops.as_ref().map_or(
+                spawnable && !(ctx.closed_non_ladder && ladder_only),
+                |rules| rules.uniques[index].allows_named(ctx, index, spawnable),
+            )
+        };
         if !eligible {
             continue;
         }
-        if i32::from(super::tables::i16_at(r, 0x34)) > item.item_level {
+        if !force_named && i32::from(super::tables::i16_at(r, 0x34)) > item.item_level {
             continue;
         }
         if ctx.file_index > 0 && (ctx.file_index - 1) as usize == index {
@@ -1332,7 +1341,7 @@ pub(crate) fn roll_unique(t: &ItemTables, item: &mut Item, ctx: &GenContext, spa
         total = total.wrapping_add(weight);
     }
     if candidates.is_empty() {
-        if row.unique() && (t.native_drops.is_none() || ctx.file_index <= 0) {
+        if !force_named && row.unique() && (t.native_drops.is_none() || ctx.file_index <= 0) {
             return true;
         }
         item.file_index = -1;
@@ -1350,9 +1359,13 @@ pub(crate) fn roll_unique(t: &ItemTables, item: &mut Item, ctx: &GenContext, spa
         chosen = candidates[w - 1].0 as i64;
     }
     let chosen = chosen as usize;
-    let allowed = match &spawned {
-        None => true,
-        Some(bits) => row.quest() || (chosen <= 0x1000 && bits[chosen >> 5] & (1 << (chosen & 31)) == 0),
+    let allowed = if force_named {
+        true
+    } else {
+        match &spawned {
+            None => true,
+            Some(bits) => row.quest() || (chosen <= 0x1000 && bits[chosen >> 5] & (1 << (chosen & 31)) == 0),
+        }
     };
     if allowed {
         let Some(unique) = t.uniques.get(chosen) else { return false };
@@ -1360,7 +1373,7 @@ pub(crate) fn roll_unique(t: &ItemTables, item: &mut Item, ctx: &GenContext, spa
             return false;
         }
         item.file_index = chosen as i32;
-        if mark_unique_dropped(&row, unique, chosen, spawned) {
+        if force_named || mark_unique_dropped(&row, unique, chosen, spawned) {
             item.flags &= !flag::IDENTIFIED;
             apply_affix_stats(t, item, 3, None);
             return true;
@@ -1390,11 +1403,15 @@ fn mark_unique_dropped(row: &super::tables::ItemRow, unique: &super::tables::Nam
 pub(crate) fn generate_set(t: &ItemTables, item: &mut Item, ctx: &GenContext) -> bool {
     let Some(row) = t.item(item.class_id) else { return false };
     let code = row.code();
+    let force_named = ctx.file_index > 0 && ctx.flags & CTX_FORCE_NAMED_ROW != 0;
     let mut candidates: Vec<(usize, i32)> = Vec::new();
     let mut total = 0i32;
     let mut forced: i64 = -1;
     for (index, set) in t.sets.iter().enumerate() {
         if code != set.code {
+            continue;
+        }
+        if force_named && (ctx.file_index - 1) as usize != index {
             continue;
         }
         let r = &set.row;
@@ -1408,8 +1425,8 @@ pub(crate) fn generate_set(t: &ItemTables, item: &mut Item, ctx: &GenContext) ->
             super::tables::u16_at(r, 0x22)
         };
         if !((version < 100 || item.version >= 100)
-            && i32::from(super::tables::i16_at(r, 0x30)) <= item.item_level
-            && (super::tables::i16_at(r, 0x2C) != 0x1D || ctx.flags & flag::RELOAD != 0))
+            && (force_named || i32::from(super::tables::i16_at(r, 0x30)) <= item.item_level)
+            && (force_named || super::tables::i16_at(r, 0x2C) != 0x1D || ctx.flags & flag::RELOAD != 0))
         {
             continue;
         }
@@ -1573,3 +1590,169 @@ pub(crate) fn clear_affixes(item: &mut Item) {
 
 /// `quality` constants shared with the generator.
 pub(crate) const _QUALITY_RARE: i32 = quality::RARE;
+
+#[cfg(test)]
+pub(crate) fn set_test_native_drop_conditions(tables: &mut ItemTables, hell_uniques: &[usize], hell_sets: &[usize]) {
+    use super::native_drop::{Condition, DropRules};
+    let mut uniques = vec![Condition::Always; tables.uniques.len()];
+    for &index in hell_uniques {
+        uniques[index] = Condition::Hell;
+    }
+    let mut sets = vec![Condition::Always; tables.sets.len()];
+    for &index in hell_sets {
+        sets[index] = Condition::Hell;
+    }
+    tables.native_drops = Some(DropRules { bases: vec![Condition::Always; tables.items.len()], uniques, sets });
+}
+
+#[cfg(test)]
+mod forced_row_tests {
+    use super::*;
+    use crate::item::{
+        generate::{ItemUnits, create_item_instance, drop_context},
+        native_drop::{Condition, DropRules},
+        tables::{ITEMS_STRIDE, ITEMTYPES_STRIDE, ItemRow, ItemTypeRow, NamedItem, PROPERTIES_STRIDE, PropertyRow, SETITEMS_STRIDE, SetDef, StatSave, UNIQUEITEMS_STRIDE},
+    };
+    use crate::seed::Seed;
+
+    const STAT_OSKILL: u32 = 97;
+    const PROP_OSKILL: i32 = 1;
+
+    struct Units(u32);
+
+    impl ItemUnits for Units {
+        fn create_item_unit(&mut self) -> (u32, Seed, Seed) {
+            self.0 += 1;
+            (self.0, Seed::from_words(0x1111_0000 + self.0, 0x2222_0000), Seed::from_words(0x3333_0000 + self.0, 0x4444_0000))
+        }
+    }
+
+    fn write_prop(row: &mut [u8], at: usize, code: i32, param: i32, min: i32, max: i32) {
+        row[at..at + 4].copy_from_slice(&code.to_le_bytes());
+        row[at + 4..at + 8].copy_from_slice(&param.to_le_bytes());
+        row[at + 8..at + 12].copy_from_slice(&min.to_le_bytes());
+        row[at + 12..at + 16].copy_from_slice(&max.to_le_bytes());
+    }
+
+    fn synthetic_tables() -> ItemTables {
+        let mut types = vec![ItemTypeRow(vec![0; ITEMTYPES_STRIDE]); 64];
+        for row in &mut types {
+            row.0[0x21] = 0xFF;
+        }
+        let make_base = |code: &[u8; 4], ty: i16| {
+            let mut row = ItemRow(vec![0; ITEMS_STRIDE]);
+            row.0[0x80..0x84].copy_from_slice(code);
+            row.0[0x10F] = 1;
+            row.0[0x110] = 1;
+            row.0[0x11E..0x120].copy_from_slice(&ty.to_le_bytes());
+            row
+        };
+        let bases = vec![
+            make_base(b"sw1 ", item_type::WEAPON as i16),
+            make_base(b"cm1 ", item_type::CHARM as i16),
+            make_base(b"jw1 ", item_type::MISCELLANEOUS as i16),
+        ];
+        let mut tables = ItemTables::synthetic(bases, types, Vec::new());
+        tables.stat_save = vec![StatSave { save_bits: 10, save_param_bits: 16, ..Default::default() }; 200];
+        let mut props = vec![PropertyRow(vec![0; PROPERTIES_STRIDE]); 2];
+        props[PROP_OSKILL as usize].0[0x18] = 22;
+        props[PROP_OSKILL as usize].0[0x20..0x22].copy_from_slice(&(STAT_OSKILL as u16).to_le_bytes());
+        tables.affix.properties = props;
+
+        let make_unique = |name: &[u8], code: &[u8; 4], spawnable: bool, lvl: i16, oskill: Option<(i32, i32)>| {
+            let mut row = vec![0; UNIQUEITEMS_STRIDE];
+            row[0x2C] = u8::from(spawnable);
+            row[0x30] = 1;
+            row[0x34..0x36].copy_from_slice(&lvl.to_le_bytes());
+            if let Some((skill_id, skill_lvl)) = oskill {
+                write_prop(&mut row, 0x8C, PROP_OSKILL, skill_id, skill_lvl, skill_lvl);
+            }
+            NamedItem { name: name.to_vec(), code: u32::from_le_bytes(*code), row }
+        };
+        tables.uniques = vec![
+            make_unique(b"High Level Blade", b"sw1 ", true, 120, None),
+            make_unique(b"Hell Gate Blade", b"sw1 ", true, 85, None),
+            make_unique(b"Retired Charm", b"cm1 ", false, 110, None),
+            make_unique(b"Shared Skill Jewel", b"jw1 ", true, 105, Some((14, 3))),
+            make_unique(b"Shared Skill Jewel", b"jw1 ", true, 105, Some((47, 5))),
+        ];
+
+        let mut set_row = vec![0; SETITEMS_STRIDE];
+        set_row[0x24] = 0;
+        set_row[0x2C..0x2E].copy_from_slice(&0x001Du16.to_le_bytes());
+        set_row[0x30..0x32].copy_from_slice(&200i16.to_le_bytes());
+        set_row[0x34] = 1;
+        tables.sets = vec![NamedItem { name: b"High Level Set Blade".to_vec(), code: u32::from_le_bytes(*b"sw1 "), row: set_row }];
+        tables.set_defs = vec![SetDef { version: 100, ..Default::default() }; 0x20];
+        tables.native_drops = Some(DropRules {
+            bases: vec![Condition::Always; 3],
+            uniques: vec![Condition::Always, Condition::Hell, Condition::Always, Condition::Always, Condition::Always],
+            sets: vec![Condition::Hell],
+        });
+        tables
+    }
+
+    #[test]
+    fn forced_unique_and_set_rows_bypass_level_hell_and_spawnable_while_normal_drops_enforce_them() {
+        let tables = synthetic_tables();
+        let mut units = Units(0);
+
+        // Normal drops in Normal difficulty at ilvl 99 reject lvl=120, Condition::Hell, spawnable=0, and lvl=200 set.
+        let normal_lvl120 = drop_context(0, quality::UNIQUE, 1, 0, -1, 99, (0, 0), true, 0);
+        assert_ne!(create_item_instance(&tables, &mut units, &normal_lvl120).unwrap().quality, quality::UNIQUE);
+        let normal_hell = drop_context(0, quality::UNIQUE, 2, 0, -1, 99, (0, 0), true, 0);
+        assert_ne!(create_item_instance(&tables, &mut units, &normal_hell).unwrap().quality, quality::UNIQUE);
+        let normal_retired_random = drop_context(1, quality::UNIQUE, 0, 0, -1, 120, (0, 0), true, 2);
+        assert_ne!(create_item_instance(&tables, &mut units, &normal_retired_random).unwrap().quality, quality::UNIQUE);
+        let normal_set200 = drop_context(0, quality::SET, 1, 0, -1, 99, (0, 0), true, 0);
+        assert_ne!(create_item_instance(&tables, &mut units, &normal_set200).unwrap().quality, quality::SET);
+
+        // Forced dev rows roll lvl=120 unique, Condition::Hell unique in Normal, spawnable=0 retired charm, and lvl=200 set.
+        let forced_lvl120 = drop_context(0, quality::UNIQUE, 1, CTX_FORCE_NAMED_ROW as i32, -1, 99, (0, 0), true, 0);
+        let item = create_item_instance(&tables, &mut units, &forced_lvl120).unwrap();
+        assert_eq!((item.quality, item.file_index), (quality::UNIQUE, 0));
+
+        let forced_hell = drop_context(0, quality::UNIQUE, 2, CTX_FORCE_NAMED_ROW as i32, -1, 99, (0, 0), true, 0);
+        let item = create_item_instance(&tables, &mut units, &forced_hell).unwrap();
+        assert_eq!((item.quality, item.file_index), (quality::UNIQUE, 1));
+
+        let forced_retired = drop_context(1, quality::UNIQUE, 3, CTX_FORCE_NAMED_ROW as i32, -1, 99, (0, 0), true, 0);
+        let item = create_item_instance(&tables, &mut units, &forced_retired).unwrap();
+        assert_eq!((item.quality, item.file_index), (quality::UNIQUE, 2));
+
+        let forced_set200 = drop_context(0, quality::SET, 1, CTX_FORCE_NAMED_ROW as i32, -1, 99, (0, 0), true, 0);
+        let item = create_item_instance(&tables, &mut units, &forced_set200).unwrap();
+        assert_eq!((item.quality, item.file_index), (quality::SET, 0));
+
+        // Legacy tables without native_drops also allow forced spawnable=0 rows while keeping normal drops gated.
+        let mut legacy = synthetic_tables();
+        legacy.native_drops = None;
+        let normal_legacy_retired = drop_context(1, quality::UNIQUE, 3, 0, -1, 120, (0, 0), true, 2);
+        assert_ne!(create_item_instance(&legacy, &mut units, &normal_legacy_retired).unwrap().quality, quality::UNIQUE);
+        let forced_legacy_retired = drop_context(1, quality::UNIQUE, 3, CTX_FORCE_NAMED_ROW as i32, -1, 99, (0, 0), true, 0);
+        let item = create_item_instance(&legacy, &mut units, &forced_legacy_retired).unwrap();
+        assert_eq!((item.quality, item.file_index), (quality::UNIQUE, 2));
+    }
+
+    #[test]
+    fn forced_per_skill_oskill_unique_rows_select_exact_row_and_ignore_unique_spawn_history() {
+        let tables = synthetic_tables();
+        let mut units = Units(0);
+        let mut spawned = vec![u32::MAX; 4];
+
+        for (row_idx, expected_skill, expected_val) in [(3, 14u32, 3), (4, 47u32, 5)] {
+            let ctx = drop_context(2, quality::UNIQUE, row_idx + 1, CTX_FORCE_NAMED_ROW as i32, -1, 99, (0, 0), true, 0);
+            let mut item = create_item_instance(&tables, &mut units, &ctx).unwrap();
+            item.mods.clear();
+            assert!(roll_unique(&tables, &mut item, &ctx, Some(&mut spawned)));
+            assert_eq!(item.file_index, row_idx);
+            let granted = item.mods.iter().map(|list| list.get(STAT_OSKILL, expected_skill)).sum::<i32>();
+            assert_eq!(granted, expected_val);
+        }
+
+        // Normal roll with unique_spawn bit already set is still blocked.
+        let normal_ctx = drop_context(2, quality::UNIQUE, 4, 0, -1, 120, (0, 0), true, 2);
+        let mut item = create_item_instance(&tables, &mut units, &normal_ctx).unwrap();
+        assert!(!roll_unique(&tables, &mut item, &normal_ctx, Some(&mut spawned)));
+    }
+}

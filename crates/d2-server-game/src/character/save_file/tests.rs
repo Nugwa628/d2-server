@@ -289,7 +289,7 @@ fn a_session_save_writes_live_gold_without_the_load_clamp() {
         stat(15, 2_500_001),
     ];
     let source = loaded(&fixture, &stats, &[], b"JM\0\0jfkf\0");
-    let session = write_session_save(&source, &fixture.tables(), &GAME, 1, &[], None, None, None, None, None, None, None, None).unwrap();
+    let session = write_session_save(&source, &fixture.tables(), &GAME, 1, &[], None, None, None, None, None, None, None, None, AllDifficultyUnlocks::default()).unwrap();
     let loaded_file = rewrite_save(&source, &fixture.tables(), &GAME, 1).unwrap();
     let saved = |bytes: &[u8]| {
         CountedCharacterSections::parse(bytes, fixture.widths())
@@ -322,7 +322,7 @@ fn a_session_save_writes_the_live_quest_record_and_intro_banks_of_its_difficulty
     record[47] = 0xBEEF;
     let intro = NpcIntroBanks { difficulty: 1, spoken: 0x0102_0304_0506_0708, intro2: 0x2A };
     let session =
-        write_session_save(&source, &fixture.tables(), &GAME, 1, &[], None, Some((1, &record)), Some(intro), None, None, None, None, None).unwrap();
+        write_session_save(&source, &fixture.tables(), &GAME, 1, &[], None, Some((1, &record)), Some(intro), None, None, None, None, None, AllDifficultyUnlocks::default()).unwrap();
     // The other difficulties retain their loaded state after normalization.
     let plain = rewrite_save(&source, &fixture.tables(), &GAME, 1).unwrap();
     let before = d2_save::save_sections::read_npc_introductions(&plain).unwrap();
@@ -523,7 +523,7 @@ fn a_session_save_writes_the_live_corpse_list_and_keeps_the_loaded_one_without_i
     let mut body = b"JM\x01\0".to_vec();
     body.extend_from_slice(&BELT_CELL_0);
     let session =
-        write_session_save(&source, &fixture.tables(), &GAME, 1, &[], None, None, None, None, None, None, None, Some(Some((4_600, 4_700, &body)))).unwrap();
+        write_session_save(&source, &fixture.tables(), &GAME, 1, &[], None, None, None, None, None, None, None, Some(Some((4_600, 4_700, &body))), AllDifficultyUnlocks::default()).unwrap();
     let mut expected = b"JM\x01\0".to_vec();
     expected.extend_from_slice(&0_u32.to_le_bytes());
     expected.extend_from_slice(&4_600_u32.to_le_bytes());
@@ -533,12 +533,12 @@ fn a_session_save_writes_the_live_corpse_list_and_keeps_the_loaded_one_without_i
     assert!(session.ends_with(&expected), "the live body replaces the loaded corpse block");
     assert_eq!(rewrite_save(&session, &fixture.tables(), &GAME, 1).unwrap(), session);
     // A live corpse list without a body: "JM" and a count of 0.
-    let emptied = write_session_save(&source, &fixture.tables(), &GAME, 1, &[], None, None, None, None, None, None, None, Some(None)).unwrap();
+    let emptied = write_session_save(&source, &fixture.tables(), &GAME, 1, &[], None, None, None, None, None, None, None, Some(None), AllDifficultyUnlocks::default()).unwrap();
     assert!(emptied.ends_with(b"JM\0\0jfkf\0"), "the picked-up body leaves an empty corpse list");
     assert_eq!(emptied.len(), source.len() - (loaded_corpse.len() - 4));
     assert_eq!(rewrite_save(&emptied, &fixture.tables(), &GAME, 1).unwrap(), emptied);
     // Without a live corpse list the loaded block stays.
-    let kept = write_session_save(&source, &fixture.tables(), &GAME, 1, &[], None, None, None, None, None, None, None, None).unwrap();
+    let kept = write_session_save(&source, &fixture.tables(), &GAME, 1, &[], None, None, None, None, None, None, None, None, AllDifficultyUnlocks::default()).unwrap();
     assert!(kept.ends_with(&tail));
 }
 
@@ -564,7 +564,7 @@ fn a_session_save_writes_the_live_hireling_record_and_items() {
     let mut list = b"JM\x01\0".to_vec();
     list.extend_from_slice(&BELT_CELL_0);
     let pets = SessionPets { merc: Some((header, list.clone())), golem: None };
-    let hired = write_session_save(&source, &fixture.tables(), &GAME, 1, &[], None, None, None, Some(&pets), None, None, None, None).unwrap();
+    let hired = write_session_save(&source, &fixture.tables(), &GAME, 1, &[], None, None, None, Some(&pets), None, None, None, None, AllDifficultyUnlocks::default()).unwrap();
     assert_eq!(&hired[0xaf..0xb3], &0_u32.to_le_bytes());
     assert_eq!(&hired[0xb3..0xb7], &0x1234_5678_u32.to_le_bytes());
     assert_eq!(&hired[0xb7..0xb9], &5_u16.to_le_bytes());
@@ -579,16 +579,16 @@ fn a_session_save_writes_the_live_hireling_record_and_items() {
 
     let dead = MercHeader { dead: true, ..header };
     let pets = SessionPets { merc: Some((dead, b"JM\0\0".to_vec())), golem: None };
-    let fallen = write_session_save(&hired, &fixture.tables(), &GAME, 1, &[], None, None, None, Some(&pets), None, None, None, None).unwrap();
+    let fallen = write_session_save(&hired, &fixture.tables(), &GAME, 1, &[], None, None, None, Some(&pets), None, None, None, None, AllDifficultyUnlocks::default()).unwrap();
     assert_eq!(&fallen[0xaf..0xb3], &0x0001_0000_u32.to_le_bytes());
     assert!(fallen.ends_with(b"jfJM\0\0kf\0"));
 
     // No live hireling: the header record stays zero and no list follows "jf".
-    let none = write_session_save(&hired, &fixture.tables(), &GAME, 1, &[], None, None, None, Some(&SessionPets::default()), None, None, None, None).unwrap();
+    let none = write_session_save(&hired, &fixture.tables(), &GAME, 1, &[], None, None, None, Some(&SessionPets::default()), None, None, None, None, AllDifficultyUnlocks::default()).unwrap();
     assert_eq!(&none[0xaf..0xbf], &[0; 16]);
     assert!(none.ends_with(b"jfkf\0"));
     // `None` keeps the loaded hireling.
-    let kept = write_session_save(&hired, &fixture.tables(), &GAME, 1, &[], None, None, None, None, None, None, None, None).unwrap();
+    let kept = write_session_save(&hired, &fixture.tables(), &GAME, 1, &[], None, None, None, None, None, None, None, None, AllDifficultyUnlocks::default()).unwrap();
     assert_eq!(&kept[0xaf..0xbf], &hired[0xaf..0xbf]);
     assert!(kept.ends_with(&tail));
 }
@@ -598,7 +598,7 @@ fn session_golem_replaces_or_clears_the_loaded_record_only_with_a_live_snapshot(
     let fixture = Fixture::new();
     let source = loaded(&fixture, &[stat(12, 1)], &[], b"JM\0\0jfkf\0");
     let save = |bytes: &[u8], pets: Option<&SessionPets>| {
-        write_session_save(bytes, &fixture.tables(), &GAME, 1, &[], None, None, None, pets, None, None, None, None).unwrap()
+        write_session_save(bytes, &fixture.tables(), &GAME, 1, &[], None, None, None, pets, None, None, None, None, AllDifficultyUnlocks::default()).unwrap()
     };
     // Use distinct compact records to check framing independently of summon eligibility.
     let staged = |record: &[u8]| {
@@ -1476,4 +1476,62 @@ fn new_classic_characters_read_through_the_item_section_records() {
             .unwrap_or_else(|error| panic!("{what}: {error}"));
         assert_eq!(state.items.count() as usize, roots.len(), "{what}");
     }
+}
+
+#[test]
+fn session_save_unlocks_waypoints_and_act_tabs_across_all_three_difficulties() {
+    let fixture = Fixture::new();
+    let mut source = loaded(&fixture, &[stat(11, 1 << 8), stat(12, 1)], &[], b"JM\0\0jfkf\0");
+    // Seed distinct quest bits on Nightmare and Hell so we can verify they survive.
+    let quest_start = HEADER_LEN + 10;
+    let nm_word2 = quest_start + QUEST_RECORD_LEN + 2 * 2;
+    let nm_word7 = quest_start + QUEST_RECORD_LEN + 7 * 2;
+    let hell_word9 = quest_start + 2 * QUEST_RECORD_LEN + 9 * 2;
+    source[nm_word2..nm_word2 + 2].copy_from_slice(&0x0040_u16.to_le_bytes());
+    source[nm_word7..nm_word7 + 2].copy_from_slice(&0x0004_u16.to_le_bytes());
+    source[hell_word9..hell_word9 + 2].copy_from_slice(&0x0200_u16.to_le_bytes());
+    // Seed a pre-existing waypoint bit on Hell to verify OR merge.
+    let wp_start = HEADER_LEN + QUEST_SECTION_LEN + 8;
+    let hell_wp_entry = wp_start + 2 * WAYPOINT_ENTRY_LEN;
+    let hell_wp_word2 = hell_wp_entry + 4;
+    source[hell_wp_entry..hell_wp_entry + WAYPOINT_RECORD_LEN].fill(0);
+    source[hell_wp_entry..hell_wp_entry + 2].copy_from_slice(&WAYPOINT_SIGNATURE.to_le_bytes());
+    source[hell_wp_word2..hell_wp_word2 + 2].copy_from_slice(&0x0080_u16.to_le_bytes());
+    seal(&mut source);
+
+    let mask = [0x0102, 0xffff, 0x007f, 0x0003, 0, 0, 0, 0];
+    let unlocks = AllDifficultyUnlocks { waypoints: Some(mask), act_tabs: true };
+    let session = write_session_save(
+        &source,
+        &fixture.tables(),
+        &GAME,
+        1,
+        &[],
+        None,
+        None,
+        None,
+        None,
+        Some((0, &mask)),
+        None,
+        None,
+        None,
+        unlocks,
+    )
+    .unwrap();
+    let quests = d2_save::save_sections::read_quests(&session).unwrap();
+    let tab_mask = crate::builtins::dev_menu::ACT_TAB_QUEST_BITS.iter().fold(0u16, |acc, &bit| acc | (1u16 << bit));
+    for diff in 0..3 {
+        let entry = wp_start + diff * WAYPOINT_ENTRY_LEN;
+        assert_eq!(u16_at(&session, entry), WAYPOINT_SIGNATURE);
+        assert_eq!(u16_at(&session, entry + 2), 0xffff);
+        assert_eq!(u16_at(&session, entry + 4) & 0x007f, 0x007f);
+        assert_eq!(u16_at(&session, entry + 6) & 0x0003, 0x0003);
+        for &word in &crate::builtins::dev_menu::ACT_TAB_QUEST_WORDS {
+            assert_eq!(quests[diff][usize::from(word)] & tab_mask, tab_mask);
+        }
+    }
+    assert_eq!(u16_at(&session, hell_wp_word2), 0x00ff);
+    assert_eq!(quests[1][2], 0x0040);
+    assert_eq!(quests[1][7], 0x0004 | tab_mask);
+    assert_eq!(quests[2][9], 0x0200);
 }

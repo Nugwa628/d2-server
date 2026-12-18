@@ -91,7 +91,7 @@ impl Inventory {
     }
 
     /// A trade, cube or cursor interaction owns the inventory right now.
-    fn storage_locked(&self) -> bool {
+    pub(crate) fn storage_locked(&self) -> bool {
         self.trade_busy() || self.player_trade_pending()
     }
 

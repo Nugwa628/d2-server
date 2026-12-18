@@ -103,6 +103,7 @@ pub(crate) struct NativeSaveWriter {
     npc_intro: Option<save_file::NpcIntroBanks>,
     /// The live unit's waypoint record of one difficulty, written in place of the loaded one.
     waypoints: Option<(u8, [u16; 8])>,
+    all_difficulty_unlocks: save_file::AllDifficultyUnlocks,
     pets: Option<save_file::SessionPets>,
     /// Replace the draft's hotkeys with the live player's 16 bindings.
     hotkeys: Option<super::hotkeys::HotkeyImage>,
@@ -132,6 +133,7 @@ impl NativeSaveWriter {
             quest_record: None,
             npc_intro: None,
             waypoints: None,
+            all_difficulty_unlocks: save_file::AllDifficultyUnlocks::default(),
             pets: None,
             hotkeys: None,
             skills: None,
@@ -197,6 +199,16 @@ impl NativeSaveWriter {
         self
     }
 
+    pub(super) fn with_waypoints_all_difficulties(mut self, words: [u16; 8]) -> Self {
+        self.all_difficulty_unlocks.waypoints = Some(words);
+        self
+    }
+
+    pub(super) fn with_unlock_act_tabs_all_difficulties(mut self) -> Self {
+        self.all_difficulty_unlocks.act_tabs = true;
+        self
+    }
+
     pub(super) fn with_carried(mut self, list: Vec<u8>, gold: i32) -> Self {
         self.carried = Some((list, gold));
         self
@@ -235,7 +247,7 @@ impl NativeSaveWriter {
         let quests = self.quest_record.as_ref().map(|(difficulty, record)| (*difficulty, record));
         let waypoints = self.waypoints.as_ref().map(|(difficulty, words)| (*difficulty, words));
         let corpse = self.corpse.as_ref().map(|corpse| corpse.as_ref().map(|(x, y, list)| (*x, *y, list.as_slice())));
-        write_session_save(&draft, &tables, &self.game, time32, &self.stats, carried, quests, self.npc_intro, self.pets.as_ref(), waypoints, self.skills.as_deref(), self.act, corpse)
+        write_session_save(&draft, &tables, &self.game, time32, &self.stats, carried, quests, self.npc_intro, self.pets.as_ref(), waypoints, self.skills.as_deref(), self.act, corpse, self.all_difficulty_unlocks)
     }
 }
 

@@ -363,7 +363,7 @@ const STATE_PLAYERBODY: u32 = 7;
 impl Area {
     /// Sync player and inventory inputs, resolve the interaction and snapshot item stats for change
     /// callbacks. Return `None` without loot, inventory or a player.
-    pub(super) fn begin_item_op(
+    pub(crate) fn begin_item_op(
         &mut self,
         game: &Game,
         client: usize,
@@ -531,7 +531,7 @@ impl Area {
 
     /// Send owner packets and apply item stat changes before updating skills, pets and auras. Mirror
     /// selections into combat, drop belt overflow at the player and rebuild the combat arms.
-    pub(super) fn end_item_op(
+    pub(crate) fn end_item_op(
         &mut self,
         game: &mut Game,
         client: usize,

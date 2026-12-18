@@ -143,6 +143,16 @@ fn patch_progress(save: &mut D2rSave, live: &LiveSave, difficulty: u8) -> io::Re
             .ok_or_else(|| invalid("invalid native quest bank"))?;
         record.words.copy_from_slice(words);
     }
+    if live.unlock_act_tabs_all_difficulties {
+        let mask = crate::builtins::dev_menu::ACT_TAB_QUEST_BITS.iter().fold(0u16, |acc, &bit| acc | (1u16 << bit));
+        for record in head.quests.records.iter_mut().take(3) {
+            for &word in &crate::builtins::dev_menu::ACT_TAB_QUEST_WORDS {
+                if let Some(slot) = record.words.get_mut(usize::from(word)) {
+                    *slot |= mask;
+                }
+            }
+        }
+    }
     if let Some((bank, words)) = &live.waypoints {
         let record = head
             .waypoints
@@ -151,6 +161,20 @@ fn patch_progress(save: &mut D2rSave, live: &LiveSave, difficulty: u8) -> io::Re
             .filter(|r| *bank == difficulty && words[0] == 0x102 && r.history.len() == words.len())
             .ok_or_else(|| invalid("invalid native waypoint bank"))?;
         record.history.copy_from_slice(words);
+    }
+    if let Some(words) = &live.waypoints_all_difficulties {
+        if words[0] != 0x102 {
+            return Err(invalid("invalid native waypoint bank"));
+        }
+        for record in head.waypoints.records.iter_mut().take(3) {
+            if record.history.len() != words.len() {
+                return Err(invalid("invalid native waypoint bank"));
+            }
+            record.history[0] = 0x102;
+            for (dst, src) in record.history[1..].iter_mut().zip(&words[1..]) {
+                *dst |= *src;
+            }
+        }
     }
     if let Some(banks) = live.intro {
         let intro = &mut head.intro;
@@ -223,3 +247,147 @@ fn patch_bindings(save: &mut D2rSave, live: &LiveSave) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod dev_persistence_tests {
+    use super::*;
+    use crate::builtins::dev_menu::{ACT_TAB_QUEST_BITS, ACT_TAB_QUEST_WORDS};
+    use d2_save::layout::d2r_head::{HeaderLadder, LadderV104, QuestRecord, WaypointRecord};
+    use d2_tables::{BaseColumns, StatColumns};
+
+    struct MinimalTables;
+
+    impl SaveTables for MinimalTables {
+        fn base(&self, code: [u8; 4]) -> Option<BaseColumns> {
+            (code == *b"hp1 ").then_some(BaseColumns::default())
+        }
+
+        fn stat(&self, id: u16) -> Option<StatColumns> {
+            let (csv_bits, csv_param, val_shift) = match id {
+                4 => (11, 0, 0),
+                6 => (21, 0, 8),
+                12 => (7, 0, 0),
+                13 => (32, 0, 0),
+                14 => (23, 0, 0),
+                _ => return None,
+            };
+            Some(StatColumns { csv_bits, csv_param, val_shift, ..Default::default() })
+        }
+    }
+
+    fn sample_save() -> D2rSave {
+        let mut save = D2rSave::default();
+        let h = &mut save.head.header;
+        h.version = 105;
+        h.class = 0;
+        h.level = 10;
+        h.stats = 16;
+        h.skills = 30;
+        h.status = 0x20;
+        h.progression = 0x00;
+        h.skill_keys.resize(16, Default::default());
+        h.selected_skills.resize(4, Default::default());
+        h.component = vec![0x21; 16];
+        h.comp_color = vec![0x42; 16];
+        h.town = vec![0x80, 0, 0];
+        h.ladder = HeaderLadder::LadderV104(LadderV104 {
+            save_times: vec![0; 6],
+            experiences: vec![0; 6],
+            game_version: 3,
+            ..Default::default()
+        });
+        h.preview_items.resize(4, Default::default());
+        h.preview_name = vec![0; 96];
+        h.preview_name[..4].copy_from_slice(b"Hero");
+        save.head.quests.version = 6;
+        save.head.quests.size = 298;
+        let mut normal_q = vec![0u16; 48];
+        let mut nm_q = vec![0u16; 48];
+        let mut hell_q = vec![0u16; 48];
+        normal_q[1] = 0x0001;
+        nm_q[2] = 0x0040;
+        nm_q[7] = 0x0004;
+        hell_q[9] = 0x0200;
+        save.head.quests.records = vec![
+            QuestRecord { words: normal_q },
+            QuestRecord { words: nm_q },
+            QuestRecord { words: hell_q },
+        ];
+        save.head.waypoints.unk_02 = 1;
+        save.head.waypoints.size = 80;
+        save.head.waypoints.records = vec![
+            WaypointRecord { history: vec![0x102, 0x0001, 0, 0, 0, 0, 0, 0], unk_18: 0, unk_1c: 0 },
+            WaypointRecord { history: vec![0x102, 0x0005, 0, 0, 0, 0, 0, 0], unk_18: 0, unk_1c: 0 },
+            WaypointRecord { history: vec![0x102, 0x0001, 0x0080, 0, 0, 0, 0, 0], unk_18: 0, unk_1c: 0 },
+        ];
+        save.head.intro.size = 52;
+        save.head.intro.quest_intro = vec![vec![0; 8]; 3];
+        save.head.intro.npc_intro = vec![vec![0; 8]; 3];
+        save.stats.stats = vec![
+            CharStat { id: 12, param: Some(0), value: Some(10) },
+            CharStat { id: 0x1ff, ..Default::default() },
+        ];
+        save.skills.ranks = vec![0; 30];
+        save.items.tail = Some(d2_save::layout::d2r_item_lists::ExpansionTail {
+            demon: Some(d2_save::layout::d2r_item_lists::DemonSection {
+                section_version: 1,
+                present: 0,
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        let encoded = save.encode_native(&MinimalTables).unwrap();
+        D2rSave::parse_native(&encoded, &MinimalTables).unwrap()
+    }
+
+    #[test]
+    fn unlock_waypoints_persists_all_three_difficulties_and_preserves_other_quest_bits() {
+        let save = sample_save();
+        let mask = [0x102, 0xffff, 0xffff, 0x007f, 0, 0, 0, 0];
+        let live = LiveSave {
+            waypoints: Some((0, mask)),
+            waypoints_all_difficulties: Some(mask),
+            unlock_act_tabs_all_difficulties: true,
+            ..Default::default()
+        };
+        let bytes = write_native(&save, &LiveSave::default(), &live, 0, &MinimalTables).unwrap();
+        let parsed = D2rSave::parse_native(&bytes, &MinimalTables).unwrap();
+        let tab_mask = ACT_TAB_QUEST_BITS.iter().fold(0u16, |acc, &b| acc | (1u16 << b));
+        for diff in 0..3 {
+            let wp = &parsed.head.waypoints.records[diff].history;
+            assert_eq!(wp[0], 0x102);
+            assert_eq!(wp[1], 0xffff);
+            assert_eq!(wp[2], 0xffff);
+            assert_eq!(wp[3], 0x007f);
+            for &word in &ACT_TAB_QUEST_WORDS {
+                assert_eq!(parsed.head.quests.records[diff].words[usize::from(word)] & tab_mask, tab_mask);
+            }
+        }
+        // Preserve unrelated bits on Nightmare and Hell.
+        assert_eq!(parsed.head.quests.records[1].words[2], 0x0040);
+        assert_eq!(parsed.head.quests.records[1].words[7], 0x0004 | tab_mask);
+        assert_eq!(parsed.head.quests.records[2].words[9], 0x0200);
+        assert_eq!(parsed.head.waypoints.records[2].history[2] & 0x0080, 0x0080);
+    }
+
+    #[test]
+    fn complete_quests_updates_only_current_difficulty_and_advances_progression() {
+        let save = sample_save();
+        let mut active = [0u16; 48];
+        active[1] = 0x1001;
+        active[40] = 0x1001;
+        let live = LiveSave {
+            quests: Some((1, active)),
+            progression: 10,
+            ..Default::default()
+        };
+        let bytes = write_native(&save, &LiveSave::default(), &live, 1, &MinimalTables).unwrap();
+        let parsed = D2rSave::parse_native(&bytes, &MinimalTables).unwrap();
+        assert_eq!(parsed.head.header.progression, 10);
+        assert_eq!(parsed.head.quests.records[1].words[1], 0x1001);
+        assert_eq!(parsed.head.quests.records[1].words[40], 0x1001);
+        // Normal and Hell remain untouched.
+        assert_eq!(parsed.head.quests.records[0].words, save.head.quests.records[0].words);
+        assert_eq!(parsed.head.quests.records[2].words, save.head.quests.records[2].words);
+    }
+}
