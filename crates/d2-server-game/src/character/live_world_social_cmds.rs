@@ -448,7 +448,7 @@ impl LiveWorld {
                 (STAT_MANA, max_mana),
                 (cstat::STAMINA, max_stamina),
             ] {
-                if let Ok(pkt) = writers::set_attribute(stat_id as u16, value as u32) {
+                if let Ok(pkt) = writers::set_attribute(client.data_profile, stat_id as u16, value as u32) {
                     client.queue_packet(&pkt);
                 }
             }
@@ -528,7 +528,7 @@ impl LiveWorld {
         self.area.sync_vitals_gold(&mut self.game);
         if let Some(client) = self.game.clients.get_mut(index) {
             client.basics.gold = new_gold as u32;
-            if let Ok(pkt) = writers::set_attribute(STAT_GOLD as u16, new_gold as u32) {
+            if let Ok(pkt) = writers::set_attribute(client.data_profile, STAT_GOLD as u16, new_gold as u32) {
                 client.queue_packet(&pkt);
             }
         }

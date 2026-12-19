@@ -246,7 +246,7 @@ fn synthetic_world() -> LiveWorld {
         peer_mod_outbox: BTreeMap::new(),
         packet_injections: Vec::new(),
         peer_injected_packets: BTreeMap::new(),
-        dev_chat_enabled: false,
+        dev_chat_enabled: None,
     };
     world.bind_host_seat(HOST_GUID);
     world.bind_host_seat(GUEST_GUID);
@@ -601,4 +601,50 @@ fn dev_killall_kills_hostiles_in_level_and_spares_npcs_pets_tokens_and_other_lev
     assert_ne!(world.area.st.units[player_pet as usize].mode, mode::DEATH);
     assert_ne!(world.area.st.units[hostile_other_level as usize].mode, mode::DEATH);
     assert_eq!(system_chats(&drain_packets(&mut world, HOST_PEER)), vec!["Killed 2 monsters."]);
+}
+
+#[test]
+fn dev_chat_gate_enforces_player_owned_session_policy_and_dev_menu_config() {
+    use crate::builtins::{BuiltinConfigStore, dev_menu::DEV_MENU_NAME};
+    use d2_mod::{ModManifest, SessionPolicy};
+
+    // Server-managed games always fail closed even if dev_chat_enabled is set.
+    let mut world = synthetic_world();
+    world.set_session_policy(SessionPolicy::ServerManaged);
+    world.set_dev_chat_enabled(true);
+    world.apply(HOST_PEER, &chat_packet("/god"));
+    assert!(!world.player_god_mode(HOST_PEER));
+    assert_eq!(system_chats(&drain_packets(&mut world, HOST_PEER)), vec!["Dev commands are disabled."]);
+
+    // LAN host allows only the host seat and refuses joiners.
+    let mut lan = synthetic_world();
+    lan.set_session_policy(SessionPolicy::LanHost);
+    lan.set_dev_chat_enabled(true);
+    lan.bind_host_seat(HOST_GUID);
+    lan.bind_host_seat(GUEST_GUID);
+    lan.apply(GUEST_PEER, &chat_packet("/god"));
+    assert!(!lan.player_god_mode(GUEST_PEER));
+    assert_eq!(
+        system_chats(&drain_packets(&mut lan, GUEST_PEER)),
+        vec!["Only the session host may use dev commands."]
+    );
+    lan.apply(HOST_PEER, &chat_packet("/god"));
+    assert!(lan.player_god_mode(HOST_PEER));
+    assert_eq!(system_chats(&drain_packets(&mut lan, HOST_PEER)), vec!["God mode ON"]);
+
+    // Verify BuiltinConfigStore dev-menu enabled lookup fails closed when disabled.
+    let store = BuiltinConfigStore::new();
+    assert!(store.enabled_config(DEV_MENU_NAME).is_none());
+    let disabled = ModManifest::parse_toml(
+        "id = 'dev'\nname = 'Dev'\nbuiltin_plugin = 'dev-menu'\n[config.dev-menu]\nenabled = false",
+    )
+    .unwrap();
+    store.set("dev", disabled.config);
+    assert!(store.enabled_config(DEV_MENU_NAME).is_none());
+    let enabled = ModManifest::parse_toml(
+        "id = 'dev'\nname = 'Dev'\nbuiltin_plugin = 'dev-menu'\n[config.dev-menu]\nenabled = true",
+    )
+    .unwrap();
+    store.set("dev", enabled.config);
+    assert!(store.enabled_config(DEV_MENU_NAME).is_some());
 }

@@ -2113,6 +2113,12 @@ fn configured_vendor_policy() -> crate::npc::store::RerollPolicy {
         .map_or_else(Default::default, |(_, config)| crate::npc::store::RerollPolicy::from_config(&config))
 }
 
+fn configured_dev_chat_enabled() -> bool {
+    crate::mods::active_builtin_config()
+        .and_then(|store| store.enabled_config(crate::builtins::dev_menu::DEV_MENU_NAME))
+        .is_some()
+}
+
 /// The item filter of each shared stash tab the loaded mod packages configure: the named tabs are the last pages.
 fn configured_stash_filters() -> io::Result<Vec<shared_stash::named_tabs::ItemFilter>> {
     let pages = d2_save::stash::SHARED_PAGES;
@@ -2219,7 +2225,7 @@ pub struct LiveWorld {
     packet_injections: Vec<d2_mod::OutboundPacketInjection>,
     /// Encoded outbound injected D2GS packet frames waiting per peer.
     peer_injected_packets: BTreeMap<Peer, Vec<Vec<u8>>>,
-    dev_chat_enabled: bool,
+    dev_chat_enabled: Option<bool>,
 }
 
 impl LiveWorld {
@@ -2393,7 +2399,7 @@ impl LiveWorld {
             peer_mod_outbox: BTreeMap::new(),
             packet_injections: Vec::new(),
             peer_injected_packets: BTreeMap::new(),
-            dev_chat_enabled: false,
+            dev_chat_enabled: None,
         })
     }
 
@@ -2455,15 +2461,15 @@ impl LiveWorld {
     }
 
     pub fn set_dev_chat_enabled(&mut self, enabled: bool) {
-        self.dev_chat_enabled = enabled;
+        self.dev_chat_enabled = Some(enabled);
     }
 
-    pub const fn dev_chat_enabled(&self) -> bool {
-        self.dev_chat_enabled
+    pub fn dev_chat_enabled(&self) -> bool {
+        self.dev_chat_enabled.unwrap_or_else(configured_dev_chat_enabled)
     }
 
     pub(super) fn dev_chat_commands_allowed(&self) -> bool {
-        self.dev_chat_enabled
+        self.session_policy.is_player_owned() && self.dev_chat_enabled()
     }
 
     pub fn player_god_mode(&self, peer: Peer) -> bool {
