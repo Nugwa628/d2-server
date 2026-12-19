@@ -4795,7 +4795,7 @@ fn zero_player_damage(damage: &mut Damage) {
     damage.stun_len = 0;
     damage.abs_life = 0;
     damage.dmg_total = 0;
-    damage.result_flags &= !3;
+    damage.result_flags &= !0x0F;
 }
 
 /// Walkability mask rejecting solid walk blocks (`0x0001`) and walls (`0x0004`).
@@ -6493,7 +6493,9 @@ impl Ctx<'_> {
 
     /// Calculate and apply attack damage.
     fn calculate_and_apply_damage(&mut self, attacker: UnitId, target: UnitId, damage: &mut Damage, scale: u8) {
-        if damage.result_flags & 0x8380 == 0 && damage.result_flags & 1 != 0 {
+        if self.u(target).kind == UNIT_PLAYER && self.u(target).god_mode {
+            zero_player_damage(damage);
+        } else if damage.result_flags & 0x8380 == 0 && damage.result_flags & 1 != 0 {
             if damage.hit_flags & 2 == 0 {
                 damage::calculate_offensive_damage(self, attacker, target, damage, 0, scale);
             }
@@ -6544,14 +6546,16 @@ impl Ctx<'_> {
                 }
                 damage.hit_flags = 0x20;
                 self.apply_damage_to_unit(attacker, victim, &mut damage, false);
-                if damage.overlay > 0 {
-                    self.set_unit_overlay(victim, damage.overlay);
+                if damage.result_flags & 1 != 0 {
+                    if damage.overlay > 0 {
+                        self.set_unit_overlay(victim, damage.overlay);
+                    }
+                    if damage.hit_class & 0xF == 0 {
+                        damage.hit_class |= self.hit_class_of(attacker);
+                    }
+                    self.reduce_equipment_durability(victim, attacker);
+                    landed = true;
                 }
-                if damage.hit_class & 0xF == 0 {
-                    damage.hit_class |= self.hit_class_of(attacker);
-                }
-                self.reduce_equipment_durability(victim, attacker);
-                landed = true;
             }
             {
                 use combat::skill_sor::Other;

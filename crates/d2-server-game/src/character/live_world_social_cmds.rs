@@ -419,10 +419,16 @@ impl LiveWorld {
         true
     }
 
-    fn full_heal_player(&mut self, index: usize) {
+    fn full_heal_player(&mut self, index: usize) -> bool {
         let Some(unit_id) = self.player_unit_id(index) else {
-            return;
+            return false;
         };
+        if matches!(
+            self.area.st.units[unit_id as usize].mode,
+            super::pmode::DEATH | super::pmode::DEAD
+        ) {
+            return false;
+        }
         let cured = self.area.with_ctx(|ctx| ctx.cure_harmful_states(unit_id));
         let (max_hp, max_mana, max_stamina) = {
             let unit = &mut self.area.st.units[unit_id as usize];
@@ -456,6 +462,7 @@ impl LiveWorld {
         if cured {
             frame::link_unit(&mut self.game, index);
         }
+        true
     }
 
     fn dev_cmd_god(&mut self, index: usize, rest: &str) {
@@ -478,7 +485,7 @@ impl LiveWorld {
             vitals.god_mode = next;
         }
         if next {
-            self.full_heal_player(index);
+            let _ = self.full_heal_player(index);
             self.send_system_chat(Some(index), b"God mode ON");
         } else {
             self.send_system_chat(Some(index), b"God mode OFF");
@@ -540,8 +547,11 @@ impl LiveWorld {
             self.send_system_chat(Some(index), b"Usage: /heal");
             return;
         }
-        self.full_heal_player(index);
-        self.send_system_chat(Some(index), b"Full heal.");
+        if self.full_heal_player(index) {
+            self.send_system_chat(Some(index), b"Full heal.");
+        } else {
+            self.send_system_chat(Some(index), b"Cannot heal while dead.");
+        }
     }
 
     fn dev_cmd_level(&mut self, index: usize, rest: &str) {

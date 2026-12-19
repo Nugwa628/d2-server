@@ -214,9 +214,6 @@ pub trait SessionEvents {
     /// Runs the debug commands waiting for this frame, each with `run` for the player it names.
     /// Only a control host started with `--debug-commands` has any.
     fn debug_commands(&self, _run: &mut DebugRun<'_>) {}
-    fn dev_chat_commands(&self) -> bool {
-        false
-    }
     #[cfg(test)]
     fn stage_frame(&self, _world: &mut LiveWorld) {}
 }

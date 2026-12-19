@@ -648,3 +648,58 @@ fn dev_chat_gate_enforces_player_owned_session_policy_and_dev_menu_config() {
     store.set("dev", enabled.config);
     assert!(store.enabled_config(DEV_MENU_NAME).is_some());
 }
+
+#[test]
+fn dev_heal_and_god_preserve_dead_state_and_clear_knockback() {
+    let mut world = synthetic_world();
+    world.set_dev_chat_enabled(true);
+
+    // Put host in DEAD mode with 0 HP and dead vitals flag.
+    world.area.st.units[0].mode = super::pmode::DEAD;
+    world.area.st.units[0].set(STAT_HITPOINTS, 0);
+    if let Some(vitals) = world.game.clients[0].unit.as_mut() {
+        vitals.hitpoints = 0;
+        vitals.dead = true;
+    }
+
+    // /heal refuses while dead and leaves HP/vitals/mode untouched.
+    world.apply(HOST_PEER, &chat_packet("/heal"));
+    assert_eq!(world.area.st.units[0].mode, super::pmode::DEAD);
+    assert_eq!(world.area.st.units[0].stat(STAT_HITPOINTS), 0);
+    assert_eq!(world.game.clients[0].unit.as_ref().unwrap().hitpoints, 0);
+    assert!(world.game.clients[0].unit.as_ref().unwrap().dead);
+    let heal_pkts = drain_packets(&mut world, HOST_PEER);
+    assert_eq!(system_chats(&heal_pkts), vec!["Cannot heal while dead."]);
+    assert!(
+        !heal_pkts.iter().any(|p| matches!(p.first(), Some(0x1D..=0x1F))),
+        "dead /heal must not send SetAttribute HP/mana/stamina packets"
+    );
+
+    // /god on while dead enables god_mode for after respawn without restoring HP.
+    world.apply(HOST_PEER, &chat_packet("/god on"));
+    assert!(world.player_god_mode(HOST_PEER));
+    assert_eq!(world.area.st.units[0].mode, super::pmode::DEAD);
+    assert_eq!(world.area.st.units[0].stat(STAT_HITPOINTS), 0);
+    assert_eq!(world.game.clients[0].unit.as_ref().unwrap().hitpoints, 0);
+    let god_pkts = drain_packets(&mut world, HOST_PEER);
+    assert_eq!(system_chats(&god_pkts), vec!["God mode ON"]);
+    assert!(
+        !god_pkts.iter().any(|p| matches!(p.first(), Some(0x1D..=0x1F))),
+        "dead /god must not send SetAttribute HP/mana/stamina packets"
+    );
+
+    // Living god-mode player clears hit, lethal, hit-recovery, and knockback bits (0x0F).
+    world.area.st.units[0].mode = super::pmode::NEUTRAL;
+    world.area.st.units[0].set(STAT_HITPOINTS, 100 << 8);
+    let mut damage = Damage {
+        phys: 80 << 8,
+        result_flags: 0x0F,
+        ..Damage::default()
+    };
+    world.area.with_game_ctx(Some(&mut world.game), |ctx| {
+        ctx.apply_damage_to_target(2, 0, &mut damage);
+    });
+    assert_eq!(damage.result_flags & 0x0F, 0);
+    assert_eq!(damage.phys, 0);
+    assert_eq!(world.area.st.units[0].stat(STAT_HITPOINTS), 100 << 8);
+}
