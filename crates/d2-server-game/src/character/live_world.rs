@@ -2219,6 +2219,7 @@ pub struct LiveWorld {
     packet_injections: Vec<d2_mod::OutboundPacketInjection>,
     /// Encoded outbound injected D2GS packet frames waiting per peer.
     peer_injected_packets: BTreeMap<Peer, Vec<Vec<u8>>>,
+    dev_chat_enabled: bool,
 }
 
 impl LiveWorld {
@@ -2392,6 +2393,7 @@ impl LiveWorld {
             peer_mod_outbox: BTreeMap::new(),
             packet_injections: Vec::new(),
             peer_injected_packets: BTreeMap::new(),
+            dev_chat_enabled: false,
         })
     }
 
@@ -2450,6 +2452,28 @@ impl LiveWorld {
     pub fn set_open_host(&mut self, open: bool) {
         self.area.quests_mut().expect("live quest state").open_host = open;
         self.sync_multiplayer();
+    }
+
+    pub fn set_dev_chat_enabled(&mut self, enabled: bool) {
+        self.dev_chat_enabled = enabled;
+    }
+
+    pub const fn dev_chat_enabled(&self) -> bool {
+        self.dev_chat_enabled
+    }
+
+    pub(super) fn dev_chat_commands_allowed(&self) -> bool {
+        self.dev_chat_enabled
+    }
+
+    pub fn player_god_mode(&self, peer: Peer) -> bool {
+        let Some(index) = self.index(peer) else { return false };
+        self.area
+            .st
+            .units
+            .iter()
+            .find(|u| u.client == Some(index))
+            .is_some_and(|u| u.god_mode)
     }
 
     /// Consume the next batch of saves on an open or LAN host.
@@ -5000,3 +5024,7 @@ mod quest_admission_tests;
 #[cfg(test)]
 #[path = "live_world_resistance_scroll_tests.rs"]
 mod resistance_scroll_tests;
+
+#[cfg(test)]
+#[path = "live_world_dev_chat_tests.rs"]
+mod dev_chat_tests;

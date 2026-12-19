@@ -293,7 +293,7 @@ impl LiveWorld {
     }
 
     /// The seat that hosts the game, while that player is still in it.
-    fn seated_host(&self) -> Option<u32> {
+    pub(super) fn seated_host(&self) -> Option<u32> {
         let guid = self.host_seat?;
         let index = self.game.clients.iter().position(|client| client.guid == guid)?;
         self.slots.get(index)?.as_ref().map(|_| guid)

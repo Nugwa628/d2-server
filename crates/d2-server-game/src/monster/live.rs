@@ -895,6 +895,7 @@ pub(crate) struct Unit {
     pub(crate) send_enchants: bool,
     /// Authoritative in-transport flag for a dead monster corpse (untargetable while airborne).
     pub(crate) airborne: bool,
+    pub(crate) god_mode: bool,
     /// The level of the room a world spawn was made in: its death and resurrection count in
     /// that level's monster region wherever it walked since.
     pub(crate) level: Option<i32>,
@@ -3072,6 +3073,7 @@ impl Area {
                 vitals.experience = unit.stat(stat::EXPERIENCE) as u32;
                 // Stamina recovery follows the active animation, even while stationary.
                 vitals.mode = unit.vitals_mode();
+                vitals.god_mode = unit.god_mode;
             }
         }
         self.sync_vitals_gold(game);
@@ -4771,7 +4773,29 @@ fn blank_unit(id: UnitId, kind: u32, guid: u32, class_id: i32, seed: Seed) -> Un
         send_enchants: false,
         airborne: false,
         arrival_protect_until: None,
+        god_mode: false,
     }
+}
+
+fn zero_player_damage(damage: &mut Damage) {
+    damage.phys = 0;
+    damage.fire = 0;
+    damage.burn = 0;
+    damage.burn_len = 0;
+    damage.ltng = 0;
+    damage.mag = 0;
+    damage.cold = 0;
+    damage.pois = 0;
+    damage.pois_len = 0;
+    damage.cold_len = 0;
+    damage.frz_len = 0;
+    damage.life_leech = 0;
+    damage.mana_leech = 0;
+    damage.stam_leech = 0;
+    damage.stun_len = 0;
+    damage.abs_life = 0;
+    damage.dmg_total = 0;
+    damage.result_flags &= !3;
 }
 
 /// Walkability mask rejecting solid walk blocks (`0x0001`) and walls (`0x0004`).
@@ -6612,6 +6636,10 @@ impl Ctx<'_> {
         if combat::summon::check_for_mode_zero_death(&*self.st, victim) {
             return;
         }
+        if self.u(victim).kind == UNIT_PLAYER && self.u(victim).god_mode {
+            zero_player_damage(damage);
+            return;
+        }
         self.um(victim).last_attacker = Some(attacker);
         if apply {
             defense::apply_defensive_reduction(self, attacker, victim, damage);
@@ -7894,6 +7922,10 @@ impl Ctx<'_> {
             return;
         }
         if self.u(victim).kind == UNIT_MONSTER && !self.st.class_rules(victim).class.flag(flag::KILLABLE) {
+            return;
+        }
+        if self.u(victim).kind == UNIT_PLAYER && self.u(victim).god_mode {
+            zero_player_damage(damage);
             return;
         }
         let mut obj_host = ObjectDamageHost { ctx: self };
