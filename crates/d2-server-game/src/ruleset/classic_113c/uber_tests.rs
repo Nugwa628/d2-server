@@ -223,7 +223,7 @@ fn item_cast(rules: &crate::monster::live::combat::CombatRules, skill: usize, to
     for room in &mut area.st.map.rooms {
         room.town = town;
     }
-    let used = AreaUse { status: None, player: 0, merc: None, state_event: None, merc_state_event: None, merc_regen: None, respec: false, cast_skill: Some((skill as i32, 1)) };
+    let used = AreaUse { status: None, player: 0, merc: None, state_event: None, merc_state_event: None, merc_regen: None, respec: false, cast_skill: Some((skill as i32, 1)), experience: 0 };
     let started = area.cast_area_use_skill(&used);
     (started, area.st.units[0].stat(MANA_STAT) >> 8)
 }

@@ -2061,6 +2061,7 @@ mod vendor_push_tests {
             stat_points: 0,
             new_skills: 0,
             gold_bank: 0,
+            saved_stats: Vec::new(),
             spoken: 0,
             intro2: 0,
             items: None,

@@ -31,7 +31,7 @@ const MAX_STAMINA: u32 = 11;
 const EXPERIENCE: u32 = 13;
 const GOLD: u32 = 14;
 /// The last stat ID an attribute message can carry: 0xFE, or the extended profile's last stat.
-pub(super) fn last_sent_stat(profile: DataProfile) -> u32 {
+pub(crate) fn last_sent_stat(profile: DataProfile) -> u32 {
     if profile.is_extended() { u32::from(profile.max_stat_id()) } else { 0xFE }
 }
 

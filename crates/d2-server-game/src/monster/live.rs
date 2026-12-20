@@ -2624,6 +2624,7 @@ impl Area {
             }
         });
         self.cast_area_use_skill(&used);
+        self.award_item_experience(game, &used);
         self.sync_players_in(game);
         used.status
     }
@@ -2636,6 +2637,17 @@ impl Area {
             let target = ctx.u(used.player).target.unwrap_or(used.player);
             ctx.cast_on_target_unit(used.player, skill, level, target, 0)
         })
+    }
+
+    /// Award experience from a used item, with any level-up, between the item's vitals syncs.
+    pub(crate) fn award_item_experience(&mut self, game: &mut Game, used: &crate::item::belt_use::AreaUse) {
+        if used.experience == 0 {
+            return;
+        }
+        self.sync_players_in(game);
+        let level = self.st.units[used.player as usize].stat(stat::LEVEL);
+        self.with_ctx(|ctx| ctx.player_update_experience(used.player, level, used.experience));
+        self.sync_players_out(game);
     }
 
     /// Use a stored item (0x20) with the player's town status and the world's portal handler.
@@ -2685,6 +2697,7 @@ impl Area {
             }
         });
         self.cast_area_use_skill(&used);
+        self.award_item_experience(game, &used);
         self.sync_players_in(game);
         Some((used.status, used.respec))
     }
@@ -8245,7 +8258,7 @@ mod area_use_cast_tests {
     }
 
     fn used(cast_skill: Option<(i32, i32)>) -> AreaUse {
-        AreaUse { status: None, player: 0, merc: None, state_event: None, merc_state_event: None, merc_regen: None, respec: false, cast_skill }
+        AreaUse { status: None, player: 0, merc: None, state_event: None, merc_state_event: None, merc_regen: None, respec: false, cast_skill, experience: 0 }
     }
 
     fn rules_with(profile: crate::RuntimeProfile) -> Rules {
