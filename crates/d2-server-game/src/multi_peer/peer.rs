@@ -1,7 +1,6 @@
 use std::{
     cell::Cell,
     io,
-    net::TcpStream,
     sync::{
         Arc, OnceLock,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
@@ -11,7 +10,11 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(test)]
+use std::net::TcpStream;
+
 use d2_gs::stash::{self, Request, Snapshot, Upload};
+use d2_transport::PeerStream;
 use d2_gs::{
     d2gs_messages::{ClientMessage, ServerMessage, s2c},
     movement::{MoveCommand, ServerMotion},
@@ -22,8 +25,8 @@ use crate::{
     host::StopHandle,
     session::{ApplicationLoad, SOCKET_POLL, fits_queue_group, pong},
     transport::{
-        Connection, MAX_WRITE_FRAMES, QUEUED_PACKET_BYTES, PeerReceive, Receive, SOCKET_WRITE_TIMEOUT,
-        TimedWrite, pack_queued_messages, pack_queued_messages_with_head_tail,
+        Connection, Corked, MAX_WRITE_FRAMES, QUEUED_PACKET_BYTES, PeerReceive, Receive,
+        SOCKET_WRITE_TIMEOUT, TimedWrite, pack_queued_messages, pack_queued_messages_with_head_tail,
     },
 };
 
@@ -160,6 +163,19 @@ enum Completion {
     },
 }
 
+impl Completion {
+    /// Ordinary tick output batches its writes; everything a peer waits on goes out uncorked.
+    fn corks(&self) -> bool {
+        match self {
+            Self::Ordinary
+            | Self::OrdinaryWritten { .. }
+            | Self::Bootstrap { .. }
+            | Self::Flushed { .. } => true,
+            Self::Readiness | Self::SetupPongs(_) | Self::Terminal { .. } => false,
+        }
+    }
+}
+
 enum JoinStage {
     AwaitingJoin,
     WritingBootstrap,
@@ -254,13 +270,13 @@ pub(super) enum Input {
 }
 
 pub(super) struct PeerExit {
-    pub connection: Connection<TcpStream>,
+    pub connection: Connection<PeerStream>,
     pub live: bool,
 }
 
 pub(super) fn spawn<'scope, 'env: 'scope>(
     scope: &'scope Scope<'scope, 'env>,
-    mut connection: Connection<TcpStream>,
+    mut connection: Connection<PeerStream>,
     stop: &'env StopHandle,
     ready: Option<Frame>,
     elapsed_millis: &'env (dyn Fn() -> u64 + Sync),
@@ -805,6 +821,157 @@ fn next_request(frame: &[u8], last_nonce: &mut u32) -> io::Result<Request> {
     Ok(request)
 }
 
+/// Writes one job's frames: `Ok(None)` ends the writer, `Ok(Some(false))` means a stop cut the job short.
+fn write_job(
+    connection: &mut Connection<impl io::Read + TimedWrite>,
+    frames: Vec<Frame>,
+    flushed: bool,
+    terminal: bool,
+    may_send: bool,
+    deadline: Instant,
+    state: &WriterState,
+    stop: &StopHandle,
+) -> Result<Option<bool>, PeerError> {
+    let mut completed = true;
+    // During play the owner counts refused flushes and closes on the third.
+    let mut give_up = || state.give_up_flush(stop, Instant::now());
+    for frame in frames {
+        if state.closed.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        if !may_send || (!terminal && stop.is_requested()) {
+            completed = false;
+            break;
+        }
+        let s2c_hooks = crate::mods::has_any_s2c_packet_hooks();
+        let written = match frame {
+            Frame::Packet(packet) if s2c_hooks && crate::mods::has_s2c_packet_hook(packet.opcode()) => {
+                let filtered = crate::mods::filter_s2c_packet_group(0, packet.encode());
+                if filtered.is_empty() {
+                    true
+                } else if flushed {
+                    let mut ok = true;
+                    for chunk in filtered.chunks(QUEUED_PACKET_BYTES) {
+                        if !connection.send_queued_group_when_accepted(chunk.to_vec(), &state.refused, &mut give_up)? {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    ok
+                } else {
+                    for chunk in filtered.chunks(QUEUED_PACKET_BYTES) {
+                        connection.send_queued_group(chunk.to_vec(), deadline)?;
+                    }
+                    true
+                }
+            }
+            Frame::Group(packets) if s2c_hooks => {
+                let raw: Vec<u8> = packets.iter().flat_map(ServerMessage::encode).collect();
+                let filtered = crate::mods::filter_s2c_packet_group(0, raw);
+                if filtered.is_empty() {
+                    true
+                } else if flushed {
+                    let mut ok = true;
+                    for chunk in filtered.chunks(QUEUED_PACKET_BYTES) {
+                        if !connection.send_queued_group_when_accepted(chunk.to_vec(), &state.refused, &mut give_up)? {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    ok
+                } else {
+                    for chunk in filtered.chunks(QUEUED_PACKET_BYTES) {
+                        connection.send_queued_group(chunk.to_vec(), deadline)?;
+                    }
+                    true
+                }
+            }
+            Frame::QueuedGroup(bytes) if s2c_hooks => {
+                let filtered = crate::mods::filter_s2c_packet_group(0, bytes);
+                if filtered.is_empty() {
+                    true
+                } else if flushed {
+                    let mut ok = true;
+                    for chunk in filtered.chunks(QUEUED_PACKET_BYTES) {
+                        if !connection.send_queued_group_when_accepted(chunk.to_vec(), &state.refused, &mut give_up)? {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    ok
+                } else {
+                    for chunk in filtered.chunks(QUEUED_PACKET_BYTES) {
+                        connection.send_queued_group(chunk.to_vec(), deadline)?;
+                    }
+                    true
+                }
+            }
+            Frame::Packet(packet) if flushed => {
+                connection.send_when_accepted(&packet, &state.refused, &mut give_up)?
+            }
+            Frame::Group(packets) if flushed => connection.send_group_when_accepted(
+                &packets,
+                &state.refused,
+                &mut give_up,
+            )?,
+            Frame::QueuedGroup(bytes) if flushed => connection
+                .send_queued_group_when_accepted(bytes, &state.refused, &mut give_up)?,
+            Frame::Packet(packet) => {
+                connection.send_before(&packet, deadline)?;
+                true
+            }
+            Frame::Group(packets) => {
+                connection.send_group_before(&packets, deadline)?;
+                true
+            }
+            Frame::QueuedGroup(bytes) => {
+                connection.send_queued_group(bytes, deadline)?;
+                true
+            }
+            Frame::Stash(batch) => {
+                for bytes in batch {
+                    if state.closed.load(Ordering::Relaxed) {
+                        return Ok(None);
+                    }
+                    connection.send_queued_group(bytes, deadline)?;
+                }
+                true
+            }
+            Frame::ModMessage(batch) | Frame::InjectedPackets(batch) => {
+                for bytes in batch {
+                    for chunk in bytes.chunks(QUEUED_PACKET_BYTES) {
+                        if state.closed.load(Ordering::Relaxed) {
+                            return Ok(None);
+                        }
+                        connection.send_queued_group(chunk.to_vec(), deadline)?;
+                    }
+                }
+                true
+            }
+            Frame::D2rSave(parts) => {
+                for part in parts {
+                    if state.closed.load(Ordering::Relaxed) {
+                        return Ok(None);
+                    }
+                    let packet = ServerMessage::SavePart(part);
+                    if flushed {
+                        if !connection.send_when_accepted(&packet, &state.refused, &mut give_up)? {
+                            return Ok(None);
+                        }
+                    } else {
+                        connection.send_before(&packet, deadline)?;
+                    }
+                }
+                true
+            }
+        };
+        if !written {
+            return Ok(None);
+        }
+    }
+    Ok(Some(completed))
+}
+
 fn run_io<const NONBLOCKING_READS: bool>(
     connection: &mut Connection<impl io::Read + TimedWrite>,
     writes: Receiver<Job>,
@@ -903,144 +1070,15 @@ fn run_io<const NONBLOCKING_READS: bool>(
                         ..
                     }
                 );
-            let mut completed = true;
-            // During play the owner counts refused flushes and closes on the third.
-            let flushed = job.flushed;
-            let mut give_up = || state.give_up_flush(stop, Instant::now());
-            for frame in job.frames {
-                if state.closed.load(Ordering::Relaxed) {
-                    return Ok(());
-                }
-                if !may_send || (!terminal && stop.is_requested()) {
-                    completed = false;
-                    break;
-                }
-                let s2c_hooks = crate::mods::has_any_s2c_packet_hooks();
-                let written = match frame {
-                    Frame::Packet(packet) if s2c_hooks && crate::mods::has_s2c_packet_hook(packet.opcode()) => {
-                        let filtered = crate::mods::filter_s2c_packet_group(0, packet.encode());
-                        if filtered.is_empty() {
-                            true
-                        } else if flushed {
-                            let mut ok = true;
-                            for chunk in filtered.chunks(QUEUED_PACKET_BYTES) {
-                                if !connection.send_queued_group_when_accepted(chunk.to_vec(), &state.refused, &mut give_up)? {
-                                    ok = false;
-                                    break;
-                                }
-                            }
-                            ok
-                        } else {
-                            for chunk in filtered.chunks(QUEUED_PACKET_BYTES) {
-                                connection.send_queued_group(chunk.to_vec(), deadline)?;
-                            }
-                            true
-                        }
-                    }
-                    Frame::Group(packets) if s2c_hooks => {
-                        let raw: Vec<u8> = packets.iter().flat_map(ServerMessage::encode).collect();
-                        let filtered = crate::mods::filter_s2c_packet_group(0, raw);
-                        if filtered.is_empty() {
-                            true
-                        } else if flushed {
-                            let mut ok = true;
-                            for chunk in filtered.chunks(QUEUED_PACKET_BYTES) {
-                                if !connection.send_queued_group_when_accepted(chunk.to_vec(), &state.refused, &mut give_up)? {
-                                    ok = false;
-                                    break;
-                                }
-                            }
-                            ok
-                        } else {
-                            for chunk in filtered.chunks(QUEUED_PACKET_BYTES) {
-                                connection.send_queued_group(chunk.to_vec(), deadline)?;
-                            }
-                            true
-                        }
-                    }
-                    Frame::QueuedGroup(bytes) if s2c_hooks => {
-                        let filtered = crate::mods::filter_s2c_packet_group(0, bytes);
-                        if filtered.is_empty() {
-                            true
-                        } else if flushed {
-                            let mut ok = true;
-                            for chunk in filtered.chunks(QUEUED_PACKET_BYTES) {
-                                if !connection.send_queued_group_when_accepted(chunk.to_vec(), &state.refused, &mut give_up)? {
-                                    ok = false;
-                                    break;
-                                }
-                            }
-                            ok
-                        } else {
-                            for chunk in filtered.chunks(QUEUED_PACKET_BYTES) {
-                                connection.send_queued_group(chunk.to_vec(), deadline)?;
-                            }
-                            true
-                        }
-                    }
-                    Frame::Packet(packet) if flushed => {
-                        connection.send_when_accepted(&packet, &state.refused, &mut give_up)?
-                    }
-                    Frame::Group(packets) if flushed => connection.send_group_when_accepted(
-                        &packets,
-                        &state.refused,
-                        &mut give_up,
-                    )?,
-                    Frame::QueuedGroup(bytes) if flushed => connection
-                        .send_queued_group_when_accepted(bytes, &state.refused, &mut give_up)?,
-                    Frame::Packet(packet) => {
-                        connection.send_before(&packet, deadline)?;
-                        true
-                    }
-                    Frame::Group(packets) => {
-                        connection.send_group_before(&packets, deadline)?;
-                        true
-                    }
-                    Frame::QueuedGroup(bytes) => {
-                        connection.send_queued_group(bytes, deadline)?;
-                        true
-                    }
-                    Frame::Stash(batch) => {
-                        for bytes in batch {
-                            if state.closed.load(Ordering::Relaxed) {
-                                return Ok(());
-                            }
-                            connection.send_queued_group(bytes, deadline)?;
-                        }
-                        true
-                    }
-                    Frame::ModMessage(batch) | Frame::InjectedPackets(batch) => {
-                        for bytes in batch {
-                            for chunk in bytes.chunks(QUEUED_PACKET_BYTES) {
-                                if state.closed.load(Ordering::Relaxed) {
-                                    return Ok(());
-                                }
-                                connection.send_queued_group(chunk.to_vec(), deadline)?;
-                            }
-                        }
-                        true
-                    }
-                    Frame::D2rSave(parts) => {
-                        for part in parts {
-                            if state.closed.load(Ordering::Relaxed) {
-                                return Ok(());
-                            }
-                            let packet = ServerMessage::SavePart(part);
-                            if flushed {
-                                if !connection.send_when_accepted(&packet, &state.refused, &mut give_up)? {
-                                    return Ok(());
-                                }
-                            } else {
-                                connection.send_before(&packet, deadline)?;
-                            }
-                        }
-                        true
-                    }
-                };
-                if !written {
-                    return Ok(());
-                }
-            }
+            // Only ordinary tick output is corked; readiness, setup pongs and terminal output go out at once.
+            let Some(completed) = (if job.completion.corks() {
+                write_job(&mut Corked::new(connection), job.frames, job.flushed, terminal, may_send, deadline, state, stop)
+            } else {
+                write_job(connection, job.frames, job.flushed, terminal, may_send, deadline, state, stop)
+            })?
+            else {
+                return Ok(());
+            };
             state.backlog.fetch_sub(flushed_bytes, Ordering::Relaxed);
             let acknowledge = |notifies: Vec<Sender<()>>| {
                 if completed {
@@ -1465,7 +1503,7 @@ mod tests {
             let _client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
             let (socket, _) = listener.accept().unwrap();
             let write_side = socket.try_clone().unwrap();
-            let connection = greet_connection(socket, compression, None).unwrap();
+            let connection = greet_connection(PeerStream::from(socket), compression, None).unwrap();
             write_side.shutdown(Shutdown::Write).unwrap();
             let stop = StopHandle::default();
             let catalogue = Catalogue::default();
@@ -1653,6 +1691,179 @@ mod tests {
     }
 
     #[test]
+    fn only_ordinary_tick_jobs_are_corked() {
+        use std::cell::{Cell, RefCell};
+
+        /// Records the cork depth at every write, and fails when the writer ends corked.
+        struct DepthWriter<'a> {
+            depth: &'a Cell<i32>,
+            writes: &'a RefCell<Vec<i32>>,
+        }
+
+        impl Read for DepthWriter<'_> {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                panic!("unexpected read during writer probe");
+            }
+        }
+
+        impl Write for DepthWriter<'_> {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.writes.borrow_mut().push(self.depth.get());
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        impl TimedWrite for DepthWriter<'_> {
+            fn set_write_timeout(&mut self, _: Duration) -> io::Result<()> {
+                Ok(())
+            }
+
+            fn cork(&self) {
+                self.depth.set(self.depth.get() + 1);
+            }
+
+            fn uncork(&self) {
+                self.depth.set(self.depth.get() - 1);
+            }
+        }
+
+        let packet = || Frame::Packet(ServerMessage::RoomAdd(s2c::RoomAdd { x: 1, y: 2, area: 2 }));
+        let (ordinary_done, _ordinary_ack) = mpsc::channel();
+        let (flush_done, _flush_ack) = mpsc::channel();
+        let (terminal_done, _terminal_ack) = mpsc::channel();
+        let jobs = [
+            (Completion::Readiness, false, 0),
+            (Completion::SetupPongs(Instant::now() + Duration::from_secs(60)), false, 0),
+            (Completion::Ordinary, false, 1),
+            (
+                Completion::OrdinaryWritten {
+                    notify: ordinary_done,
+                    load_complete: false,
+                    observation_written: None,
+                },
+                false,
+                1,
+            ),
+            (
+                Completion::Flushed { notifies: vec![flush_done], load_complete: false },
+                true,
+                1,
+            ),
+            (
+                Completion::Terminal {
+                    written: terminal_done,
+                    after_readiness: false,
+                    notifies: Vec::new(),
+                },
+                false,
+                0,
+            ),
+        ];
+
+        let depth = Cell::new(0);
+        let writes = RefCell::new(Vec::new());
+        let mut connection =
+            Connection::greet(DepthWriter { depth: &depth, writes: &writes }, Compression::Raw).unwrap();
+        writes.borrow_mut().clear();
+        let state = WriterState::default();
+        let (writer, queue) = mpsc::channel();
+        let (input, _inputs) = mpsc::sync_channel(FRAME_INPUTS);
+        let mut expected = Vec::new();
+        for (completion, flushed, corked) in jobs {
+            expected.push(corked);
+            assert!(state.enqueue(&writer, Job { frames: vec![packet()], completion, flushed }));
+        }
+        drop(writer);
+        run_io::<{ cfg!(windows) }>(
+            &mut connection,
+            queue,
+            input,
+            &StopHandle::default(),
+            &state,
+            &|| 0,
+            &Catalogue::default(),
+            Instant::now() + ADMISSION_TIMEOUT,
+        )
+        .unwrap();
+        assert_eq!(*writes.borrow(), expected);
+        assert_eq!(depth.get(), 0);
+    }
+
+    #[test]
+    fn a_failed_corked_write_still_uncorks() {
+        use std::cell::Cell;
+
+        struct FailingWriter<'a>(&'a Cell<i32>);
+
+        impl Read for FailingWriter<'_> {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                panic!("unexpected read during writer probe");
+            }
+        }
+
+        impl Write for FailingWriter<'_> {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                if self.0.get() == 0 {
+                    return Ok(bytes.len());
+                }
+                assert_eq!(self.0.get(), 1);
+                Err(io::Error::new(io::ErrorKind::BrokenPipe, "scripted write failure"))
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        impl TimedWrite for FailingWriter<'_> {
+            fn set_write_timeout(&mut self, _: Duration) -> io::Result<()> {
+                Ok(())
+            }
+
+            fn cork(&self) {
+                self.0.set(self.0.get() + 1);
+            }
+
+            fn uncork(&self) {
+                self.0.set(self.0.get() - 1);
+            }
+        }
+
+        let depth = Cell::new(0);
+        let mut connection = Connection::greet(FailingWriter(&depth), Compression::Raw).unwrap();
+        let state = WriterState::default();
+        let (writer, queue) = mpsc::channel();
+        let (input, _inputs) = mpsc::sync_channel(FRAME_INPUTS);
+        assert!(state.enqueue(
+            &writer,
+            Job {
+                frames: vec![Frame::Packet(ServerMessage::RoomAdd(s2c::RoomAdd { x: 1, y: 2, area: 2 }))],
+                completion: Completion::Ordinary,
+                flushed: false,
+            },
+        ));
+        let error = run_io::<{ cfg!(windows) }>(
+            &mut connection,
+            queue,
+            input,
+            &StopHandle::default(),
+            &state,
+            &|| 0,
+            &Catalogue::default(),
+            Instant::now() + ADMISSION_TIMEOUT,
+        )
+        .unwrap_err();
+        let PeerError::Write(error) = error else { panic!("expected a write error") };
+        assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+        assert_eq!(depth.get(), 0);
+        drop(writer);
+    }
+
+    #[test]
     fn paired_writer_prioritizes_buffered_setup_catalogue_and_flushes_standalone_pong() {
         const TIMEOUT: Duration = Duration::from_secs(3);
         #[derive(Clone, Copy)]
@@ -1712,7 +1923,7 @@ mod tests {
                 }
                 Some(DuplicateLogon::Fragmented) => input.extend_from_slice(logon_prefix),
             }
-            let connection = greet_connection(socket, compression, None)
+            let connection = greet_connection(PeerStream::from(socket), compression, None)
                 .unwrap()
                 .with_buffered_input(input);
             let ticket = JoinTicket::new(0, 1, "TestReadiness")
@@ -1871,7 +2082,7 @@ mod tests {
             let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
             client.shutdown(Shutdown::Write).unwrap();
             let (socket, _) = listener.accept().unwrap();
-            let mut connection = greet_connection(socket, Compression::Raw, None)
+            let mut connection = greet_connection(PeerStream::from(socket), Compression::Raw, None)
                 .unwrap().with_buffered_input(bytes);
             connection.shared_stash = true;
             let catalogue = Catalogue {
@@ -1903,7 +2114,7 @@ mod tests {
         client.set_read_timeout(Some(timeout)).unwrap();
         let (socket, _) = listener.accept().unwrap();
         socket.set_read_timeout(Some(SOCKET_POLL)).unwrap();
-        let mut connection = greet_connection(socket, Compression::Raw, None).unwrap()
+        let mut connection = greet_connection(PeerStream::from(socket), Compression::Raw, None).unwrap()
             .with_buffered_input(ClientMessage::JoinAct(c2s::JoinAct {}).encode());
         connection.shared_stash = true;
         let ready = JoinTicket::new(0, 1, "Shared").unwrap().readiness(s2c::GameFlags::default());
@@ -1949,7 +2160,7 @@ mod tests {
         client.set_read_timeout(Some(TIMEOUT)).unwrap();
         let (socket, _) = listener.accept().unwrap();
         let join_act = ClientMessage::JoinAct(c2s::JoinAct {}).encode();
-        let connection = greet_connection(socket, Compression::Raw, None)
+        let connection = greet_connection(PeerStream::from(socket), Compression::Raw, None)
             .unwrap()
             .with_buffered_input(join_act.repeat(2));
         let ticket = JoinTicket::new(0, 1, "TestReadiness").unwrap();

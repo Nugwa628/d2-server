@@ -841,7 +841,7 @@ pub fn serve_with_options(
             || config.soj_threshold.is_some())
     {
         return live_pool::serve(
-            listener,
+            listener.into(),
             profile,
             realm_proof,
             config.compression,
@@ -856,7 +856,7 @@ pub fn serve_with_options(
     }
     if config.game_slots == MAX_GAME_SLOTS {
         return pool::serve(
-            listener,
+            listener.into(),
             config.compression,
             &mut control,
             &tables,

@@ -1,6 +1,7 @@
 //! Two game slots on the realm host's single control and data loop.
 
 use std::ops::RangeInclusive;
+use d2_transport::PeerListener;
 
 use super::*;
 
@@ -55,7 +56,7 @@ struct GameProgress {
 }
 
 pub(super) fn serve(
-    listener: TcpListener,
+    listener: PeerListener,
     compression: Compression,
     control: &mut Control,
     tables: &Tables,

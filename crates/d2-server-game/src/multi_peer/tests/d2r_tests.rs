@@ -188,7 +188,7 @@ fn selection_uses_the_absolute_admission_deadline() {
         .unwrap();
     let deadline = Instant::now() + Duration::from_millis(100);
     let error =
-        negotiation::negotiate(&socket, PROFILE, &StopHandle::default(), deadline).unwrap_err();
+        negotiation::negotiate(&mut socket.into(), PROFILE, &StopHandle::default(), deadline).unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::TimedOut);
     expect_bytes(&mut client, &hello);
 }

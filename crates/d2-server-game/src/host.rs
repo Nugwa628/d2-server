@@ -1,6 +1,6 @@
 use std::{
     io::{self, Write},
-    net::{TcpListener, TcpStream},
+    net::{SocketAddr, TcpListener, TcpStream},
     num::NonZeroUsize,
     sync::{
         Arc, Mutex,
@@ -10,6 +10,8 @@ use std::{
     thread::{self, ScopedJoinHandle},
     time::{Duration, Instant},
 };
+
+use d2_transport::PeerListener;
 
 use crate::{
     session::{
@@ -495,8 +497,25 @@ mod tests {
     }
 }
 
-pub fn announce(listener: &TcpListener) -> io::Result<()> {
+/// A listening endpoint that knows its bound address.
+pub trait Listening {
+    fn bound_addr(&self) -> io::Result<SocketAddr>;
+}
+
+impl Listening for TcpListener {
+    fn bound_addr(&self) -> io::Result<SocketAddr> {
+        self.local_addr()
+    }
+}
+
+impl Listening for PeerListener {
+    fn bound_addr(&self) -> io::Result<SocketAddr> {
+        self.local_addr()
+    }
+}
+
+pub fn announce(listener: &impl Listening) -> io::Result<()> {
     let mut stdout = io::stdout().lock();
-    writeln!(stdout, "listening on {}", listener.local_addr()?)?;
+    writeln!(stdout, "listening on {}", listener.bound_addr()?)?;
     stdout.flush()
 }

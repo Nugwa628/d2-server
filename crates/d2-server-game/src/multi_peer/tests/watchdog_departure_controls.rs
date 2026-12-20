@@ -70,7 +70,7 @@ fn ready_target<'scope, 'env: 'scope>(
     client.set_read_timeout(Some(TIMEOUT)).unwrap();
     let (socket, _) = listener.accept().unwrap();
     let server_handle = socket.try_clone().unwrap();
-    let connection = greet_connection(socket, compression, None).unwrap();
+    let connection = greet_connection(PeerStream::from(socket), compression, None).unwrap();
     let mut greeting = [0; 2];
     client.read_exact(&mut greeting).unwrap();
     assert_eq!(

@@ -15,6 +15,7 @@ use std::{
 };
 
 use crate::multi_peer::RealmLogon;
+use d2_transport::PeerListener;
 
 use super::*;
 
@@ -67,7 +68,7 @@ impl LiveGameShared {
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn serve(
-    listener: TcpListener,
+    listener: PeerListener,
     profile: Option<d2_gs::d2r::Profile>,
     realm_proof: Option<Arc<crate::realm_proof::RealmProofGate>>,
     compression: Compression,
