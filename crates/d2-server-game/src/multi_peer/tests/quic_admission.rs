@@ -383,6 +383,19 @@ fn malformed_prefaces_close_the_connection_with_a_nonzero_code() {
 }
 
 #[test]
+fn a_non_empty_preface_ticket_is_rejected_in_phase_1() {
+    let realm = Realm::start(HD | ROTW_DLC, false, None);
+    let client = client();
+    let (_conn, mut stream) = realm.connect(&client);
+    let bytes = GsPreface::with_ticket(vec![0xAB; 16]).encode().unwrap();
+    stream.write_all(&bytes).unwrap();
+    stream.flush().unwrap();
+    expect_closed(&mut stream, PREFACE_REJECTED_CODE, WAIT);
+    assert_eq!(realm.verifier.calls.load(Ordering::SeqCst), 0, "a non-empty ticket never starts the proof");
+    assert_eq!(realm.gate.connections().total(), 0, "rejected connection releases its slot");
+}
+
+#[test]
 fn a_valid_preface_is_followed_by_the_proof() {
     let realm = Realm::start(HD | ROTW_DLC, false, None);
     let client = client();

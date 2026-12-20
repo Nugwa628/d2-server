@@ -36,6 +36,7 @@ struct Pool<'a> {
 struct PoolApplication<'a> {
     claims: &'a ClaimRegistry,
     catalogue: Option<Arc<Catalogue>>,
+    account_caps: Arc<crate::realm_proof::AccountCaps>,
     attached: [Option<PoolPeer>; MAX_POOL_SEATS],
     progress: [GameProgress; MAX_GAME_SLOTS],
     last_vacancy_dispatch: u32,
@@ -359,6 +360,12 @@ impl MultiPeerApplication for PoolApplication<'_> {
             .checked_add(1)
             .and_then(NonZeroU32::new)
             .ok_or_else(|| io::Error::other("realm unit IDs exhausted"))?;
+        let Some(account) = bank.slots[index].identity().map(|id| id.account.as_str()) else {
+            return Ok(RealmClaim::Rejected);
+        };
+        let Some(account_slot) = self.account_caps.try_acquire(account) else {
+            return Ok(RealmClaim::Rejected);
+        };
         let Some(character) = bank.attach(index, connection, request, now) else {
             return Ok(RealmClaim::Rejected);
         };
@@ -381,6 +388,7 @@ impl MultiPeerApplication for PoolApplication<'_> {
             pending_death_save: None,
             cleanup_result: None,
             account,
+            _account_slot: Some(account_slot),
         };
         *attached = Some(PoolPeer {
             claim: Arc::clone(&claim),
@@ -522,6 +530,7 @@ impl<'a> PoolApplication<'a> {
         Self {
             claims,
             catalogue: None,
+            account_caps: Arc::default(),
             attached: [const { None }; MAX_POOL_SEATS],
             progress: Default::default(),
             last_vacancy_dispatch: 0,

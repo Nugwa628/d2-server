@@ -405,6 +405,7 @@ struct RealmApplication<'a> {
     game_id: u16,
     game_edition: u8,
     catalogue: Option<Arc<Catalogue>>,
+    account_caps: Arc<crate::realm_proof::AccountCaps>,
     attached: [Option<AttachedCharacter>; MAX_REALM_SEATS],
     /// Player units and their corpses draw GUIDs from the same counter.
     next_unit_id: Arc<AtomicU32>,
@@ -711,6 +712,7 @@ struct AttachedCharacter {
     /// The account of the realm join, which the live-world client carries into the 0x5A join
     /// and departure events.
     account: String,
+    _account_slot: Option<crate::realm_proof::AccountSlot>,
 }
 
 struct Game {
@@ -1221,6 +1223,7 @@ fn serve_game(
                         game_id,
                         game_edition: PRELOADED_EDITION,
                         catalogue,
+                        account_caps: Arc::default(),
                         attached: [const { None }; MAX_REALM_SEATS],
                         next_unit_id: Arc::new(AtomicU32::new(1)),
                         lifecycle,
@@ -3082,6 +3085,12 @@ impl RealmApplication<'_> {
         }
         let unit_id = NonZeroU32::new(self.next_unit_id.load(Ordering::Relaxed))
             .ok_or_else(|| io::Error::other("realm unit IDs exhausted"))?;
+        let Some(account) = bank.slots[index].identity().map(|id| id.account.as_str()) else {
+            return Ok(RealmClaim::Rejected);
+        };
+        let Some(account_slot) = self.account_caps.try_acquire(account) else {
+            return Ok(RealmClaim::Rejected);
+        };
         let claim = bank
             .attach(index, connection, request, now)
             .expect("realm seat matches under the claim lock");
@@ -3110,6 +3119,7 @@ impl RealmApplication<'_> {
             pending_death_save: None,
             cleanup_result: None,
             account,
+            _account_slot: Some(account_slot),
         });
         if let Some(catalogue) = &self.catalogue {
             catalogue.set_attached_count(self.game_id, self.attached.iter().flatten().count());
@@ -4773,12 +4783,20 @@ mod tests {
         }
 
         fn application(&self) -> RealmApplication<'_> {
+            self.application_with_caps(Arc::default())
+        }
+
+        fn application_with_caps(
+            &self,
+            account_caps: Arc<crate::realm_proof::AccountCaps>,
+        ) -> RealmApplication<'_> {
             RealmApplication {
                 bank: &self.bank,
                 promotion: &self.promotion,
                 game_id: self.game_id,
                 game_edition: PRELOADED_EDITION,
                 catalogue: None,
+                account_caps,
                 attached: [const { None }; MAX_REALM_SEATS],
                 next_unit_id: Arc::new(AtomicU32::new(1)),
                 lifecycle: self.lifecycle.clone(),
@@ -4796,10 +4814,20 @@ mod tests {
             at: Instant,
             tables: &Tables,
         ) -> (Join, PreparedOffer, JoinGame) {
+            self.candidate_for_account(character, &format!("{character}Account"), at, tables)
+        }
+
+        fn candidate_for_account(
+            &self,
+            character: &str,
+            account: &str,
+            at: Instant,
+            tables: &Tables,
+        ) -> (Join, PreparedOffer, JoinGame) {
             let join = Join {
                 game_id: self.game_id,
                 token: self.game_id,
-                account: format!("{character}Account"),
+                account: account.into(),
                 character: character.into(),
                 guild_tag: Vec::new(),
             };
@@ -5364,6 +5392,67 @@ mod tests {
             });
         }
     }
+
+    #[test]
+    fn proof_disabled_realm_claim_enforces_per_account_cap_and_releases_on_exit() {
+        let tables = serial_admission_tables();
+        let at = Instant::now();
+        let caps = Arc::new(crate::realm_proof::AccountCaps::default());
+        let first = SerialAdmissionFixture::new(41_001);
+        let second = SerialAdmissionFixture::new(41_002);
+        let mut first_app = first.application_with_caps(Arc::clone(&caps));
+        let mut second_app = second.application_with_caps(Arc::clone(&caps));
+
+        let (join_a, offer_a, logon_a) = first.candidate_for_account("Alpha", "SharedAcct", at, &tables);
+        assert!(
+            first
+                .bank
+                .lock()
+                .unwrap()
+                .acknowledge_offer(offer_a, &join_a, || at, Some(&first.promotion), || Ok(()))
+                .unwrap()
+        );
+        let RealmClaim::Accepted(auth_a) = first_app
+            .claim_realm_at(ConnectionId(1), &logon_a, &SEAT_IDENTITIES[..2], None, || at)
+            .unwrap()
+        else {
+            panic!("first claim for account must succeed");
+        };
+        assert_eq!(caps.count("SharedAcct"), 1);
+
+        let (join_b, offer_b, logon_b) = second.candidate_for_account("Beta", "sharedacct", at, &tables);
+        assert!(
+            second
+                .bank
+                .lock()
+                .unwrap()
+                .acknowledge_offer(offer_b, &join_b, || at, Some(&second.promotion), || Ok(()))
+                .unwrap()
+        );
+        assert!(matches!(
+            second_app
+                .claim_realm_at(ConnectionId(2), &logon_b, &SEAT_IDENTITIES[..2], None, || at)
+                .unwrap(),
+            RealmClaim::Rejected
+        ));
+        assert!(second.events.try_recv().is_err(), "rejected claim must not announce attachment");
+        assert_eq!(caps.total(), 1);
+
+        first_app
+            .retire(Peer { identity: auth_a.identity, connection: ConnectionId(1) })
+            .unwrap();
+        assert_eq!(caps.total(), 0, "retiring releases the per-account concurrency slot");
+
+        assert!(matches!(
+            second_app
+                .claim_realm_at(ConnectionId(2), &logon_b, &SEAT_IDENTITIES[..2], None, || at)
+                .unwrap(),
+            RealmClaim::Accepted(_)
+        ));
+        assert_eq!(caps.count("sharedacct"), 1);
+        drop(second_app);
+        assert_eq!(caps.total(), 0, "dropping the game releases remaining account slots");
+    }
 }
 
 #[cfg(all(test, feature = "quic"))]
@@ -5504,6 +5593,7 @@ mod quic_binding_tests {
         assert_eq!(created.fingerprint(), loaded.fingerprint());
         let private = directory.path().join(["node", ".k", "ey"].concat());
         assert!(directory.path().join("node.crt").is_file() && private.is_file());
+        #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             assert_eq!(std::fs::metadata(private).unwrap().permissions().mode() & 0o777, 0o600);

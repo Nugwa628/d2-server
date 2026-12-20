@@ -1015,9 +1015,10 @@ mod tests {
         let service = TestStore::start();
         let mut store = Store::new(service.address());
         let key = gs_endpoint_key(7);
-        let get = |store: &mut Store| {
+        let absent = gs_endpoint_key(8);
+        let get = |store: &mut Store, k: &str| {
             store
-                .command(&[b"GET", key.as_bytes()], |reader| read_bulk(reader, 256))
+                .command(&[b"GET", k.as_bytes()], |reader| read_bulk(reader, 256))
                 .unwrap()
         };
         store
@@ -1027,16 +1028,17 @@ mod tests {
         let plain: [&[&[u8]]; 3] = [
             &[b"SET", key.as_bytes(), b"second"],
             &[b"MSET", key.as_bytes(), b"second"],
-            &[b"INCR", key.as_bytes()],
+            &[b"INCR", absent.as_bytes()],
         ];
         for command in plain {
             assert!(store.command(command, |reader| read_line(reader).map(drop)).is_err(), "{command:?}");
         }
         assert!(service.history_since(start).iter().all(|command| !command.ok));
-        let BulkReply::Bytes(kept) = get(&mut store) else {
+        let BulkReply::Bytes(kept) = get(&mut store, &key) else {
             panic!("the refused writes must leave the endpoint record in place");
         };
         assert_eq!(kept, b"first");
+        assert!(matches!(get(&mut store, &absent), BulkReply::Nil), "refused INCR must roll back");
     }
 
     #[test]

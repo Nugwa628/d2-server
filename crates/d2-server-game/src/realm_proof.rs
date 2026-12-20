@@ -45,7 +45,7 @@ use d2_realm_tls::{
 };
 #[cfg(feature = "quic")]
 use d2_transport::PeerStream;
-use d2_transport::limits::AddrKey;
+use d2_transport::limits::{AccountKey, AddrKey};
 use rustls::{ServerConfig, ServerConnection};
 
 use crate::{host::StopHandle, session::SOCKET_POLL};
@@ -309,6 +309,80 @@ pub struct ConnectionSlot {
 }
 
 impl Drop for ConnectionSlot {
+    fn drop(&mut self) {
+        let mut active = self.caps.active.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(count) = active.get_mut(&self.key) {
+            *count -= 1;
+            if *count == 0 {
+                active.remove(&self.key);
+            }
+        }
+    }
+}
+
+/// Default cap on simultaneous realm sessions per authoritative account name.
+pub const DEFAULT_MAX_SESSIONS_PER_ACCOUNT: usize = 1;
+
+/// Concurrent realm session counts per account name (trimmed, ASCII case-folded).
+pub struct AccountCaps {
+    limit: NonZeroUsize,
+    active: Mutex<HashMap<AccountKey, usize>>,
+}
+
+impl AccountCaps {
+    pub fn new(limit: NonZeroUsize) -> Self {
+        Self {
+            limit,
+            active: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Claims a concurrency slot for `account`, or `None` when the account is at its cap.
+    pub fn try_acquire(self: &Arc<Self>, account: &str) -> Option<AccountSlot> {
+        let key = AccountKey::new(account);
+        let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        let count = active.entry(key.clone()).or_insert(0);
+        if *count >= self.limit.get() {
+            return None;
+        }
+        *count += 1;
+        Some(AccountSlot {
+            caps: Arc::clone(self),
+            key,
+        })
+    }
+
+    pub fn count(&self, account: &str) -> usize {
+        let active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        active.get(&AccountKey::new(account)).copied().unwrap_or(0)
+    }
+
+    pub fn total(&self) -> usize {
+        let active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        active.values().sum()
+    }
+
+    pub const fn limit(&self) -> usize {
+        self.limit.get()
+    }
+}
+
+impl Default for AccountCaps {
+    fn default() -> Self {
+        Self::new(
+            NonZeroUsize::new(DEFAULT_MAX_SESSIONS_PER_ACCOUNT)
+                .expect("the default per-account cap is nonzero"),
+        )
+    }
+}
+
+/// RAII lease releasing one account concurrency slot when the session retires or drops.
+pub struct AccountSlot {
+    caps: Arc<AccountCaps>,
+    key: AccountKey,
+}
+
+impl Drop for AccountSlot {
     fn drop(&mut self) {
         let mut active = self.caps.active.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(count) = active.get_mut(&self.key) {
@@ -1128,5 +1202,22 @@ mod tests {
         let gate = RealmProofGate::new_quic(BanList::new(), 30, NonZeroUsize::new(4).unwrap(), true);
         assert!(gate.tls_config.is_none() && gate.require_rotw_dlc());
         assert!(gate.bans().is_empty());
+    }
+
+    #[test]
+    fn account_caps_enforce_case_folded_limits_and_release_on_drop() {
+        let caps = Arc::new(AccountCaps::default());
+        assert_eq!(caps.limit(), DEFAULT_MAX_SESSIONS_PER_ACCOUNT);
+        let slot = caps.try_acquire("HeroAccount").unwrap();
+        assert!(caps.try_acquire("heroaccount").is_none());
+        assert!(caps.try_acquire(" HEROACCOUNT ").is_none());
+        assert_eq!(caps.count("heroaccount"), 1);
+        let other = caps.try_acquire("OtherAccount").unwrap();
+        assert_eq!(caps.total(), 2);
+        drop(slot);
+        assert_eq!(caps.count("HeroAccount"), 0);
+        let reacquired = caps.try_acquire("HEROACCOUNT").unwrap();
+        drop((other, reacquired));
+        assert_eq!(caps.total(), 0);
     }
 }

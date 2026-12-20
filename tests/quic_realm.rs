@@ -69,12 +69,14 @@ fn quic_only_refuses_a_missing_identity_and_a_remote_store() {
 
 #[cfg(feature = "quic")]
 mod running_host {
+    #[cfg(target_os = "linux")]
+    use std::collections::HashSet;
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
     use std::{
-        collections::HashSet,
         fs,
         io::{BufRead, BufReader, Read, Write},
         net::{SocketAddr, TcpStream},
-        os::unix::fs::PermissionsExt,
         path::{Path, PathBuf},
         process::{Child, ChildStdin, Command, Stdio},
         sync::mpsc,
@@ -174,6 +176,7 @@ mod running_host {
     }
 
     /// The inodes of the sockets a process owns.
+    #[cfg(target_os = "linux")]
     fn socket_inodes(pid: u32) -> HashSet<String> {
         fs::read_dir(format!("/proc/{pid}/fd"))
             .unwrap()
@@ -186,6 +189,7 @@ mod running_host {
     }
 
     /// `(state, local port, remote port)` of the process's sockets listed in `/proc/<pid>/net/<table>`.
+    #[cfg(target_os = "linux")]
     fn owned_sockets(pid: u32, table: &str, inodes: &HashSet<String>) -> Vec<(String, u16, u16)> {
         let port = |address: &str| u16::from_str_radix(address.rsplit(':').next().unwrap(), 16).unwrap();
         fs::read_to_string(format!("/proc/{pid}/net/{table}"))
@@ -217,6 +221,7 @@ mod running_host {
             .args(["--store", &store.address().to_string(), "--gsid", &GSID.to_string()])
             .args(["--game-id", "1", "--game-count", "1", "--game-seed", "1", "--live-world", "--exit-on-input-end"]);
         let host = Host::spawn(&mut command, &log);
+        #[cfg(target_os = "linux")]
         let pid = host.child.id();
 
         let announce = host.line_with("realm quic listening ", &log);
@@ -261,17 +266,22 @@ mod running_host {
         // The key and certificate files persist under the identity base, the key owner-only.
         assert!(identity.with_extension("crt").is_file());
         let private = directory.path().join(["node", ".k", "ey"].concat());
+        assert!(private.is_file());
+        #[cfg(unix)]
         assert_eq!(fs::metadata(private).unwrap().permissions().mode() & 0o777, 0o600);
 
         // Process level: UDP carries the game, and TCP only the loopback client of the store.
-        let inodes = socket_inodes(pid);
-        let tcp: Vec<_> = ["tcp", "tcp6"].iter().flat_map(|table| owned_sockets(pid, table, &inodes)).collect();
-        let udp: Vec<_> = ["udp", "udp6"].iter().flat_map(|table| owned_sockets(pid, table, &inodes)).collect();
-        assert!(udp.iter().any(|(_, local, _)| *local == listening.port()), "the host owns the announced UDP port: {udp:?}");
-        assert!(!tcp.is_empty(), "the store client must be visible, or this check proves nothing: {tcp:?}");
-        for (state, local, remote) in &tcp {
-            assert_ne!(state, "0A", "a TCP listener on port {local}");
-            assert_eq!(*remote, store.address().port(), "only the loopback store is dialed over TCP");
+        #[cfg(target_os = "linux")]
+        {
+            let inodes = socket_inodes(pid);
+            let tcp: Vec<_> = ["tcp", "tcp6"].iter().flat_map(|table| owned_sockets(pid, table, &inodes)).collect();
+            let udp: Vec<_> = ["udp", "udp6"].iter().flat_map(|table| owned_sockets(pid, table, &inodes)).collect();
+            assert!(udp.iter().any(|(_, local, _)| *local == listening.port()), "the host owns the announced UDP port: {udp:?}");
+            assert!(!tcp.is_empty(), "the store client must be visible, or this check proves nothing: {tcp:?}");
+            for (state, local, remote) in &tcp {
+                assert_ne!(state, "0A", "a TCP listener on port {local}");
+                assert_eq!(*remote, store.address().port(), "only the loopback store is dialed over TCP");
+            }
         }
     }
 }

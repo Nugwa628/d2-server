@@ -37,6 +37,11 @@ pub(crate) trait TimedWrite: Write {
     fn cork(&self) {}
 
     fn uncork(&self) {}
+
+    /// True while writes are corked so per-frame flushes defer to uncork.
+    fn is_corked(&self) -> bool {
+        false
+    }
 }
 
 impl TimedWrite for TcpStream {
@@ -64,6 +69,14 @@ impl TimedWrite for PeerStream {
 
     fn uncork(&self) {
         PeerStream::uncork(self);
+    }
+
+    fn is_corked(&self) -> bool {
+        #[cfg(feature = "quic")]
+        if let Self::Quic(stream) = self {
+            return stream.is_corked();
+        }
+        false
     }
 }
 
@@ -710,6 +723,14 @@ impl<S> Connection<S> {
         self.stream.set_session_write_timeout(Some(SOCKET_WRITE_TIMEOUT))
     }
 
+    /// Ends the send side and drains QUIC streams until `deadline`.
+    pub(crate) fn finish_send(&mut self, deadline: Instant) -> io::Result<()>
+    where
+        S: SessionSocket,
+    {
+        self.stream.finish_send(deadline)
+    }
+
     /// Finish an open game's save stream with a FIN. Dropping a socket with unread
     /// input can reset it while the client is still receiving the save. Discard
     /// late bytes without decoding them or sending anything after the exit packet.
@@ -810,7 +831,11 @@ fn write_before(
             Err(error) => return Err(error),
         }
     }
-    stream.flush()
+    if stream.is_corked() {
+        Ok(())
+    } else {
+        stream.flush()
+    }
 }
 
 fn write_when_accepted(
@@ -837,7 +862,9 @@ fn write_when_accepted(
             Err(error) => return Err(error),
         }
     }
-    stream.flush()?;
+    if !stream.is_corked() {
+        stream.flush()?;
+    }
     Ok(true)
 }
 
@@ -1695,5 +1722,64 @@ mod tests {
             client_stream.into(),
             (0..2_000_000).map(|i| (i % 251) as u8).collect(),
         );
+    }
+
+    #[cfg(feature = "quic")]
+    #[test]
+    fn corked_quic_writes_defer_flush_until_uncork_and_deliver_on_drop() {
+        use d2_transport::{
+            ServerTrust,
+            quic::{ALPN_GS, Identity, QuicEndpoint, ServerEndpointConfig},
+        };
+
+        let identity = Identity::generate_self_signed(&["node.test".to_owned()]).unwrap();
+        let config = ServerEndpointConfig::new(
+            "127.0.0.1:0".parse().unwrap(),
+            identity.clone(),
+            vec![ALPN_GS.to_vec()],
+        );
+        let (server, listener) = QuicEndpoint::server(config).unwrap();
+        let client = QuicEndpoint::client(d2_transport::quic::ClientEndpointConfig {
+            bind_addr: Some("127.0.0.1:0".parse().unwrap()),
+            ..Default::default()
+        })
+        .unwrap();
+        let trust = ServerTrust::Pinned { fingerprint: identity.fingerprint() };
+        let conn = client.connect(server.local_addr().unwrap(), ALPN_GS, &trust, None).unwrap();
+        let mut client_stream = conn.open_bi().unwrap();
+        client_stream.write_all(b"hi").unwrap();
+        let (mut server_stream, _) = listener.accept().unwrap();
+        let mut hello = [0; 2];
+        server_stream.read_exact(&mut hello).unwrap();
+
+        let mut connection = Connection::greet(server_stream, Compression::Raw).unwrap();
+        client_stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut greeting = [0; 2];
+        client_stream.read_exact(&mut greeting).unwrap();
+        assert_eq!(greeting, [0xaf, 0x00]);
+
+        let msg = ServerMessage::LoadComplete(s2c::LoadComplete {});
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let refused = AtomicBool::new(false);
+        {
+            let mut corked = Corked::new(&mut connection);
+            assert!(corked.stream.is_corked());
+            corked.send_before(&msg, deadline).unwrap();
+            corked.send_when_accepted(&msg, &refused, &mut || Ok(false)).unwrap();
+            // Give the QUIC writer task a chance to run; corked small frames stay batched until uncork.
+            thread::sleep(Duration::from_millis(20));
+            let PeerStream::Quic(ref qs) = corked.stream else { panic!("expected QUIC") };
+            assert!(qs.pending_write_bytes() > 0, "corked frames must stay buffered until uncork");
+        }
+        assert!(!connection.stream.is_corked());
+        let reader = thread::spawn(move || {
+            let mut wire = Vec::new();
+            client_stream.read_to_end(&mut wire).unwrap();
+            let _ = client_stream.shutdown(Shutdown::Write);
+            wire
+        });
+        connection.finish_send(Instant::now() + Duration::from_secs(5)).unwrap();
+        let wire = reader.join().unwrap();
+        assert!(!wire.is_empty(), "uncorking must deliver every batched frame");
     }
 }

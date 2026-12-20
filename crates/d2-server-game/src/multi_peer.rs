@@ -2367,7 +2367,7 @@ fn retire_finished(
     let saved_leave = |session: &Session<'_>| {
         realm
             && matches!(session.phase, Phase::Closing { cause: DepartureCause::Graceful, .. })
-            && session.io.save_drain_armed()
+            && (session.io.save_drain_armed() || session.io.quic_drain_armed())
     };
     while let Some(id) = sessions
         .iter()
@@ -2610,7 +2610,11 @@ impl Session<'_> {
         self.leave_requested |= matches!(step, Terminal::Leave);
         let after_readiness = matches!(step, Terminal::StopBeforeLoad)
             || (matches!(step, Terminal::Disconnect(_)) && self.joining());
-        if let Some(ack) = self.io.terminal(frames, after_readiness, receipts) {
+        let drain_quic = matches!(
+            step,
+            Terminal::Leave | Terminal::Disconnect(_) | Terminal::CloseAfterWrite
+        );
+        if let Some(ack) = self.io.terminal(frames, after_readiness, drain_quic, receipts) {
             self.phase = Phase::Writing { step, ack };
         } else {
             self.close_with_cause(false, step.disconnect_cause());
@@ -6023,6 +6027,7 @@ mod tests {
                         Frame::Packet(exit_successful()),
                     ],
                     true,
+                    false,
                     Vec::new(),
                 )
                 .unwrap();

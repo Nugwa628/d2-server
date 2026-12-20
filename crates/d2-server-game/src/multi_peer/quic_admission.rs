@@ -137,8 +137,17 @@ pub(super) fn negotiate(
 pub(super) fn read_preface(stream: &mut PeerStream, conn: &QuicHandle, budget: std::time::Duration) -> io::Result<()> {
     use d2_transport::preface::{GsPreface, PREFACE_DEADLINE};
 
-    // A preface is never logged: its ticket is opaque to Phase 1 and ignored.
-    GsPreface::read_from_stream(stream, budget.min(PREFACE_DEADLINE)).map(drop).inspect_err(|error| {
+    // Phase 1 requires an empty ticket and never logs preface bytes.
+    let result = GsPreface::read_from_stream(stream, budget.min(PREFACE_DEADLINE)).and_then(|preface| {
+        if !preface.ticket.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Phase 1 GS preface requires an empty ticket",
+            ));
+        }
+        Ok(())
+    });
+    result.inspect_err(|error| {
         let reason: &[u8] = if error.kind() == io::ErrorKind::TimedOut { b"GS preface timed out" } else { b"GS preface rejected" };
         conn.close(PREFACE_REJECTED_CODE, reason);
     })

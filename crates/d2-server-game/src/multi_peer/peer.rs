@@ -161,6 +161,7 @@ enum Completion {
     Terminal {
         written: Sender<()>,
         after_readiness: bool,
+        drain_quic: bool,
         notifies: Vec<Sender<()>>,
     },
 }
@@ -186,6 +187,8 @@ struct WriterState {
     closed: AtomicBool,
     /// The open host is ending with a save. No more messages can follow its exit byte.
     drain_after_save: AtomicBool,
+    /// A non-broadcast terminal job completed; QUIC streams must drain before drop.
+    drain_quic: AtomicBool,
     queued: AtomicUsize,
     /// Bytes of queued egress flushes not yet written.
     backlog: AtomicUsize,
@@ -214,6 +217,7 @@ impl Drop for WriterFinished<'_> {
 }
 
 pub(super) struct PeerIo<'scope> {
+    pub(super) is_quic: bool,
     pub(super) native_d2r: bool,
     pub(super) shared_stash: bool,
     pub(super) mod_protocol: bool,
@@ -296,6 +300,7 @@ pub(super) fn spawn<'scope, 'env: 'scope>(
     if !ready.bounded() || !state.enqueue(&write, ready) {
         return Err(io::Error::other("could not queue peer admission frames"));
     }
+    let is_quic = connection.is_quic();
     let shared_stash = connection.shared_stash;
     let mod_protocol = connection.mod_protocol;
     let handler = thread::Builder::new()
@@ -327,6 +332,11 @@ pub(super) fn spawn<'scope, 'env: 'scope>(
                         eprintln!("peer save shutdown ended: {error}");
                     }
                 }
+                Ok(()) if connection.is_quic() && io_state.drain_quic.load(Ordering::Acquire) => {
+                    if let Err(error) = connection.finish_send(Instant::now() + SOCKET_WRITE_TIMEOUT) {
+                        eprintln!("peer quic shutdown ended: {error}");
+                    }
+                }
                 Ok(()) => {}
             }
             let live = result.is_ok();
@@ -336,6 +346,7 @@ pub(super) fn spawn<'scope, 'env: 'scope>(
         .open_d2r_profile
         .is_some_and(|profile| !profile.is_extended_114d_proof());
     Ok(PeerIo {
+        is_quic,
         native_d2r: native_open,
         shared_stash,
         mod_protocol,
@@ -711,12 +722,14 @@ impl PeerIo<'_> {
         &self,
         frames: Vec<Frame>,
         after_readiness: bool,
+        drain_quic: bool,
         notifies: Vec<Sender<()>>,
     ) -> Option<Receiver<()>> {
         let (done, ack) = mpsc::channel();
         self.queue(Job::new(frames, Completion::Terminal {
                 written: done,
                 after_readiness,
+                drain_quic,
                 notifies,
             }, false))
         .then_some(ack)
@@ -741,6 +754,10 @@ impl PeerIo<'_> {
 
     pub fn save_drain_armed(&self) -> bool {
         self.state.drain_after_save.load(Ordering::Acquire)
+    }
+
+    pub fn quic_drain_armed(&self) -> bool {
+        self.is_quic && self.state.drain_quic.load(Ordering::Acquire)
     }
 
     pub fn close(&mut self) {
@@ -1080,8 +1097,11 @@ fn run_io<const NONBLOCKING_READS: bool>(
                     acknowledge(notifies);
                 }
                 Completion::Bootstrap { .. } | Completion::Flushed { .. } => {}
-                Completion::Terminal { written, notifies, .. } => {
+                Completion::Terminal { written, drain_quic, notifies, .. } => {
                     read_done = true;
+                    if completed && drain_quic {
+                        state.drain_quic.store(true, Ordering::Release);
+                    }
                     acknowledge(notifies);
                     let _ = written.send(());
                 }
@@ -1580,6 +1600,7 @@ mod tests {
                     ))], Completion::Terminal {
                         written,
                         after_readiness: false,
+                        drain_quic: false,
                         notifies: vec![batch],
                     }, false),
             ));
@@ -1643,6 +1664,7 @@ mod tests {
         struct DepthWriter<'a> {
             depth: &'a Cell<i32>,
             writes: &'a RefCell<Vec<i32>>,
+            flushes: &'a RefCell<Vec<i32>>,
         }
 
         impl Read for DepthWriter<'_> {
@@ -1658,6 +1680,7 @@ mod tests {
             }
 
             fn flush(&mut self) -> io::Result<()> {
+                self.flushes.borrow_mut().push(self.depth.get());
                 Ok(())
             }
         }
@@ -1673,6 +1696,10 @@ mod tests {
 
             fn uncork(&self) {
                 self.depth.set(self.depth.get() - 1);
+            }
+
+            fn is_corked(&self) -> bool {
+                self.depth.get() > 0
             }
         }
 
@@ -1711,6 +1738,7 @@ mod tests {
                 Completion::Terminal {
                     written: terminal_done,
                     after_readiness: false,
+                    drain_quic: true,
                     notifies: Vec::new(),
                 },
                 false,
@@ -1720,9 +1748,14 @@ mod tests {
 
         let depth = Cell::new(0);
         let writes = RefCell::new(Vec::new());
-        let mut connection =
-            Connection::greet(DepthWriter { depth: &depth, writes: &writes }, Compression::Raw).unwrap();
+        let flushes = RefCell::new(Vec::new());
+        let mut connection = Connection::greet(
+            DepthWriter { depth: &depth, writes: &writes, flushes: &flushes },
+            Compression::Raw,
+        )
+        .unwrap();
         writes.borrow_mut().clear();
+        flushes.borrow_mut().clear();
         let state = WriterState::default();
         let (writer, queue) = mpsc::channel();
         let (input, _inputs) = mpsc::sync_channel(FRAME_INPUTS);
@@ -1744,6 +1777,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(*writes.borrow(), expected);
+        assert_eq!(*flushes.borrow(), [0, 0, 0, 0], "only uncorked jobs flush per frame");
         assert_eq!(depth.get(), 0);
     }
 
