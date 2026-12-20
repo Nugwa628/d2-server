@@ -1,6 +1,7 @@
 use std::{
     io::{self, Read, Write},
     net::{Shutdown, TcpStream},
+    ops::{Deref, DerefMut},
     sync::atomic::{AtomicBool, Ordering},
     thread,
     time::{Duration, Instant},
@@ -14,6 +15,7 @@ use crate::{
     },
     in_game_dispatch::FIRST_SETUP_ID,
 };
+use d2_transport::PeerStream;
 use d2_gs::{d2gs_compression::Codebook, d2gs_messages::{ClientMessage, FrameLen, ServerMessage, c2s, s2c::CompressionInfo}};
 pub(crate) const SOCKET_WRITE_TIMEOUT: Duration = Duration::from_secs(1);
 pub(crate) const QUEUED_PACKET_BYTES: usize = NODE_BYTES;
@@ -30,6 +32,16 @@ pub(crate) trait TimedWrite: Write {
         let _ = nonblocking;
         Ok(())
     }
+
+    /// Batches writes until [`uncork`](Self::uncork); a no-op unless the transport batches.
+    fn cork(&self) {}
+
+    fn uncork(&self) {}
+
+    /// True while writes are corked so per-frame flushes defer to uncork.
+    fn is_corked(&self) -> bool {
+        false
+    }
 }
 
 impl TimedWrite for TcpStream {
@@ -39,6 +51,116 @@ impl TimedWrite for TcpStream {
 
     fn set_nonblocking(&mut self, nonblocking: bool) -> io::Result<()> {
         TcpStream::set_nonblocking(self, nonblocking)
+    }
+}
+
+impl TimedWrite for PeerStream {
+    fn set_write_timeout(&mut self, timeout: Duration) -> io::Result<()> {
+        PeerStream::set_write_timeout(self, Some(timeout))
+    }
+
+    fn set_nonblocking(&mut self, nonblocking: bool) -> io::Result<()> {
+        PeerStream::set_nonblocking(self, nonblocking)
+    }
+
+    fn cork(&self) {
+        PeerStream::cork(self);
+    }
+
+    fn uncork(&self) {
+        PeerStream::uncork(self);
+    }
+
+    fn is_corked(&self) -> bool {
+        #[cfg(feature = "quic")]
+        if let Self::Quic(stream) = self {
+            return stream.is_corked();
+        }
+        false
+    }
+}
+
+/// A connected peer a session runs over: a TCP stream or one QUIC stream.
+pub(crate) trait SessionSocket: Read + TimedWrite {
+    fn set_nodelay(&self, nodelay: bool) -> io::Result<()>;
+
+    fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()>;
+
+    /// The write timeout of a session socket, through a shared reference.
+    fn set_session_write_timeout(&self, timeout: Option<Duration>) -> io::Result<()>;
+
+    /// Ends the send side; QUIC also waits until `deadline` for the peer to acknowledge, since a dropped stream resets unsent data.
+    fn finish_send(&mut self, deadline: Instant) -> io::Result<()>;
+}
+
+impl SessionSocket for TcpStream {
+    fn set_nodelay(&self, nodelay: bool) -> io::Result<()> {
+        TcpStream::set_nodelay(self, nodelay)
+    }
+
+    fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+        TcpStream::set_read_timeout(self, timeout)
+    }
+
+    fn set_session_write_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+        TcpStream::set_write_timeout(self, timeout)
+    }
+
+    fn finish_send(&mut self, _deadline: Instant) -> io::Result<()> {
+        self.shutdown(Shutdown::Write)
+    }
+}
+
+impl SessionSocket for PeerStream {
+    fn set_nodelay(&self, nodelay: bool) -> io::Result<()> {
+        PeerStream::set_nodelay(self, nodelay)
+    }
+
+    fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+        PeerStream::set_read_timeout(self, timeout)
+    }
+
+    fn set_session_write_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+        PeerStream::set_write_timeout(self, timeout)
+    }
+
+    fn finish_send(&mut self, deadline: Instant) -> io::Result<()> {
+        if self.is_quic() {
+            return self.finish_and_drain(deadline.saturating_duration_since(Instant::now()));
+        }
+        self.shutdown_write()
+    }
+}
+
+/// Keeps a connection's writes batched until it drops, including on `?` and panic unwind.
+pub(crate) struct Corked<'a, S: TimedWrite> {
+    connection: &'a mut Connection<S>,
+}
+
+impl<'a, S: TimedWrite> Corked<'a, S> {
+    pub(crate) fn new(connection: &'a mut Connection<S>) -> Self {
+        connection.stream.cork();
+        Self { connection }
+    }
+}
+
+impl<S: TimedWrite> Deref for Corked<'_, S> {
+    type Target = Connection<S>;
+
+    fn deref(&self) -> &Connection<S> {
+        self.connection
+    }
+}
+
+impl<S: TimedWrite> DerefMut for Corked<'_, S> {
+    fn deref_mut(&mut self) -> &mut Connection<S> {
+        self.connection
+    }
+}
+
+impl<S: TimedWrite> Drop for Corked<'_, S> {
+    fn drop(&mut self) {
+        self.connection.stream.uncork();
     }
 }
 
@@ -160,6 +282,7 @@ pub struct Connection<S> {
     pub(crate) mod_protocol: bool,
     pub(crate) verified_login: Option<crate::realm_proof::VerifiedLogin>,
     pub(crate) _session_guard: Option<crate::realm_proof::ActiveSessionGuard>,
+    pub(crate) _connection_slot: Option<crate::realm_proof::ConnectionSlot>,
     // Prefix received before the writer completed the load, including partial frames.
     before_load: usize,
     input: Vec<u8>,
@@ -183,6 +306,7 @@ impl<S: Read + Write> Connection<S> {
             mod_protocol: false,
             verified_login: None,
             _session_guard: None,
+            _connection_slot: None,
             before_load: 0,
             input: Vec::new(),
             codebook: (compression == Compression::Huffman).then(Codebook::default),
@@ -193,6 +317,14 @@ impl<S: Read + Write> Connection<S> {
     /// The verified `bnet-crypt-vm` login attached when `CAP_REALM_PROOF` authenticated this stream.
     pub fn verified_login(&self) -> Option<&crate::realm_proof::VerifiedLogin> {
         self.verified_login.as_ref()
+    }
+
+    /// True when this connection runs over a QUIC stream.
+    pub(crate) fn is_quic(&self) -> bool
+    where
+        S: d2_transport::PeerSocket,
+    {
+        self.stream.is_quic()
     }
 
     /// Receive the next packet. EOF between packets returns None.
@@ -548,12 +680,15 @@ impl<S: Read + Write> Connection<S> {
     }
 }
 
-impl Connection<TcpStream> {
+impl<S> Connection<S> {
     pub(crate) fn greet_before(
-        mut stream: TcpStream,
+        mut stream: S,
         compression: Compression,
         deadline: Instant,
-    ) -> io::Result<Self> {
+    ) -> io::Result<Self>
+    where
+        S: SessionSocket,
+    {
         write_before(&mut stream, &greeting_frame(compression)?, deadline)?;
         Ok(Self::after_greeting(stream, compression))
     }
@@ -562,7 +697,10 @@ impl Connection<TcpStream> {
         &mut self,
         deadline: Option<Instant>,
         poll: Duration,
-    ) -> io::Result<Receive> {
+    ) -> io::Result<Receive>
+    where
+        S: SessionSocket,
+    {
         let wait = deadline.map(time_left).transpose()?.unwrap_or(poll).min(poll);
         if !cfg!(windows) && deadline.is_some() {
             self.stream.set_read_timeout(Some(wait))?;
@@ -577,16 +715,30 @@ impl Connection<TcpStream> {
         }
     }
 
-    pub(crate) fn restore_session_timeouts(&self, read: Duration) -> io::Result<()> {
+    pub(crate) fn restore_session_timeouts(&self, read: Duration) -> io::Result<()>
+    where
+        S: SessionSocket,
+    {
         self.stream.set_read_timeout(Some(read))?;
-        self.stream.set_write_timeout(Some(SOCKET_WRITE_TIMEOUT))
+        self.stream.set_session_write_timeout(Some(SOCKET_WRITE_TIMEOUT))
+    }
+
+    /// Ends the send side and drains QUIC streams until `deadline`.
+    pub(crate) fn finish_send(&mut self, deadline: Instant) -> io::Result<()>
+    where
+        S: SessionSocket,
+    {
+        self.stream.finish_send(deadline)
     }
 
     /// Finish an open game's save stream with a FIN. Dropping a socket with unread
     /// input can reset it while the client is still receiving the save. Discard
     /// late bytes without decoding them or sending anything after the exit packet.
-    pub(crate) fn finish_saved_game(&mut self, deadline: Instant) -> io::Result<()> {
-        self.stream.shutdown(Shutdown::Write)?;
+    pub(crate) fn finish_saved_game(&mut self, deadline: Instant) -> io::Result<()>
+    where
+        S: SessionSocket,
+    {
+        self.stream.finish_send(deadline)?;
         self.stream.set_nonblocking(true)?;
         let mut buf = [0; 4096];
         while Instant::now() < deadline {
@@ -607,10 +759,13 @@ impl Connection<TcpStream> {
         Ok(())
     }
 
-    pub(crate) fn shutdown_broadcast(mut self, deadline: Instant) -> io::Result<()> {
+    pub(crate) fn shutdown_broadcast(mut self, deadline: Instant) -> io::Result<()>
+    where
+        S: SessionSocket,
+    {
         // Send the raw shutdown byte without the negotiated packet encoding.
         write_before(&mut self.stream, &direct::SHUTDOWN_BROADCAST, deadline)?;
-        self.stream.shutdown(Shutdown::Write)
+        self.stream.finish_send(deadline)
     }
 }
 
@@ -676,7 +831,11 @@ fn write_before(
             Err(error) => return Err(error),
         }
     }
-    stream.flush()
+    if stream.is_corked() {
+        Ok(())
+    } else {
+        stream.flush()
+    }
 }
 
 fn write_when_accepted(
@@ -703,7 +862,9 @@ fn write_when_accepted(
             Err(error) => return Err(error),
         }
     }
-    stream.flush()?;
+    if !stream.is_corked() {
+        stream.flush()?;
+    }
     Ok(true)
 }
 
@@ -1438,5 +1599,187 @@ mod tests {
                 assert_eq!(payload, &expected);
             });
         }
+    }
+
+    /// A writer that records every cork and uncork.
+    struct CorkProbe<'a>(&'a std::cell::Cell<i32>);
+
+    impl Read for CorkProbe<'_> {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            Ok(0)
+        }
+    }
+
+    impl Write for CorkProbe<'_> {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl TimedWrite for CorkProbe<'_> {
+        fn set_write_timeout(&mut self, _: Duration) -> std::io::Result<()> {
+            Ok(())
+        }
+
+        fn cork(&self) {
+            self.0.set(self.0.get() + 1);
+        }
+
+        fn uncork(&self) {
+            self.0.set(self.0.get() - 1);
+        }
+    }
+
+    #[test]
+    fn a_corked_connection_uncorks_on_drop_on_error_and_on_panic() {
+        let depth = std::cell::Cell::new(0);
+        let mut connection = Connection::after_greeting(CorkProbe(&depth), Compression::Raw);
+        {
+            let mut corked = Corked::new(&mut connection);
+            assert_eq!(depth.get(), 1);
+            corked.send(&ServerMessage::LoadComplete(s2c::LoadComplete {})).unwrap();
+            assert_eq!(depth.get(), 1);
+        }
+        assert_eq!(depth.get(), 0);
+
+        let early = |connection: &mut Connection<CorkProbe<'_>>| -> std::io::Result<()> {
+            let _corked = Corked::new(connection);
+            Err(std::io::Error::other("write failed"))?;
+            unreachable!()
+        };
+        early(&mut connection).unwrap_err();
+        assert_eq!(depth.get(), 0);
+
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _corked = Corked::new(&mut connection);
+            assert_eq!(depth.get(), 1);
+            panic!("scripted write panic");
+        }));
+        assert!(unwound.is_err());
+        assert_eq!(depth.get(), 0);
+    }
+
+    /// Writes `payload` through a connection, finishes the saved game and reads the peer to EOF.
+    fn finish_saved_game_delivers(server: PeerStream, mut client: PeerStream, payload: Vec<u8>) {
+        let mut expected = vec![0xaf, 0];
+        expected.extend_from_slice(&payload);
+        let writer = thread::spawn(move || {
+            let mut connection = Connection::greet(server, Compression::Raw).unwrap();
+            connection.stream.write_all(&payload).unwrap();
+            connection.finish_saved_game(Instant::now() + Duration::from_secs(5)).unwrap();
+        });
+        client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut received = Vec::new();
+        client.read_to_end(&mut received).unwrap();
+        assert!(received == expected, "{} of {} bytes", received.len(), expected.len());
+        drop(client);
+        writer.join().unwrap();
+    }
+
+    #[test]
+    fn finish_saved_game_delivers_every_byte_over_a_tcp_peer_stream() {
+        let (client, server) = PeerStream::test_pair().unwrap();
+        finish_saved_game_delivers(server, client, (0..200_000).map(|i| (i % 251) as u8).collect());
+    }
+
+    #[cfg(feature = "quic")]
+    #[test]
+    fn finish_saved_game_delivers_every_byte_over_a_quic_stream() {
+        use d2_transport::{
+            ServerTrust,
+            quic::{ALPN_GS, Identity, QuicEndpoint, ServerEndpointConfig},
+        };
+
+        let identity = Identity::generate_self_signed(&["node.test".to_owned()]).unwrap();
+        let config = ServerEndpointConfig::new(
+            "127.0.0.1:0".parse().unwrap(),
+            identity.clone(),
+            vec![ALPN_GS.to_vec()],
+        );
+        let (server, listener) = QuicEndpoint::server(config).unwrap();
+        let client = QuicEndpoint::client(d2_transport::quic::ClientEndpointConfig {
+            bind_addr: Some("127.0.0.1:0".parse().unwrap()),
+            ..Default::default()
+        })
+        .unwrap();
+        let trust = ServerTrust::Pinned { fingerprint: identity.fingerprint() };
+        let connection = client
+            .connect(server.local_addr().unwrap(), ALPN_GS, &trust, None)
+            .unwrap();
+        let mut client_stream = connection.open_bi().unwrap();
+        client_stream.write_all(b"hi").unwrap();
+        let (mut server_stream, _) = listener.accept().unwrap();
+        let mut hello = [0; 2];
+        server_stream.read_exact(&mut hello).unwrap();
+        assert!(server_stream.is_quic());
+        // Bigger than one flow-control window, so the tail is still queued when the writer finishes.
+        finish_saved_game_delivers(
+            server_stream,
+            client_stream.into(),
+            (0..2_000_000).map(|i| (i % 251) as u8).collect(),
+        );
+    }
+
+    #[cfg(feature = "quic")]
+    #[test]
+    fn corked_quic_writes_defer_flush_until_uncork_and_deliver_on_drop() {
+        use d2_transport::{
+            ServerTrust,
+            quic::{ALPN_GS, Identity, QuicEndpoint, ServerEndpointConfig},
+        };
+
+        let identity = Identity::generate_self_signed(&["node.test".to_owned()]).unwrap();
+        let config = ServerEndpointConfig::new(
+            "127.0.0.1:0".parse().unwrap(),
+            identity.clone(),
+            vec![ALPN_GS.to_vec()],
+        );
+        let (server, listener) = QuicEndpoint::server(config).unwrap();
+        let client = QuicEndpoint::client(d2_transport::quic::ClientEndpointConfig {
+            bind_addr: Some("127.0.0.1:0".parse().unwrap()),
+            ..Default::default()
+        })
+        .unwrap();
+        let trust = ServerTrust::Pinned { fingerprint: identity.fingerprint() };
+        let conn = client.connect(server.local_addr().unwrap(), ALPN_GS, &trust, None).unwrap();
+        let mut client_stream = conn.open_bi().unwrap();
+        client_stream.write_all(b"hi").unwrap();
+        let (mut server_stream, _) = listener.accept().unwrap();
+        let mut hello = [0; 2];
+        server_stream.read_exact(&mut hello).unwrap();
+
+        let mut connection = Connection::greet(server_stream, Compression::Raw).unwrap();
+        client_stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut greeting = [0; 2];
+        client_stream.read_exact(&mut greeting).unwrap();
+        assert_eq!(greeting, [0xaf, 0x00]);
+
+        let msg = ServerMessage::LoadComplete(s2c::LoadComplete {});
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let refused = AtomicBool::new(false);
+        {
+            let mut corked = Corked::new(&mut connection);
+            assert!(corked.stream.is_corked());
+            corked.send_before(&msg, deadline).unwrap();
+            corked.send_when_accepted(&msg, &refused, &mut || Ok(false)).unwrap();
+            // Give the QUIC writer task a chance to run; corked small frames stay batched until uncork.
+            thread::sleep(Duration::from_millis(20));
+            let PeerStream::Quic(ref qs) = corked.stream else { panic!("expected QUIC") };
+            assert!(qs.pending_write_bytes() > 0, "corked frames must stay buffered until uncork");
+        }
+        assert!(!connection.stream.is_corked());
+        let reader = thread::spawn(move || {
+            let mut wire = Vec::new();
+            client_stream.read_to_end(&mut wire).unwrap();
+            let _ = client_stream.shutdown(Shutdown::Write);
+            wire
+        });
+        connection.finish_send(Instant::now() + Duration::from_secs(5)).unwrap();
+        let wire = reader.join().unwrap();
+        assert!(!wire.is_empty(), "uncorking must deliver every batched frame");
     }
 }

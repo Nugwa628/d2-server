@@ -15,6 +15,7 @@ use std::{
 };
 
 use crate::multi_peer::RealmLogon;
+use d2_transport::PeerListener;
 
 use super::*;
 
@@ -45,6 +46,7 @@ struct LivePool<'scope, 'env> {
     scope: &'scope Scope<'scope, 'env>,
     games: Vec<Option<LiveGame<'scope>>>,
     routes: &'env LogonRoutes,
+    account_caps: Arc<crate::realm_proof::AccountCaps>,
     ids: RangeInclusive<u16>,
     capacity: usize,
     compression: Compression,
@@ -68,7 +70,7 @@ impl LiveGameShared {
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn serve(
-    listener: TcpListener,
+    listener: PeerListener,
     profile: Option<d2_gs::d2r::Profile>,
     realm_proof: Option<Arc<crate::realm_proof::RealmProofGate>>,
     compression: Compression,
@@ -95,6 +97,7 @@ pub(super) fn serve(
             scope,
             games: (0..slots).map(|_| None).collect(),
             routes,
+            account_caps: Arc::default(),
             ids,
             capacity,
             compression,
@@ -301,6 +304,7 @@ impl<'scope, 'env> LivePool<'scope, 'env> {
         let (route, logons) = channel();
         let worker = {
             let shared = Arc::clone(&shared);
+            let account_caps = Arc::clone(&self.account_caps);
             let capacity = self.capacity;
             let compression = self.compression;
             let game_edition = create.edition;
@@ -313,6 +317,7 @@ impl<'scope, 'env> LivePool<'scope, 'env> {
                         game_id,
                         game_edition,
                         catalogue,
+                        account_caps,
                         attached: [const { None }; MAX_REALM_SEATS],
                         next_unit_id: Arc::new(AtomicU32::new(1)),
                         lifecycle,

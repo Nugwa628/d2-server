@@ -1,7 +1,6 @@
 use std::{
     cell::Cell,
     io,
-    net::TcpStream,
     sync::{
         Arc, OnceLock,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
@@ -11,7 +10,11 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(test)]
+use std::net::TcpStream;
+
 use d2_gs::stash::{self, Request, Snapshot, Upload};
+use d2_transport::PeerStream;
 use d2_gs::{
     d2gs_messages::{ClientMessage, ServerMessage, s2c},
     movement::{MoveCommand, ServerMotion},
@@ -22,8 +25,8 @@ use crate::{
     host::StopHandle,
     session::{ApplicationLoad, SOCKET_POLL, fits_queue_group, pong},
     transport::{
-        Connection, MAX_WRITE_FRAMES, QUEUED_PACKET_BYTES, PeerReceive, Receive, SOCKET_WRITE_TIMEOUT,
-        TimedWrite, pack_queued_messages, pack_queued_messages_with_head_tail,
+        Connection, Corked, MAX_WRITE_FRAMES, QUEUED_PACKET_BYTES, PeerReceive, Receive,
+        SOCKET_WRITE_TIMEOUT, TimedWrite, pack_queued_messages, pack_queued_messages_with_head_tail,
     },
 };
 
@@ -131,6 +134,8 @@ struct Job {
     completion: Completion,
     /// An egress flush: not counted against [`WRITER_JOBS`]; its bytes are the backlog.
     flushed: bool,
+    /// The writer batches this job's socket writes; split chunks of one send share the final chunk's choice.
+    cork: bool,
 }
 
 enum Completion {
@@ -156,8 +161,19 @@ enum Completion {
     Terminal {
         written: Sender<()>,
         after_readiness: bool,
+        drain_quic: bool,
         notifies: Vec<Sender<()>>,
     },
+}
+
+impl Completion {
+    /// Ordinary tick output batches its writes; everything a peer waits on, bootstrap included, goes out uncorked.
+    fn corks(&self) -> bool {
+        match self {
+            Self::Ordinary | Self::OrdinaryWritten { .. } | Self::Flushed { .. } => true,
+            Self::Readiness | Self::SetupPongs(_) | Self::Bootstrap { .. } | Self::Terminal { .. } => false,
+        }
+    }
 }
 
 enum JoinStage {
@@ -171,6 +187,8 @@ struct WriterState {
     closed: AtomicBool,
     /// The open host is ending with a save. No more messages can follow its exit byte.
     drain_after_save: AtomicBool,
+    /// A non-broadcast terminal job completed; QUIC streams must drain before drop.
+    drain_quic: AtomicBool,
     queued: AtomicUsize,
     /// Bytes of queued egress flushes not yet written.
     backlog: AtomicUsize,
@@ -199,6 +217,7 @@ impl Drop for WriterFinished<'_> {
 }
 
 pub(super) struct PeerIo<'scope> {
+    pub(super) is_quic: bool,
     // Negotiated D2R wire and save-framing transport flag, independent of gameplay rules.
     pub(super) native_d2r: bool,
     pub(super) shared_stash: bool,
@@ -255,13 +274,13 @@ pub(super) enum Input {
 }
 
 pub(super) struct PeerExit {
-    pub connection: Connection<TcpStream>,
+    pub connection: Connection<PeerStream>,
     pub live: bool,
 }
 
 pub(super) fn spawn<'scope, 'env: 'scope>(
     scope: &'scope Scope<'scope, 'env>,
-    mut connection: Connection<TcpStream>,
+    mut connection: Connection<PeerStream>,
     stop: &'env StopHandle,
     ready: Option<Frame>,
     elapsed_millis: &'env (dyn Fn() -> u64 + Sync),
@@ -278,14 +297,11 @@ pub(super) fn spawn<'scope, 'env: 'scope>(
     } else {
         Completion::Ordinary
     };
-    let ready = Job {
-        frames: ready.into_iter().collect(),
-        completion,
-        flushed: false,
-    };
+    let ready = Job::new(ready.into_iter().collect(), completion, false);
     if !ready.bounded() || !state.enqueue(&write, ready) {
         return Err(io::Error::other("could not queue peer admission frames"));
     }
+    let is_quic = connection.is_quic();
     let shared_stash = connection.shared_stash;
     let mod_protocol = connection.mod_protocol;
     let handler = thread::Builder::new()
@@ -317,6 +333,11 @@ pub(super) fn spawn<'scope, 'env: 'scope>(
                         eprintln!("peer save shutdown ended: {error}");
                     }
                 }
+                Ok(()) if connection.is_quic() && io_state.drain_quic.load(Ordering::Acquire) => {
+                    if let Err(error) = connection.finish_send(Instant::now() + SOCKET_WRITE_TIMEOUT) {
+                        eprintln!("peer quic shutdown ended: {error}");
+                    }
+                }
                 Ok(()) => {}
             }
             let live = result.is_ok();
@@ -326,6 +347,7 @@ pub(super) fn spawn<'scope, 'env: 'scope>(
         .open_d2r_profile
         .is_some_and(|profile| !profile.is_extended_114d_proof());
     Ok(PeerIo {
+        is_quic,
         native_d2r: native_open,
         shared_stash,
         mod_protocol,
@@ -341,13 +363,28 @@ pub(super) fn spawn<'scope, 'env: 'scope>(
     })
 }
 
+/// Nodes beyond one job's frame limit go ahead in plain jobs that share the final job's corking.
+fn node_jobs(mut nodes: Vec<Vec<u8>>, completion: Completion) -> Vec<Job> {
+    let cork = completion.corks();
+    let mut jobs = Vec::new();
+    while nodes.len() > MAX_WRITE_FRAMES {
+        let rest = nodes.split_off(MAX_WRITE_FRAMES);
+        let head = std::mem::replace(&mut nodes, rest);
+        let frames = head.into_iter().map(Frame::QueuedGroup).collect();
+        jobs.push(Job { cork, ..Job::new(frames, Completion::Ordinary, true) });
+    }
+    jobs.push(Job::new(nodes.into_iter().map(Frame::QueuedGroup).collect(), completion, true));
+    jobs
+}
+
 impl Job {
+    fn new(frames: Vec<Frame>, completion: Completion, flushed: bool) -> Self {
+        let cork = completion.corks();
+        Self { frames, completion, flushed, cork }
+    }
+
     fn packets(packets: Vec<ServerMessage>, completion: Completion) -> Self {
-        Self {
-            frames: packets.into_iter().map(Frame::Packet).collect(),
-            completion,
-            flushed: false,
-        }
+        Self::new(packets.into_iter().map(Frame::Packet).collect(), completion, false)
     }
 
     fn flushed_bytes(&self) -> usize {
@@ -441,28 +478,16 @@ impl PeerIo<'_> {
     }
 
     pub(super) fn send_stash(&self, batch: Vec<Vec<u8>>) -> bool {
-        self.shared_stash && (batch.is_empty() || self.queue(Job {
-            frames: vec![Frame::Stash(batch)],
-            completion: Completion::Ordinary,
-            flushed: false,
-        }))
+        self.shared_stash && (batch.is_empty() || self.queue(Job::new(vec![Frame::Stash(batch)], Completion::Ordinary, false)))
     }
 
     pub(super) fn send_mod_messages(&self, batch: Vec<Vec<u8>>) -> bool {
-        self.mod_protocol && (batch.is_empty() || self.queue(Job {
-            frames: vec![Frame::ModMessage(batch)],
-            completion: Completion::Ordinary,
-            flushed: false,
-        }))
+        self.mod_protocol && (batch.is_empty() || self.queue(Job::new(vec![Frame::ModMessage(batch)], Completion::Ordinary, false)))
     }
 
     pub(super) fn send_injected_packets(&self, batch: Vec<Vec<u8>>) -> bool {
         batch.is_empty()
-            || self.queue(Job {
-                frames: vec![Frame::InjectedPackets(batch)],
-                completion: Completion::Ordinary,
-                flushed: false,
-            })
+            || self.queue(Job::new(vec![Frame::InjectedPackets(batch)], Completion::Ordinary, false))
     }
 
     pub fn readiness_written(&self) -> bool {
@@ -583,22 +608,14 @@ impl PeerIo<'_> {
         };
         let mut frames: Vec<_> = groups.into_iter().map(Frame::QueuedGroup).collect();
         frames.extend(packets.into_iter().map(Frame::Packet));
-        self.try_queue(Job {
-            frames,
-            completion,
-            flushed: false,
-        })
+        self.try_queue(Job::new(frames, completion, false))
     }
 
     pub fn send_setup_pongs(&self, count: usize, deadline: Instant) -> bool {
         let Ok(groups) = pack_queued_messages(vec![pong(); count]) else {
             return false;
         };
-        self.queue(Job {
-            frames: groups.into_iter().map(Frame::QueuedGroup).collect(),
-            completion: Completion::SetupPongs(deadline),
-            flushed: false,
-        })
+        self.queue(Job::new(groups.into_iter().map(Frame::QueuedGroup).collect(), Completion::SetupPongs(deadline), false))
     }
 
     pub fn bootstrap(&self, load: ApplicationLoad, queue_active_pongs: bool) -> bool {
@@ -616,20 +633,12 @@ impl PeerIo<'_> {
         };
         let job = match load {
             ApplicationLoad::Ready(packets) => Job::packets(packets, completion),
-            ApplicationLoad::ReadyGrouped(packets) => Job {
-                frames: vec![Frame::Group(packets.into_boxed_slice())],
-                completion,
-                flushed: false,
-            },
+            ApplicationLoad::ReadyGrouped(packets) => Job::new(vec![Frame::Group(packets.into_boxed_slice())], completion, false),
             ApplicationLoad::ReadyQueued(packets) => {
                 let Ok(groups) = pack_queued_messages(packets) else {
                     return false;
                 };
-                Job {
-                    frames: groups.into_iter().map(Frame::QueuedGroup).collect(),
-                    completion,
-                    flushed: false,
-                }
+                Job::new(groups.into_iter().map(Frame::QueuedGroup).collect(), completion, false)
             }
             ApplicationLoad::Refused(_) => return false,
         };
@@ -674,11 +683,7 @@ impl PeerIo<'_> {
         while !packets.is_empty() {
             let rest = packets.split_off(packets.len().min(MAX_WRITE_FRAMES));
             let head = std::mem::replace(&mut packets, rest);
-            self.try_queue(Job {
-                frames: head.into_iter().map(Frame::Packet).collect(),
-                completion: Completion::Ordinary,
-                flushed: true,
-            })?;
+            self.try_queue(Job::new(head.into_iter().map(Frame::Packet).collect(), Completion::Ordinary, true))?;
         }
         Ok(())
     }
@@ -688,32 +693,11 @@ impl PeerIo<'_> {
         if !self.native_d2r {
             return self.send_direct(parts.into_iter().map(ServerMessage::SavePart).collect());
         }
-        self.try_queue(Job {
-            frames: vec![Frame::D2rSave(parts)],
-            completion: Completion::Ordinary,
-            flushed: true,
-        })
+        self.try_queue(Job::new(vec![Frame::D2rSave(parts)], Completion::Ordinary, true))
     }
 
-    fn queue_nodes(
-        &self,
-        mut nodes: Vec<Vec<u8>>,
-        completion: Completion,
-    ) -> Result<(), WriterQueueError> {
-        while nodes.len() > MAX_WRITE_FRAMES {
-            let rest = nodes.split_off(MAX_WRITE_FRAMES);
-            let head = std::mem::replace(&mut nodes, rest);
-            self.try_queue(Job {
-                frames: head.into_iter().map(Frame::QueuedGroup).collect(),
-                completion: Completion::Ordinary,
-                flushed: true,
-            })?;
-        }
-        self.try_queue(Job {
-            frames: nodes.into_iter().map(Frame::QueuedGroup).collect(),
-            completion,
-            flushed: true,
-        })
+    fn queue_nodes(&self, nodes: Vec<Vec<u8>>, completion: Completion) -> Result<(), WriterQueueError> {
+        node_jobs(nodes, completion).into_iter().try_for_each(|job| self.try_queue(job))
     }
 
     /// The save and control frames must fit one terminal job so a stop cannot interrupt
@@ -739,18 +723,16 @@ impl PeerIo<'_> {
         &self,
         frames: Vec<Frame>,
         after_readiness: bool,
+        drain_quic: bool,
         notifies: Vec<Sender<()>>,
     ) -> Option<Receiver<()>> {
         let (done, ack) = mpsc::channel();
-        self.queue(Job {
-            frames,
-            completion: Completion::Terminal {
+        self.queue(Job::new(frames, Completion::Terminal {
                 written: done,
                 after_readiness,
+                drain_quic,
                 notifies,
-            },
-            flushed: false,
-        })
+            }, false))
         .then_some(ack)
     }
 
@@ -773,6 +755,10 @@ impl PeerIo<'_> {
 
     pub fn save_drain_armed(&self) -> bool {
         self.state.drain_after_save.load(Ordering::Acquire)
+    }
+
+    pub fn quic_drain_armed(&self) -> bool {
+        self.is_quic && self.state.drain_quic.load(Ordering::Acquire)
     }
 
     pub fn close(&mut self) {
@@ -804,6 +790,157 @@ fn next_request(frame: &[u8], last_nonce: &mut u32) -> io::Result<Request> {
     }
     *last_nonce = request.nonce;
     Ok(request)
+}
+
+/// Writes one job's frames: `Ok(None)` ends the writer, `Ok(Some(false))` means a stop cut the job short.
+fn write_job(
+    connection: &mut Connection<impl io::Read + TimedWrite>,
+    frames: Vec<Frame>,
+    flushed: bool,
+    terminal: bool,
+    may_send: bool,
+    deadline: Instant,
+    state: &WriterState,
+    stop: &StopHandle,
+) -> Result<Option<bool>, PeerError> {
+    let mut completed = true;
+    // During play the owner counts refused flushes and closes on the third.
+    let mut give_up = || state.give_up_flush(stop, Instant::now());
+    for frame in frames {
+        if state.closed.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        if !may_send || (!terminal && stop.is_requested()) {
+            completed = false;
+            break;
+        }
+        let s2c_hooks = crate::mods::has_any_s2c_packet_hooks();
+        let written = match frame {
+            Frame::Packet(packet) if s2c_hooks && crate::mods::has_s2c_packet_hook(packet.opcode()) => {
+                let filtered = crate::mods::filter_s2c_packet_group(0, packet.encode());
+                if filtered.is_empty() {
+                    true
+                } else if flushed {
+                    let mut ok = true;
+                    for chunk in filtered.chunks(QUEUED_PACKET_BYTES) {
+                        if !connection.send_queued_group_when_accepted(chunk.to_vec(), &state.refused, &mut give_up)? {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    ok
+                } else {
+                    for chunk in filtered.chunks(QUEUED_PACKET_BYTES) {
+                        connection.send_queued_group(chunk.to_vec(), deadline)?;
+                    }
+                    true
+                }
+            }
+            Frame::Group(packets) if s2c_hooks => {
+                let raw: Vec<u8> = packets.iter().flat_map(ServerMessage::encode).collect();
+                let filtered = crate::mods::filter_s2c_packet_group(0, raw);
+                if filtered.is_empty() {
+                    true
+                } else if flushed {
+                    let mut ok = true;
+                    for chunk in filtered.chunks(QUEUED_PACKET_BYTES) {
+                        if !connection.send_queued_group_when_accepted(chunk.to_vec(), &state.refused, &mut give_up)? {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    ok
+                } else {
+                    for chunk in filtered.chunks(QUEUED_PACKET_BYTES) {
+                        connection.send_queued_group(chunk.to_vec(), deadline)?;
+                    }
+                    true
+                }
+            }
+            Frame::QueuedGroup(bytes) if s2c_hooks => {
+                let filtered = crate::mods::filter_s2c_packet_group(0, bytes);
+                if filtered.is_empty() {
+                    true
+                } else if flushed {
+                    let mut ok = true;
+                    for chunk in filtered.chunks(QUEUED_PACKET_BYTES) {
+                        if !connection.send_queued_group_when_accepted(chunk.to_vec(), &state.refused, &mut give_up)? {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    ok
+                } else {
+                    for chunk in filtered.chunks(QUEUED_PACKET_BYTES) {
+                        connection.send_queued_group(chunk.to_vec(), deadline)?;
+                    }
+                    true
+                }
+            }
+            Frame::Packet(packet) if flushed => {
+                connection.send_when_accepted(&packet, &state.refused, &mut give_up)?
+            }
+            Frame::Group(packets) if flushed => connection.send_group_when_accepted(
+                &packets,
+                &state.refused,
+                &mut give_up,
+            )?,
+            Frame::QueuedGroup(bytes) if flushed => connection
+                .send_queued_group_when_accepted(bytes, &state.refused, &mut give_up)?,
+            Frame::Packet(packet) => {
+                connection.send_before(&packet, deadline)?;
+                true
+            }
+            Frame::Group(packets) => {
+                connection.send_group_before(&packets, deadline)?;
+                true
+            }
+            Frame::QueuedGroup(bytes) => {
+                connection.send_queued_group(bytes, deadline)?;
+                true
+            }
+            Frame::Stash(batch) => {
+                for bytes in batch {
+                    if state.closed.load(Ordering::Relaxed) {
+                        return Ok(None);
+                    }
+                    connection.send_queued_group(bytes, deadline)?;
+                }
+                true
+            }
+            Frame::ModMessage(batch) | Frame::InjectedPackets(batch) => {
+                for bytes in batch {
+                    for chunk in bytes.chunks(QUEUED_PACKET_BYTES) {
+                        if state.closed.load(Ordering::Relaxed) {
+                            return Ok(None);
+                        }
+                        connection.send_queued_group(chunk.to_vec(), deadline)?;
+                    }
+                }
+                true
+            }
+            Frame::D2rSave(parts) => {
+                for part in parts {
+                    if state.closed.load(Ordering::Relaxed) {
+                        return Ok(None);
+                    }
+                    let packet = ServerMessage::SavePart(part);
+                    if flushed {
+                        if !connection.send_when_accepted(&packet, &state.refused, &mut give_up)? {
+                            return Ok(None);
+                        }
+                    } else {
+                        connection.send_before(&packet, deadline)?;
+                    }
+                }
+                true
+            }
+        };
+        if !written {
+            return Ok(None);
+        }
+    }
+    Ok(Some(completed))
 }
 
 fn run_io<const NONBLOCKING_READS: bool>(
@@ -904,144 +1041,15 @@ fn run_io<const NONBLOCKING_READS: bool>(
                         ..
                     }
                 );
-            let mut completed = true;
-            // During play the owner counts refused flushes and closes on the third.
-            let flushed = job.flushed;
-            let mut give_up = || state.give_up_flush(stop, Instant::now());
-            for frame in job.frames {
-                if state.closed.load(Ordering::Relaxed) {
-                    return Ok(());
-                }
-                if !may_send || (!terminal && stop.is_requested()) {
-                    completed = false;
-                    break;
-                }
-                let s2c_hooks = crate::mods::has_any_s2c_packet_hooks();
-                let written = match frame {
-                    Frame::Packet(packet) if s2c_hooks && crate::mods::has_s2c_packet_hook(packet.opcode()) => {
-                        let filtered = crate::mods::filter_s2c_packet_group(0, packet.encode());
-                        if filtered.is_empty() {
-                            true
-                        } else if flushed {
-                            let mut ok = true;
-                            for chunk in filtered.chunks(QUEUED_PACKET_BYTES) {
-                                if !connection.send_queued_group_when_accepted(chunk.to_vec(), &state.refused, &mut give_up)? {
-                                    ok = false;
-                                    break;
-                                }
-                            }
-                            ok
-                        } else {
-                            for chunk in filtered.chunks(QUEUED_PACKET_BYTES) {
-                                connection.send_queued_group(chunk.to_vec(), deadline)?;
-                            }
-                            true
-                        }
-                    }
-                    Frame::Group(packets) if s2c_hooks => {
-                        let raw: Vec<u8> = packets.iter().flat_map(ServerMessage::encode).collect();
-                        let filtered = crate::mods::filter_s2c_packet_group(0, raw);
-                        if filtered.is_empty() {
-                            true
-                        } else if flushed {
-                            let mut ok = true;
-                            for chunk in filtered.chunks(QUEUED_PACKET_BYTES) {
-                                if !connection.send_queued_group_when_accepted(chunk.to_vec(), &state.refused, &mut give_up)? {
-                                    ok = false;
-                                    break;
-                                }
-                            }
-                            ok
-                        } else {
-                            for chunk in filtered.chunks(QUEUED_PACKET_BYTES) {
-                                connection.send_queued_group(chunk.to_vec(), deadline)?;
-                            }
-                            true
-                        }
-                    }
-                    Frame::QueuedGroup(bytes) if s2c_hooks => {
-                        let filtered = crate::mods::filter_s2c_packet_group(0, bytes);
-                        if filtered.is_empty() {
-                            true
-                        } else if flushed {
-                            let mut ok = true;
-                            for chunk in filtered.chunks(QUEUED_PACKET_BYTES) {
-                                if !connection.send_queued_group_when_accepted(chunk.to_vec(), &state.refused, &mut give_up)? {
-                                    ok = false;
-                                    break;
-                                }
-                            }
-                            ok
-                        } else {
-                            for chunk in filtered.chunks(QUEUED_PACKET_BYTES) {
-                                connection.send_queued_group(chunk.to_vec(), deadline)?;
-                            }
-                            true
-                        }
-                    }
-                    Frame::Packet(packet) if flushed => {
-                        connection.send_when_accepted(&packet, &state.refused, &mut give_up)?
-                    }
-                    Frame::Group(packets) if flushed => connection.send_group_when_accepted(
-                        &packets,
-                        &state.refused,
-                        &mut give_up,
-                    )?,
-                    Frame::QueuedGroup(bytes) if flushed => connection
-                        .send_queued_group_when_accepted(bytes, &state.refused, &mut give_up)?,
-                    Frame::Packet(packet) => {
-                        connection.send_before(&packet, deadline)?;
-                        true
-                    }
-                    Frame::Group(packets) => {
-                        connection.send_group_before(&packets, deadline)?;
-                        true
-                    }
-                    Frame::QueuedGroup(bytes) => {
-                        connection.send_queued_group(bytes, deadline)?;
-                        true
-                    }
-                    Frame::Stash(batch) => {
-                        for bytes in batch {
-                            if state.closed.load(Ordering::Relaxed) {
-                                return Ok(());
-                            }
-                            connection.send_queued_group(bytes, deadline)?;
-                        }
-                        true
-                    }
-                    Frame::ModMessage(batch) | Frame::InjectedPackets(batch) => {
-                        for bytes in batch {
-                            for chunk in bytes.chunks(QUEUED_PACKET_BYTES) {
-                                if state.closed.load(Ordering::Relaxed) {
-                                    return Ok(());
-                                }
-                                connection.send_queued_group(chunk.to_vec(), deadline)?;
-                            }
-                        }
-                        true
-                    }
-                    Frame::D2rSave(parts) => {
-                        for part in parts {
-                            if state.closed.load(Ordering::Relaxed) {
-                                return Ok(());
-                            }
-                            let packet = ServerMessage::SavePart(part);
-                            if flushed {
-                                if !connection.send_when_accepted(&packet, &state.refused, &mut give_up)? {
-                                    return Ok(());
-                                }
-                            } else {
-                                connection.send_before(&packet, deadline)?;
-                            }
-                        }
-                        true
-                    }
-                };
-                if !written {
-                    return Ok(());
-                }
-            }
+            // Only ordinary tick output is corked; readiness, bootstrap, setup pongs and terminal output go out at once.
+            let Some(completed) = (if job.cork {
+                write_job(&mut Corked::new(connection), job.frames, job.flushed, terminal, may_send, deadline, state, stop)
+            } else {
+                write_job(connection, job.frames, job.flushed, terminal, may_send, deadline, state, stop)
+            })?
+            else {
+                return Ok(());
+            };
             state.backlog.fetch_sub(flushed_bytes, Ordering::Relaxed);
             let acknowledge = |notifies: Vec<Sender<()>>| {
                 if completed {
@@ -1090,8 +1098,11 @@ fn run_io<const NONBLOCKING_READS: bool>(
                     acknowledge(notifies);
                 }
                 Completion::Bootstrap { .. } | Completion::Flushed { .. } => {}
-                Completion::Terminal { written, notifies, .. } => {
+                Completion::Terminal { written, drain_quic, notifies, .. } => {
                     read_done = true;
+                    if completed && drain_quic {
+                        state.drain_quic.store(true, Ordering::Release);
+                    }
                     acknowledge(notifies);
                     let _ = written.send(());
                 }
@@ -1466,7 +1477,7 @@ mod tests {
             let _client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
             let (socket, _) = listener.accept().unwrap();
             let write_side = socket.try_clone().unwrap();
-            let connection = greet_connection(socket, compression, None).unwrap();
+            let connection = greet_connection(PeerStream::from(socket), compression, None).unwrap();
             write_side.shutdown(Shutdown::Write).unwrap();
             let stop = StopHandle::default();
             let catalogue = Catalogue::default();
@@ -1577,29 +1588,22 @@ mod tests {
             let (batch, batch_ack) = mpsc::channel();
             assert!(state.enqueue(
                 &writer,
-                Job {
-                    frames: vec![Frame::Packet(ordinary)],
-                    completion: Completion::OrdinaryWritten {
+                Job::new(vec![Frame::Packet(ordinary)], Completion::OrdinaryWritten {
                         notify,
                         load_complete: false,
                         observation_written: Some(observation_written),
-                    },
-                    flushed: false,
-                },
+                    }, false),
             ));
             assert!(state.enqueue(
                 &writer,
-                Job {
-                    frames: vec![Frame::Packet(ServerMessage::GameExitSuccessful(
+                Job::new(vec![Frame::Packet(ServerMessage::GameExitSuccessful(
                         s2c::GameExitSuccessful {},
-                    ))],
-                    completion: Completion::Terminal {
+                    ))], Completion::Terminal {
                         written,
                         after_readiness: false,
+                        drain_quic: false,
                         notifies: vec![batch],
-                    },
-                    flushed: false,
-                },
+                    }, false),
             ));
             assert_eq!(ordinary_ack.try_recv(), Err(TryRecvError::Empty));
             assert_eq!(observation_ack.try_recv(), Err(TryRecvError::Empty));
@@ -1651,6 +1655,219 @@ mod tests {
             assert_eq!(batch_ack.try_recv(), Err(TryRecvError::Disconnected));
             drop(writer);
         }
+    }
+
+    #[test]
+    fn only_ordinary_tick_jobs_are_corked() {
+        use std::cell::{Cell, RefCell};
+
+        /// Records the cork depth at every write, and fails when the writer ends corked.
+        struct DepthWriter<'a> {
+            depth: &'a Cell<i32>,
+            writes: &'a RefCell<Vec<i32>>,
+            flushes: &'a RefCell<Vec<i32>>,
+        }
+
+        impl Read for DepthWriter<'_> {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                panic!("unexpected read during writer probe");
+            }
+        }
+
+        impl Write for DepthWriter<'_> {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.writes.borrow_mut().push(self.depth.get());
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                self.flushes.borrow_mut().push(self.depth.get());
+                Ok(())
+            }
+        }
+
+        impl TimedWrite for DepthWriter<'_> {
+            fn set_write_timeout(&mut self, _: Duration) -> io::Result<()> {
+                Ok(())
+            }
+
+            fn cork(&self) {
+                self.depth.set(self.depth.get() + 1);
+            }
+
+            fn uncork(&self) {
+                self.depth.set(self.depth.get() - 1);
+            }
+
+            fn is_corked(&self) -> bool {
+                self.depth.get() > 0
+            }
+        }
+
+        let packet = || Frame::Packet(ServerMessage::RoomAdd(s2c::RoomAdd { x: 1, y: 2, area: 2 }));
+        let (ordinary_done, _ordinary_ack) = mpsc::channel();
+        let (flush_done, _flush_ack) = mpsc::channel();
+        let (terminal_done, _terminal_ack) = mpsc::channel();
+        let jobs = [
+            (Completion::Readiness, false, 0),
+            (Completion::SetupPongs(Instant::now() + Duration::from_secs(60)), false, 0),
+            (
+                Completion::Bootstrap {
+                    queue_active_pongs: false,
+                    load_complete: false,
+                    notifies: Vec::new(),
+                },
+                false,
+                0,
+            ),
+            (Completion::Ordinary, false, 1),
+            (
+                Completion::OrdinaryWritten {
+                    notify: ordinary_done,
+                    load_complete: false,
+                    observation_written: None,
+                },
+                false,
+                1,
+            ),
+            (
+                Completion::Flushed { notifies: vec![flush_done], load_complete: false },
+                true,
+                1,
+            ),
+            (
+                Completion::Terminal {
+                    written: terminal_done,
+                    after_readiness: false,
+                    drain_quic: true,
+                    notifies: Vec::new(),
+                },
+                false,
+                0,
+            ),
+        ];
+
+        let depth = Cell::new(0);
+        let writes = RefCell::new(Vec::new());
+        let flushes = RefCell::new(Vec::new());
+        let mut connection = Connection::greet(
+            DepthWriter { depth: &depth, writes: &writes, flushes: &flushes },
+            Compression::Raw,
+        )
+        .unwrap();
+        writes.borrow_mut().clear();
+        flushes.borrow_mut().clear();
+        let state = WriterState::default();
+        let (writer, queue) = mpsc::channel();
+        let (input, _inputs) = mpsc::sync_channel(FRAME_INPUTS);
+        let mut expected = Vec::new();
+        for (completion, flushed, corked) in jobs {
+            expected.push(corked);
+            assert!(state.enqueue(&writer, Job::new(vec![packet()], completion, flushed)));
+        }
+        drop(writer);
+        run_io::<{ cfg!(windows) }>(
+            &mut connection,
+            queue,
+            input,
+            &StopHandle::default(),
+            &state,
+            &|| 0,
+            &Catalogue::default(),
+            Instant::now() + ADMISSION_TIMEOUT,
+        )
+        .unwrap();
+        assert_eq!(*writes.borrow(), expected);
+        assert_eq!(*flushes.borrow(), [0, 0, 0, 0], "only uncorked jobs flush per frame");
+        assert_eq!(depth.get(), 0);
+    }
+
+    #[test]
+    fn split_node_jobs_share_the_final_jobs_corking() {
+        let nodes = || vec![vec![0x55]; MAX_WRITE_FRAMES * 2 + 1];
+        let bootstrap = || Completion::Bootstrap {
+            queue_active_pongs: false,
+            load_complete: false,
+            notifies: Vec::new(),
+        };
+        let (flush_done, _flush_ack) = mpsc::channel();
+        let flushed = Completion::Flushed { notifies: vec![flush_done], load_complete: false };
+
+        let single = node_jobs(vec![vec![0x55]], bootstrap());
+        assert_eq!(single.iter().map(|job| job.cork).collect::<Vec<_>>(), [false]);
+        let split = node_jobs(nodes(), bootstrap());
+        assert_eq!(split.iter().map(|job| job.cork).collect::<Vec<_>>(), [false; 3]);
+        assert!(split.iter().all(|job| job.flushed));
+        assert!(matches!(split[2].completion, Completion::Bootstrap { .. }));
+        assert!(split[..2].iter().all(|job| matches!(job.completion, Completion::Ordinary)));
+        let split = node_jobs(nodes(), flushed);
+        assert_eq!(split.iter().map(|job| job.cork).collect::<Vec<_>>(), [true; 3]);
+    }
+
+    #[test]
+    fn a_failed_corked_write_still_uncorks() {
+        use std::cell::Cell;
+
+        struct FailingWriter<'a>(&'a Cell<i32>);
+
+        impl Read for FailingWriter<'_> {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                panic!("unexpected read during writer probe");
+            }
+        }
+
+        impl Write for FailingWriter<'_> {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                if self.0.get() == 0 {
+                    return Ok(bytes.len());
+                }
+                assert_eq!(self.0.get(), 1);
+                Err(io::Error::new(io::ErrorKind::BrokenPipe, "scripted write failure"))
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        impl TimedWrite for FailingWriter<'_> {
+            fn set_write_timeout(&mut self, _: Duration) -> io::Result<()> {
+                Ok(())
+            }
+
+            fn cork(&self) {
+                self.0.set(self.0.get() + 1);
+            }
+
+            fn uncork(&self) {
+                self.0.set(self.0.get() - 1);
+            }
+        }
+
+        let depth = Cell::new(0);
+        let mut connection = Connection::greet(FailingWriter(&depth), Compression::Raw).unwrap();
+        let state = WriterState::default();
+        let (writer, queue) = mpsc::channel();
+        let (input, _inputs) = mpsc::sync_channel(FRAME_INPUTS);
+        assert!(state.enqueue(
+            &writer,
+            Job::new(vec![Frame::Packet(ServerMessage::RoomAdd(s2c::RoomAdd { x: 1, y: 2, area: 2 }))], Completion::Ordinary, false),
+        ));
+        let error = run_io::<{ cfg!(windows) }>(
+            &mut connection,
+            queue,
+            input,
+            &StopHandle::default(),
+            &state,
+            &|| 0,
+            &Catalogue::default(),
+            Instant::now() + ADMISSION_TIMEOUT,
+        )
+        .unwrap_err();
+        let PeerError::Write(error) = error else { panic!("expected a write error") };
+        assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+        assert_eq!(depth.get(), 0);
+        drop(writer);
     }
 
     #[test]
@@ -1713,7 +1930,7 @@ mod tests {
                 }
                 Some(DuplicateLogon::Fragmented) => input.extend_from_slice(logon_prefix),
             }
-            let connection = greet_connection(socket, compression, None)
+            let connection = greet_connection(PeerStream::from(socket), compression, None)
                 .unwrap()
                 .with_buffered_input(input);
             let ticket = JoinTicket::new(0, 1, "TestReadiness")
@@ -1872,7 +2089,7 @@ mod tests {
             let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
             client.shutdown(Shutdown::Write).unwrap();
             let (socket, _) = listener.accept().unwrap();
-            let mut connection = greet_connection(socket, Compression::Raw, None)
+            let mut connection = greet_connection(PeerStream::from(socket), Compression::Raw, None)
                 .unwrap().with_buffered_input(bytes);
             connection.shared_stash = true;
             let catalogue = Catalogue {
@@ -1904,7 +2121,7 @@ mod tests {
         client.set_read_timeout(Some(timeout)).unwrap();
         let (socket, _) = listener.accept().unwrap();
         socket.set_read_timeout(Some(SOCKET_POLL)).unwrap();
-        let mut connection = greet_connection(socket, Compression::Raw, None).unwrap()
+        let mut connection = greet_connection(PeerStream::from(socket), Compression::Raw, None).unwrap()
             .with_buffered_input(ClientMessage::JoinAct(c2s::JoinAct {}).encode());
         connection.shared_stash = true;
         let ready = JoinTicket::new(0, 1, "Shared").unwrap().readiness(s2c::GameFlags::default());
@@ -1950,7 +2167,7 @@ mod tests {
         client.set_read_timeout(Some(TIMEOUT)).unwrap();
         let (socket, _) = listener.accept().unwrap();
         let join_act = ClientMessage::JoinAct(c2s::JoinAct {}).encode();
-        let connection = greet_connection(socket, Compression::Raw, None)
+        let connection = greet_connection(PeerStream::from(socket), Compression::Raw, None)
             .unwrap()
             .with_buffered_input(join_act.repeat(2));
         let ticket = JoinTicket::new(0, 1, "TestReadiness").unwrap();
@@ -2016,11 +2233,7 @@ mod tests {
     fn egress_flushes_bypass_the_job_cap_and_count_as_backlog() {
         let state = WriterState::default();
         let (writer, writes) = mpsc::channel();
-        let ordinary = || Job {
-            frames: Vec::new(),
-            completion: Completion::Ordinary,
-            flushed: false,
-        };
+        let ordinary = || Job::new(Vec::new(), Completion::Ordinary, false);
         for _ in 0..WRITER_JOBS {
             assert!(state.enqueue(&writer, ordinary()));
         }
@@ -2029,11 +2242,7 @@ mod tests {
         for _ in 0..3 * WRITER_JOBS {
             assert!(state.enqueue(
                 &writer,
-                Job {
-                    frames: vec![Frame::QueuedGroup(vec![0; 300]), Frame::QueuedGroup(vec![0; 212])],
-                    completion: Completion::Ordinary,
-                    flushed: true,
-                },
+                Job::new(vec![Frame::QueuedGroup(vec![0; 300]), Frame::QueuedGroup(vec![0; 212])], Completion::Ordinary, true),
             ));
         }
         assert_eq!(state.queued.load(Ordering::Relaxed), WRITER_JOBS);
@@ -2042,11 +2251,7 @@ mod tests {
         assert_eq!(
             state.try_enqueue(
                 &writer,
-                Job {
-                    frames: vec![Frame::QueuedGroup(vec![0; 9])],
-                    completion: Completion::Ordinary,
-                    flushed: true,
-                },
+                Job::new(vec![Frame::QueuedGroup(vec![0; 9])], Completion::Ordinary, true),
             ),
             Err(WriterQueueError::Disconnected)
         );

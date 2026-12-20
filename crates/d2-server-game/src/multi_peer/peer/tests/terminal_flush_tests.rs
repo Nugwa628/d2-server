@@ -58,14 +58,10 @@ fn enqueue_flush(state: &WriterState, writer: &Sender<Job>) -> Receiver<()> {
     let (notify, receipt) = mpsc::channel();
     assert!(state.enqueue(
         writer,
-        Job {
-            frames: vec![Frame::QueuedGroup(vec![0x07, 1, 2, 3, 4, 5])],
-            completion: Completion::Flushed {
+        Job::new(vec![Frame::QueuedGroup(vec![0x07, 1, 2, 3, 4, 5])], Completion::Flushed {
                 notifies: vec![notify],
                 load_complete: false,
-            },
-            flushed: true,
-        },
+            }, true),
     ));
     receipt
 }
@@ -76,6 +72,7 @@ fn terminal(written: Sender<()>) -> Job {
         Completion::Terminal {
             written,
             after_readiness: false,
+            drain_quic: true,
             notifies: Vec::new(),
         },
     )
@@ -206,4 +203,92 @@ fn terminal_does_not_extend_a_stop_and_close_aborts_immediately() {
     );
     state.closed.store(true, Ordering::Relaxed);
     assert!(state.give_up_flush(&stop, until).unwrap());
+}
+
+#[cfg(feature = "quic")]
+#[test]
+fn quic_terminal_disconnect_and_leave_drain_without_drain_after_save() {
+    use d2_transport::{
+        ServerTrust,
+        quic::{ALPN_GS, ClientEndpointConfig, Identity, QuicEndpoint, ServerEndpointConfig},
+    };
+    use std::io::{Read, Write};
+
+    let identity = Identity::generate_self_signed(&["node.test".to_owned()]).unwrap();
+    let config = ServerEndpointConfig::new(
+        "127.0.0.1:0".parse().unwrap(),
+        identity.clone(),
+        vec![ALPN_GS.to_vec()],
+    );
+    let (server, listener) = QuicEndpoint::server(config).unwrap();
+    let client_ep = QuicEndpoint::client(ClientEndpointConfig {
+        bind_addr: Some("127.0.0.1:0".parse().unwrap()),
+        ..Default::default()
+    })
+    .unwrap();
+    let trust = ServerTrust::Pinned { fingerprint: identity.fingerprint() };
+
+    for label in ["command disconnect", "watchdog disconnect", "non-stash leave"] {
+        let conn = client_ep.connect(server.local_addr().unwrap(), ALPN_GS, &trust, None).unwrap();
+        let mut client_stream = conn.open_bi().unwrap();
+        client_stream.write_all(b"hi").unwrap();
+        let (mut server_stream, _) = listener.accept().unwrap();
+        let mut hello = [0; 2];
+        server_stream.read_exact(&mut hello).unwrap();
+
+        let mut connection = Connection::greet(server_stream, Compression::Raw).unwrap();
+        connection.restore_session_timeouts(SOCKET_POLL).unwrap();
+        let stop = StopHandle::default();
+        let clock = || 0;
+        let catalogue = Catalogue::default();
+        let mut frames = vec![Frame::Packet(ServerMessage::Motion(ServerMotion::Terminated))];
+        if label == "non-stash leave" {
+            frames.push(Frame::Packet(ServerMessage::GameExitSuccessful(
+                s2c::GameExitSuccessful {},
+            )));
+        }
+        let expected_payload: Vec<u8> = frames
+            .iter()
+            .flat_map(|f| match f {
+                Frame::Packet(p) => p.encode(),
+                _ => Vec::new(),
+            })
+            .collect();
+
+        let received = thread::scope(|scope| {
+            let mut io = spawn(
+                scope,
+                connection,
+                &stop,
+                None,
+                &clock,
+                &catalogue,
+                Instant::now() + ADMISSION_TIMEOUT,
+            )
+            .unwrap();
+            assert!(!io.save_drain_armed(), "{label}: drain_after_save must remain unset");
+            let ack = io.terminal(frames, false, true, Vec::new()).unwrap();
+            ack.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert!(io.quic_drain_armed(), "{label}: QUIC terminal drain must arm");
+            io.close();
+
+            let reader = thread::spawn(move || {
+                client_stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let mut wire = Vec::new();
+                client_stream.read_to_end(&mut wire).unwrap();
+                let _ = client_stream.shutdown(std::net::Shutdown::Write);
+                wire
+            });
+            let exit = io.handler.join().unwrap();
+            assert!(exit.live, "{label}: writer must exit cleanly");
+            drop(exit);
+            reader.join().unwrap()
+        });
+        assert_eq!(&received[..2], &[0xaf, 0x00], "{label}: greeting missing");
+        assert!(
+            received[2..].windows(expected_payload.len()).any(|w| w == expected_payload.as_slice()),
+            "{label}: terminal payload missing from drained QUIC stream: {received:?}"
+        );
+        drop(conn);
+    }
 }

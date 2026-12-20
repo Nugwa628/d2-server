@@ -20,7 +20,7 @@ use crate::{
     tick::{FrameEvents, NormalDispatchGate, TickGate},
     transport::{
         Compression, Connection, MAX_WRITE_FRAMES, QUEUED_PACKET_BYTES, Receive,
-        SOCKET_WRITE_TIMEOUT, pack_queued_messages,
+        SOCKET_WRITE_TIMEOUT, SessionSocket, pack_queued_messages,
     },
 };
 
@@ -32,6 +32,14 @@ use egress_frames::EgressFrames;
 
 pub(crate) const SOCKET_POLL: Duration = Duration::from_millis(4);
 pub(crate) const ADMISSION_TIMEOUT: Duration = Duration::from_secs(5);
+/// Admission budget of a QUIC realm connection: a cold WAN join takes about six round trips plus a Retry.
+pub const QUIC_ADMISSION_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// The admission budget for a connection: single player and LAN TCP keep [`ADMISSION_TIMEOUT`].
+pub(crate) const fn admission_timeout(quic: bool) -> Duration {
+    if quic { QUIC_ADMISSION_TIMEOUT } else { ADMISSION_TIMEOUT }
+}
+
 const MAX_REALM_PRE_LOGON_PEERS: usize = 4;
 const MAX_COMMANDS_PER_FRAME: usize = 128;
 pub(crate) const MAX_REPLIES_PER_PEER: usize = 128;
@@ -851,15 +859,15 @@ fn run_connection_with_clock(
     )
 }
 
-pub(crate) fn greet_connection(
-    socket: TcpStream,
+pub(crate) fn greet_connection<S: SessionSocket>(
+    socket: S,
     compression: Compression,
     deadline: Option<Instant>,
-) -> Result<Connection<TcpStream>, SessionEnd> {
+) -> Result<Connection<S>, SessionEnd> {
     let configure = || {
         socket.set_nodelay(true)?;
         socket.set_read_timeout(Some(crate::tick::scaled_poll_sleep(SOCKET_POLL, crate::tick::time_scale())))?;
-        socket.set_write_timeout(Some(SOCKET_WRITE_TIMEOUT))?;
+        socket.set_session_write_timeout(Some(SOCKET_WRITE_TIMEOUT))?;
         match deadline {
             Some(deadline) => Connection::greet_before(socket, compression, deadline),
             None => Connection::greet(socket, compression),

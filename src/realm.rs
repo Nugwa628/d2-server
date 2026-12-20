@@ -1,8 +1,9 @@
 use std::{
     collections::BTreeMap,
     io,
-    net::{SocketAddr, SocketAddrV4, TcpListener},
-    num::{NonZeroU16, NonZeroU32},
+    net::{IpAddr, SocketAddr, SocketAddrV4, TcpListener},
+    num::{NonZeroU16, NonZeroU32, NonZeroUsize},
+    path::PathBuf,
     sync::{
         Arc, Mutex, MutexGuard, TryLockError,
         atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering},
@@ -29,6 +30,7 @@ use crate::{
 };
 use d2_gs::{d2gs_messages::{ClientMessage, ServerMessage, c2s::JoinGame, s2c}};
 use d2_realm::control::GsRecord;
+use d2_transport::{PeerListener, TransportPolicy};
 
 use crate::{
     admission::{Admission, RealmSaveImage, Tables},
@@ -83,7 +85,7 @@ pub struct Config {
     pub runtime_profile: RuntimeProfile,
     pub store_addr: SocketAddr,
     pub listen: SocketAddr,
-    pub advertised: Option<SocketAddrV4>,
+    pub transport: Transport,
     pub gsid: u32,
     pub game_id: u16,
     pub game_count: NonZeroU16,
@@ -102,6 +104,51 @@ pub struct Config {
     pub game_seed: Option<u32>,
     /// Sales per realm walk. Absent keeps the realm's vendor trigger disabled.
     pub soj_threshold: Option<NonZeroU32>,
+}
+
+impl Config {
+    /// Phase 1 of `--quic-only` talks to the realm store only over loopback.
+    pub fn check_quic_store(&self) -> io::Result<()> {
+        if matches!(self.transport, Transport::QuicOnly(_)) && !self.store_addr.ip().to_canonical().is_loopback() {
+            return Err(invalid_input("--quic-only requires a loopback --store address"));
+        }
+        Ok(())
+    }
+}
+
+/// How `serve-realm` accepts players.
+pub enum Transport {
+    /// The classic TCP game listener; `advertised` is the IPv4 endpoint the realm hands out.
+    Tcp { advertised: Option<SocketAddrV4> },
+    /// QUIC only: no TCP game listener is ever bound.
+    QuicOnly(QuicConfig),
+}
+
+impl Transport {
+    pub fn policy(&self) -> TransportPolicy {
+        match self {
+            Self::Tcp { .. } => TransportPolicy::Tcp,
+            Self::QuicOnly(_) => TransportPolicy::QuicOnly,
+        }
+    }
+}
+
+pub struct QuicConfig {
+    /// `<base>.crt` and `<base>.key`, created on first use: the node keeps one fingerprint across restarts.
+    pub identity: PathBuf,
+    pub threads: Option<NonZeroUsize>,
+    #[cfg(feature = "quic")]
+    pub congestion: d2_transport::quic::CongestionControl,
+    /// The operator's allow-list of dial addresses (at most four); empty publishes the bound address.
+    pub advertise: Vec<Advertise>,
+}
+
+/// One `--advertise` value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Advertise {
+    Endpoint(SocketAddr),
+    /// A host that takes the bound port.
+    Host(IpAddr),
 }
 
 struct Vouch<A> {
@@ -360,6 +407,7 @@ struct RealmApplication<'a> {
     game_id: u16,
     game_edition: u8,
     catalogue: Option<Arc<Catalogue>>,
+    account_caps: Arc<crate::realm_proof::AccountCaps>,
     attached: [Option<AttachedCharacter>; MAX_REALM_SEATS],
     /// Player units and their corpses draw GUIDs from the same counter.
     next_unit_id: Arc<AtomicU32>,
@@ -679,6 +727,7 @@ struct AttachedCharacter {
     /// The account of the realm join, which the live-world client carries into the 0x5A join
     /// and departure events.
     account: String,
+    _account_slot: Option<crate::realm_proof::AccountSlot>,
 }
 
 struct Game {
@@ -695,6 +744,8 @@ struct Control {
     shared_stash: bool,
     gsid: u32,
     heartbeat: GsRecord,
+    /// The encoded `GsEndpoint` written beside every heartbeat of a QUIC host.
+    endpoint: Option<Vec<u8>>,
     event_sequence: u32,
     write_saves: bool,
     catalogue: Option<Arc<Catalogue>>,
@@ -735,6 +786,15 @@ pub fn serve_with_options(
     shared_stash: bool,
     realm_proof: Option<Arc<crate::realm_proof::RealmProofGate>>,
 ) -> io::Result<()> {
+    if matches!(config.transport, Transport::QuicOnly(_)) {
+        if !cfg!(feature = "quic") {
+            return Err(quic_unavailable());
+        }
+        if !config.live_world {
+            return Err(invalid_input("--quic-only requires the live world"));
+        }
+        config.check_quic_store()?;
+    }
     let runtime_profile = config.runtime_profile;
     let data_root = config.data_root.with_data_profile(runtime_profile.data_profile)?;
     if shared_stash && (!data_root.is_native_d2r() || !config.live_world || !config.write_saves) {
@@ -794,28 +854,17 @@ pub fn serve_with_options(
     };
     drop(archives);
 
-    let listener = TcpListener::bind(config.listen)?;
-    let listen = listener.local_addr()?;
-    let advertised = match (config.advertised, listen) {
-        (Some(address), _) | (None, SocketAddr::V4(address)) => address,
-        (None, SocketAddr::V6(_)) => {
-            return Err(invalid_input("realm mode needs an IPv4 advertised address"));
-        }
-    };
-    if advertised.ip().is_unspecified() || advertised.port() == 0 {
-        return Err(invalid_input(
-            "realm advertised address must identify an IPv4 endpoint",
-        ));
-    }
+    let Bound { listener, heartbeat_addr, endpoint, quic } = Bound::bind(config.listen, &config.transport)?;
     let heartbeat = GsRecord {
-        ip: advertised.ip().octets(),
-        game_port: advertised.port(),
+        ip: heartbeat_addr.ip().octets(),
+        game_port: heartbeat_addr.port(),
         maxgame: config.game_slots as u32,
         live: 0,
         full: 0,
         labels: config.labels.into_bytes(),
     };
     let mut control = Control {
+        endpoint,
         shared_stash,
         store: if data_root.is_native_d2r() {
             Store::new_native(config.store_addr)
@@ -853,13 +902,14 @@ pub fn serve_with_options(
 
     // Even a single participating game needs the pool's relay for sales from other hosts.
     if config.live_world
-        && (profile.is_some()
+        && (listener.is_quic()
+            || profile.is_some()
             || realm_proof.is_some()
             || config.game_slots > 1
             || config.seats == 1
             || config.soj_threshold.is_some())
     {
-        return live_pool::serve(
+        let served = live_pool::serve(
             listener,
             profile,
             realm_proof,
@@ -872,6 +922,8 @@ pub fn serve_with_options(
             config.game_id..=last_id,
             config.soj_threshold,
         );
+        quic.close();
+        return served;
     }
     if config.game_slots == MAX_GAME_SLOTS {
         return pool::serve(
@@ -885,6 +937,9 @@ pub fn serve_with_options(
         );
     }
 
+    let listener = listener
+        .as_tcp()
+        .ok_or_else(|| invalid_input("the QUIC realm host needs the live world"))?;
     for game_id in config.game_id..=last_id {
         let mut game = HostedGame::new(game_id, 0);
         let first_game = game_id == config.game_id;
@@ -897,7 +952,7 @@ pub fn serve_with_options(
             control.heartbeat.full = 0;
         }
         if !serve_game(
-            &listener,
+            listener,
             config.compression,
             &mut control,
             &mut game,
@@ -911,6 +966,194 @@ pub fn serve_with_options(
         }
     }
     Ok(())
+}
+
+#[cfg(feature = "quic")]
+use {
+    d2_realm::control::{GS_ENDPOINT_MAX_CANDIDATES, GsEndpoint, encode_gs_endpoint},
+    d2_transport::udp::{canonical_addr, validate_endpoint_ip},
+    std::{
+        io::Write,
+        net::Ipv4Addr,
+        path::Path,
+    },
+};
+
+/// The game listener and what the realm registers for it.
+struct Bound {
+    listener: PeerListener,
+    /// The IPv4 endpoint of the realmd-compatible heartbeat.
+    heartbeat_addr: SocketAddrV4,
+    /// The encoded `GsEndpoint`; only a QUIC host has one.
+    endpoint: Option<Vec<u8>>,
+    quic: QuicHandle,
+}
+
+#[derive(Default)]
+struct QuicHandle {
+    #[cfg(feature = "quic")]
+    endpoint: Option<Arc<d2_transport::quic::QuicEndpoint>>,
+}
+
+impl QuicHandle {
+    /// Closes the connections of a QUIC host with a protocol close instead of a silent timeout.
+    fn close(&self) {
+        #[cfg(feature = "quic")]
+        if let Some(endpoint) = &self.endpoint {
+            endpoint.close();
+        }
+    }
+}
+
+impl Bound {
+    fn bind(listen: SocketAddr, transport: &Transport) -> io::Result<Self> {
+        match transport {
+            Transport::Tcp { advertised } => Self::bind_tcp(listen, *advertised),
+            Transport::QuicOnly(quic) => Self::bind_quic(listen, quic),
+        }
+    }
+
+    fn bind_tcp(listen: SocketAddr, advertised: Option<SocketAddrV4>) -> io::Result<Self> {
+        let listener = TcpListener::bind(listen)?;
+        let listen = listener.local_addr()?;
+        let advertised = match (advertised, listen) {
+            (Some(address), _) | (None, SocketAddr::V4(address)) => address,
+            (None, SocketAddr::V6(_)) => {
+                return Err(invalid_input("realm mode needs an IPv4 advertised address"));
+            }
+        };
+        if advertised.ip().is_unspecified() || advertised.port() == 0 {
+            return Err(invalid_input(
+                "realm advertised address must identify an IPv4 endpoint",
+            ));
+        }
+        Ok(Self {
+            listener: listener.into(),
+            heartbeat_addr: advertised,
+            endpoint: None,
+            quic: QuicHandle::default(),
+        })
+    }
+
+    #[cfg(not(feature = "quic"))]
+    fn bind_quic(_: SocketAddr, _: &QuicConfig) -> io::Result<Self> {
+        Err(quic_unavailable())
+    }
+
+    /// Binds the dual-stack UDP listener of `d2-gs/1` and `d2-ping/1` and prints its address and node fingerprint.
+    #[cfg(feature = "quic")]
+    fn bind_quic(listen: SocketAddr, quic: &QuicConfig) -> io::Result<Self> {
+        use d2_transport::quic::QuicEndpoint;
+
+        let identity = quic_identity(&quic.identity)?;
+        let fingerprint = identity.fingerprint();
+        let (endpoint, listener) = QuicEndpoint::server(quic_server_config(listen, identity, quic))?;
+        let bound = listener.local_addr()?;
+        let candidates = endpoint_candidates(&quic.advertise, bound)?;
+        let record = encode_gs_endpoint(&GsEndpoint {
+            player_hosted: false,
+            candidates: candidates.clone(),
+            node_cert_sha256: fingerprint,
+        })?;
+        let mut stdout = io::stdout().lock();
+        writeln!(
+            stdout,
+            "realm quic listening {bound} {}",
+            d2_transport::format_fingerprint_hex(&fingerprint)
+        )?;
+        stdout.flush()?;
+        Ok(Self {
+            listener: listener.into(),
+            heartbeat_addr: legacy_heartbeat_addr(&candidates, bound.port()),
+            endpoint: Some(record),
+            quic: QuicHandle { endpoint: Some(endpoint) },
+        })
+    }
+}
+
+fn quic_unavailable() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::Unsupported,
+        "--quic-only needs a build with the quic feature",
+    )
+}
+
+#[cfg(feature = "quic")]
+fn quic_identity(base: &Path) -> io::Result<d2_transport::quic::Identity> {
+    use d2_transport::quic::Identity;
+
+    let with_suffix = |suffix: &str| {
+        let mut path = base.as_os_str().to_owned();
+        path.push(suffix);
+        PathBuf::from(path)
+    };
+    Identity::load_or_create(&with_suffix(".crt"), &with_suffix(".key"))
+}
+
+#[cfg(feature = "quic")]
+fn quic_server_config(
+    listen: SocketAddr,
+    identity: d2_transport::quic::Identity,
+    quic: &QuicConfig,
+) -> d2_transport::quic::ServerEndpointConfig {
+    use d2_transport::quic::{ALPN_GS, ALPN_PING, ServerEndpointConfig};
+
+    let mut config = ServerEndpointConfig::new(listen, identity, vec![ALPN_GS.to_vec(), ALPN_PING.to_vec()]);
+    if let Some(threads) = quic.threads {
+        config.worker_threads = threads.get();
+    }
+    config.congestion = quic.congestion;
+    // The node keeps its address; a send error never moves the listener.
+    config.watchdog_rebind = false;
+    config
+}
+
+/// The canonical dial addresses a QUIC host publishes: its `--advertise` allow-list, else where it listens.
+#[cfg(feature = "quic")]
+fn endpoint_candidates(advertise: &[Advertise], bound: SocketAddr) -> io::Result<Vec<SocketAddr>> {
+    let mut candidates = Vec::with_capacity(advertise.len().max(1));
+    if advertise.is_empty() {
+        let ip = if bound.ip().is_unspecified() {
+            IpAddr::V4(Ipv4Addr::LOCALHOST)
+        } else {
+            bound.ip()
+        };
+        candidates.push(SocketAddr::new(ip, bound.port()));
+    }
+    for advertised in advertise {
+        candidates.push(match *advertised {
+            Advertise::Endpoint(address) => address,
+            Advertise::Host(ip) => SocketAddr::new(ip, bound.port()),
+        });
+    }
+    for candidate in &mut candidates {
+        *candidate = canonical_addr(*candidate);
+        validate_endpoint_ip(candidate.ip())?;
+        if candidate.ip().is_unspecified() || candidate.port() == 0 {
+            return Err(invalid_input("a QUIC realm address must name a host and a port"));
+        }
+    }
+    if candidates.len() > GS_ENDPOINT_MAX_CANDIDATES {
+        return Err(invalid_input("a QUIC realm host advertises at most four addresses"));
+    }
+    for (index, candidate) in candidates.iter().enumerate() {
+        if candidates[..index].contains(candidate) {
+            return Err(invalid_input("a QUIC realm address is advertised twice"));
+        }
+    }
+    Ok(candidates)
+}
+
+/// The IPv4 slot of the realmd-compatible heartbeat: the first IPv4 candidate, else loopback on the bound port.
+#[cfg(feature = "quic")]
+fn legacy_heartbeat_addr(candidates: &[SocketAddr], bound_port: u16) -> SocketAddrV4 {
+    candidates
+        .iter()
+        .find_map(|candidate| match candidate {
+            SocketAddr::V4(address) => Some(*address),
+            SocketAddr::V6(_) => None,
+        })
+        .unwrap_or_else(|| SocketAddrV4::new(Ipv4Addr::LOCALHOST, bound_port))
 }
 
 fn last_game_id(first: u16, count: NonZeroU16) -> io::Result<u16> {
@@ -1000,6 +1243,7 @@ fn serve_game(
                         game_id,
                         game_edition: PRELOADED_EDITION,
                         catalogue,
+                        account_caps: Arc::default(),
                         attached: [const { None }; MAX_REALM_SEATS],
                         next_unit_id: Arc::new(AtomicU32::new(1)),
                         lifecycle,
@@ -1510,7 +1754,11 @@ impl Control {
 
     fn publish(&mut self) -> io::Result<()> {
         self.store
-            .put_heartbeat(self.gsid, &wire::encode_heartbeat(&self.heartbeat)?)
+            .put_heartbeat(
+                self.gsid,
+                &wire::encode_heartbeat(&self.heartbeat)?,
+                self.endpoint.as_deref(),
+            )
     }
 
     fn next_event_sequence(&mut self) -> io::Result<u32> {
@@ -1558,7 +1806,8 @@ impl Control {
         let held = self.exit_events.take().unwrap_or_default();
         let packets: Vec<&[u8]> = held.iter().map(Vec::as_slice).collect();
         let heartbeat = wire::encode_heartbeat(&self.heartbeat)?;
-        self.store.push_events_and_heartbeat(&packets, self.gsid, &heartbeat)
+        self.store
+            .push_events_and_heartbeat(&packets, self.gsid, &heartbeat, self.endpoint.as_deref())
     }
 
     fn finish(&mut self, game: &mut HostedGame) -> io::Result<()> {
@@ -2856,6 +3105,12 @@ impl RealmApplication<'_> {
         }
         let unit_id = NonZeroU32::new(self.next_unit_id.load(Ordering::Relaxed))
             .ok_or_else(|| io::Error::other("realm unit IDs exhausted"))?;
+        let Some(account) = bank.slots[index].identity().map(|id| id.account.as_str()) else {
+            return Ok(RealmClaim::Rejected);
+        };
+        let Some(account_slot) = self.account_caps.try_acquire(account) else {
+            return Ok(RealmClaim::Rejected);
+        };
         let claim = bank
             .attach(index, connection, request, now)
             .expect("realm seat matches under the claim lock");
@@ -2884,6 +3139,7 @@ impl RealmApplication<'_> {
             pending_death_save: None,
             cleanup_result: None,
             account,
+            _account_slot: Some(account_slot),
         });
         if let Some(catalogue) = &self.catalogue {
             catalogue.set_attached_count(self.game_id, self.attached.iter().flatten().count());
@@ -3860,6 +4116,7 @@ mod tests {
                 full: 0,
                 labels: Vec::new(),
             },
+            endpoint: None,
             event_sequence: 0,
             write_saves: true,
             catalogue: None,
@@ -4546,12 +4803,20 @@ mod tests {
         }
 
         fn application(&self) -> RealmApplication<'_> {
+            self.application_with_caps(Arc::default())
+        }
+
+        fn application_with_caps(
+            &self,
+            account_caps: Arc<crate::realm_proof::AccountCaps>,
+        ) -> RealmApplication<'_> {
             RealmApplication {
                 bank: &self.bank,
                 promotion: &self.promotion,
                 game_id: self.game_id,
                 game_edition: PRELOADED_EDITION,
                 catalogue: None,
+                account_caps,
                 attached: [const { None }; MAX_REALM_SEATS],
                 next_unit_id: Arc::new(AtomicU32::new(1)),
                 lifecycle: self.lifecycle.clone(),
@@ -4569,10 +4834,20 @@ mod tests {
             at: Instant,
             tables: &Tables,
         ) -> (Join, PreparedOffer, JoinGame) {
+            self.candidate_for_account(character, &format!("{character}Account"), at, tables)
+        }
+
+        fn candidate_for_account(
+            &self,
+            character: &str,
+            account: &str,
+            at: Instant,
+            tables: &Tables,
+        ) -> (Join, PreparedOffer, JoinGame) {
             let join = Join {
                 game_id: self.game_id,
                 token: self.game_id,
-                account: format!("{character}Account"),
+                account: account.into(),
                 character: character.into(),
                 guild_tag: Vec::new(),
             };
@@ -5136,5 +5411,304 @@ mod tests {
                 }
             });
         }
+    }
+
+    #[test]
+    fn proof_disabled_realm_claim_enforces_per_account_cap_and_releases_on_exit() {
+        let tables = serial_admission_tables();
+        let at = Instant::now();
+        let caps = Arc::new(crate::realm_proof::AccountCaps::default());
+        let first = SerialAdmissionFixture::new(41_001);
+        let second = SerialAdmissionFixture::new(41_002);
+        let mut first_app = first.application_with_caps(Arc::clone(&caps));
+        let mut second_app = second.application_with_caps(Arc::clone(&caps));
+
+        let (join_a, offer_a, logon_a) = first.candidate_for_account("Alpha", "SharedAcct", at, &tables);
+        assert!(
+            first
+                .bank
+                .lock()
+                .unwrap()
+                .acknowledge_offer(offer_a, &join_a, || at, Some(&first.promotion), || Ok(()))
+                .unwrap()
+        );
+        let RealmClaim::Accepted(auth_a) = first_app
+            .claim_realm_at(ConnectionId(1), &logon_a, &SEAT_IDENTITIES[..2], None, || at)
+            .unwrap()
+        else {
+            panic!("first claim for account must succeed");
+        };
+        assert_eq!(caps.count("SharedAcct"), 1);
+
+        let (join_b, offer_b, logon_b) = second.candidate_for_account("Beta", "sharedacct", at, &tables);
+        assert!(
+            second
+                .bank
+                .lock()
+                .unwrap()
+                .acknowledge_offer(offer_b, &join_b, || at, Some(&second.promotion), || Ok(()))
+                .unwrap()
+        );
+        assert!(matches!(
+            second_app
+                .claim_realm_at(ConnectionId(2), &logon_b, &SEAT_IDENTITIES[..2], None, || at)
+                .unwrap(),
+            RealmClaim::Rejected
+        ));
+        assert!(second.events.try_recv().is_err(), "rejected claim must not announce attachment");
+        assert_eq!(caps.total(), 1);
+
+        first_app
+            .retire(Peer { identity: auth_a.identity, connection: ConnectionId(1) })
+            .unwrap();
+        assert_eq!(caps.total(), 0, "retiring releases the per-account concurrency slot");
+
+        assert!(matches!(
+            second_app
+                .claim_realm_at(ConnectionId(2), &logon_b, &SEAT_IDENTITIES[..2], None, || at)
+                .unwrap(),
+            RealmClaim::Accepted(_)
+        ));
+        assert_eq!(caps.count("sharedacct"), 1);
+        drop(second_app);
+        assert_eq!(caps.total(), 0, "dropping the game releases remaining account slots");
+    }
+}
+
+#[cfg(all(test, feature = "quic"))]
+mod quic_binding_tests {
+    use std::net::{Ipv4Addr, Ipv6Addr};
+    use std::time::Duration;
+
+    use d2_realm::control::{decode_gs_endpoint, gs_endpoint_key};
+    use d2_transport::quic::{ALPN_GS, ALPN_PING, CongestionControl, QuicEndpoint, ServerEndpointConfig};
+
+    use super::*;
+
+    fn address(text: &str) -> SocketAddr {
+        text.parse().unwrap()
+    }
+
+    fn quic_config(advertise: Vec<Advertise>) -> QuicConfig {
+        QuicConfig {
+            identity: PathBuf::from("node"),
+            threads: None,
+            congestion: CongestionControl::Cubic,
+            advertise,
+        }
+    }
+
+    #[test]
+    fn a_host_without_an_allow_list_publishes_where_it_listens() {
+        assert_eq!(
+            endpoint_candidates(&[], address("127.0.0.1:4000")).unwrap(),
+            [address("127.0.0.1:4000")]
+        );
+        assert_eq!(
+            endpoint_candidates(&[], address("[::1]:4000")).unwrap(),
+            [address("[::1]:4000")]
+        );
+        // A wildcard listener has no dialable address of its own: only loopback is known.
+        for wildcard in [Ipv6Addr::UNSPECIFIED.into(), IpAddr::from(Ipv4Addr::UNSPECIFIED)] {
+            assert_eq!(
+                endpoint_candidates(&[], SocketAddr::new(wildcard, 4000)).unwrap(),
+                [address("127.0.0.1:4000")]
+            );
+        }
+    }
+
+    #[test]
+    fn advertised_addresses_are_canonical_and_hosts_take_the_bound_port() {
+        let advertise = [
+            Advertise::Endpoint(address("[2001:db8::7]:4100")),
+            Advertise::Host(address("[::ffff:127.0.0.1]:1").ip()),
+            Advertise::Host(address("[2001:db8::8]:1").ip()),
+        ];
+        assert_eq!(
+            endpoint_candidates(&advertise, address("[::]:4000")).unwrap(),
+            [address("[2001:db8::7]:4100"), address("127.0.0.1:4000"), address("[2001:db8::8]:4000")]
+        );
+    }
+
+    #[test]
+    fn unusable_or_ambiguous_candidates_are_refused() {
+        let bound = address("[::]:4000");
+        let multicast_v4 = IpAddr::V4(Ipv4Addr::from([224, 0, 0, 1]));
+        let broadcast_v4 = IpAddr::V4(Ipv4Addr::BROADCAST);
+        let multicast_v6 = IpAddr::V6(Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 1));
+        for bad in [
+            vec![Advertise::Host(multicast_v4)],
+            vec![Advertise::Host(broadcast_v4)],
+            vec![Advertise::Host(multicast_v6)],
+            vec![Advertise::Host(Ipv6Addr::UNSPECIFIED.into())],
+            vec![Advertise::Endpoint(address("127.0.0.1:0"))],
+            vec![Advertise::Endpoint(address("[::ffff:127.0.0.1]:4000")), Advertise::Host(Ipv4Addr::LOCALHOST.into())],
+            (1..=5).map(|index| Advertise::Host(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, index).into())).collect(),
+        ] {
+            let error = endpoint_candidates(&bad, bound).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{bad:?}");
+        }
+        let four: Vec<_> = (1..=4)
+            .map(|index| Advertise::Host(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, index).into()))
+            .collect();
+        assert_eq!(endpoint_candidates(&four, bound).unwrap().len(), 4);
+    }
+
+    #[test]
+    fn the_legacy_heartbeat_slot_stays_realmd_compatible() {
+        let v6_only = [address("[2001:db8::7]:4000")];
+        assert_eq!(legacy_heartbeat_addr(&v6_only, 4000), SocketAddrV4::new(Ipv4Addr::LOCALHOST, 4000));
+        let mixed = [address("[2001:db8::7]:4000"), address("127.0.0.1:4100")];
+        assert_eq!(legacy_heartbeat_addr(&mixed, 4000), SocketAddrV4::new(Ipv4Addr::LOCALHOST, 4100));
+        let record = wire::encode_heartbeat(&GsRecord {
+            ip: Ipv4Addr::LOCALHOST.octets(),
+            game_port: 4000,
+            maxgame: 64,
+            live: 0,
+            full: 0,
+            labels: include_str!("realm/registration-labels.txt").into(),
+        })
+        .unwrap();
+        assert!((15..=111).contains(&record.len()), "{} bytes", record.len());
+    }
+
+    #[test]
+    fn the_server_uses_the_specified_limits_and_both_alpns() {
+        let identity = d2_transport::quic::Identity::generate_self_signed(&["node.test".to_owned()]).unwrap();
+        let mut quic = quic_config(Vec::new());
+        let config = quic_server_config(address("[::]:4000"), identity.clone(), &quic);
+        assert_eq!(config.alpns, [ALPN_GS.to_vec(), ALPN_PING.to_vec()]);
+        assert!(!config.watchdog_rebind);
+        assert_eq!(config.congestion, CongestionControl::Cubic);
+        assert_eq!(config.max_incoming, 1024);
+        assert_eq!(config.max_concurrent_handshakes, 64);
+        assert_eq!(config.handshake_timeout, Duration::from_secs(10));
+        assert_eq!(config.retry_per_sec, 20_000);
+        assert_eq!(
+            (
+                config.max_handshakes_per_v4,
+                config.max_handshakes_per_v6_64,
+                config.max_handshakes_per_v6_56,
+                config.max_handshakes_per_v6_48
+            ),
+            (
+                ServerEndpointConfig::DEFAULT_MAX_HANDSHAKES_PER_V4,
+                ServerEndpointConfig::DEFAULT_MAX_HANDSHAKES_PER_V6_64,
+                ServerEndpointConfig::DEFAULT_MAX_HANDSHAKES_PER_V6_56,
+                ServerEndpointConfig::DEFAULT_MAX_HANDSHAKES_PER_V6_48,
+            )
+        );
+        quic.congestion = CongestionControl::Bbr;
+        quic.threads = NonZeroUsize::new(3);
+        let tuned = quic_server_config(address("[::]:4000"), identity, &quic);
+        assert_eq!((tuned.congestion, tuned.worker_threads), (CongestionControl::Bbr, 3));
+    }
+
+    #[test]
+    fn the_node_identity_persists_in_its_own_files() {
+        let directory = tempfile::tempdir().unwrap();
+        let base = directory.path().join("node");
+        let created = quic_identity(&base).unwrap();
+        let loaded = quic_identity(&base).unwrap();
+        assert_eq!(created.fingerprint(), loaded.fingerprint());
+        let private = directory.path().join(["node", ".k", "ey"].concat());
+        assert!(directory.path().join("node.crt").is_file() && private.is_file());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(private).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+    }
+
+    fn quic_only_config(store_addr: SocketAddr) -> Config {
+        Config {
+            data_root: DataRoot::legacy("a data directory that does not exist"),
+            runtime_profile: RuntimeProfile::legacy_114d(),
+            store_addr,
+            listen: address("127.0.0.1:0"),
+            transport: Transport::QuicOnly(quic_config(Vec::new())),
+            gsid: 7,
+            game_id: 40_001,
+            game_count: NonZeroU16::MIN,
+            labels: String::new(),
+            exit_after: None,
+            exit_on_input_end: false,
+            seats: 1,
+            game_slots: 1,
+            compression: Compression::Raw,
+            write_saves: false,
+            public_d2gs_games: BTreeMap::new(),
+            live_world: true,
+            game_seed: None,
+            soj_threshold: None,
+        }
+    }
+
+    #[test]
+    fn a_quic_only_host_takes_only_a_loopback_store() {
+        let outside = [
+            SocketAddr::from((Ipv4Addr::from(0x0808_0808), 1)),
+            SocketAddr::from((Ipv4Addr::UNSPECIFIED, 1)),
+            SocketAddr::from((Ipv6Addr::from(0x2001_0db8_0000_0000_0000_0000_0000_0001), 1)),
+            SocketAddr::from((Ipv6Addr::UNSPECIFIED, 1)),
+            SocketAddr::from((Ipv4Addr::from(0x0808_0808).to_ipv6_mapped(), 1)),
+        ];
+        for store in outside {
+            let config = quic_only_config(store);
+            let error = config.check_quic_store().unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{store}");
+            assert_eq!(error.to_string(), "--quic-only requires a loopback --store address");
+            // The refusal comes before any data is loaded and before any socket is bound.
+            let error = serve_with_options(config, false, None).unwrap_err();
+            assert_eq!(error.to_string(), "--quic-only requires a loopback --store address", "{store}");
+        }
+        for store in ["127.0.0.1:1", "[::1]:1", "[::ffff:127.0.0.1]:1"] {
+            quic_only_config(address(store)).check_quic_store().unwrap();
+        }
+        let mut tcp = quic_only_config(outside[0]);
+        tcp.transport = Transport::Tcp { advertised: None };
+        tcp.check_quic_store().unwrap();
+    }
+
+    #[test]
+    fn a_quic_only_host_binds_no_tcp_and_registers_its_endpoint() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut quic = quic_config(Vec::new());
+        quic.identity = directory.path().join("node");
+        let transport = Transport::QuicOnly(quic);
+        let bound = Bound::bind(address("127.0.0.1:0"), &transport).unwrap();
+        assert!(bound.listener.is_quic() && bound.listener.as_tcp().is_none());
+        let port = bound.listener.local_addr().unwrap().port();
+        assert_ne!(port, 0);
+        assert_eq!(bound.heartbeat_addr, SocketAddrV4::new(Ipv4Addr::LOCALHOST, port));
+        let record = decode_gs_endpoint(bound.endpoint.as_deref().unwrap()).unwrap();
+        assert!(!record.player_hosted);
+        assert_eq!(record.candidates, [SocketAddr::from((Ipv4Addr::LOCALHOST, port))]);
+        assert_eq!(gs_endpoint_key(7), "gs-endpoint:7");
+
+        // The announced fingerprint is the one a pinned client verifies.
+        let client = QuicEndpoint::client_default().unwrap();
+        let trust = d2_transport::ServerTrust::Pinned { fingerprint: record.node_cert_sha256 };
+        client.ping(record.candidates[0], &trust, Duration::from_secs(5)).unwrap();
+        let wrong = d2_transport::ServerTrust::Pinned { fingerprint: [0; 32] };
+        assert!(client.ping(record.candidates[0], &wrong, Duration::from_secs(5)).is_err());
+        bound.quic.close();
+    }
+}
+
+#[cfg(test)]
+mod bound_listener_tests {
+    use super::*;
+
+    fn address(text: &str) -> SocketAddr {
+        text.parse().unwrap()
+    }
+
+    #[test]
+    fn a_tcp_host_registers_no_endpoint() {
+        let bound = Bound::bind(address("127.0.0.1:0"), &Transport::Tcp { advertised: None }).unwrap();
+        assert!(!bound.listener.is_quic() && bound.listener.as_tcp().is_some());
+        assert!(bound.endpoint.is_none());
+        assert_eq!(bound.heartbeat_addr.port(), bound.listener.local_addr().unwrap().port());
     }
 }

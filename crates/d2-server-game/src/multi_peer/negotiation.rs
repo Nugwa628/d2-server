@@ -2,17 +2,17 @@
 
 use std::{
     io::{self, Read, Write},
-    net::TcpStream,
     thread,
     time::Instant,
 };
 
 use d2_gs::d2r::{Profile, negotiate_server_with_mods};
+use d2_transport::PeerStream;
 
 use crate::{host::StopHandle, session::SOCKET_POLL};
 
 pub(super) fn negotiate(
-    socket: &TcpStream,
+    socket: &mut PeerStream,
     profile: Profile,
     stop: &StopHandle,
     deadline: Instant,
@@ -30,7 +30,7 @@ pub(super) fn negotiate(
 }
 
 struct AdmissionSocket<'a> {
-    socket: &'a TcpStream,
+    socket: &'a mut PeerStream,
     stop: &'a StopHandle,
     deadline: Instant,
 }
@@ -38,7 +38,7 @@ struct AdmissionSocket<'a> {
 impl AdmissionSocket<'_> {
     fn poll(
         &mut self,
-        mut transfer: impl FnMut(&mut &TcpStream) -> io::Result<usize>,
+        mut transfer: impl FnMut(&mut PeerStream) -> io::Result<usize>,
     ) -> io::Result<usize> {
         loop {
             if self.stop.is_requested() {
@@ -48,7 +48,7 @@ impl AdmissionSocket<'_> {
             if remaining.is_zero() {
                 return Err(io::ErrorKind::TimedOut.into());
             }
-            match transfer(&mut self.socket) {
+            match transfer(self.socket) {
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                     thread::sleep(SOCKET_POLL.min(remaining));
                 }

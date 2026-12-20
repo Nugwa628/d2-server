@@ -518,7 +518,10 @@ impl Engine {
 
     fn execute(&mut self, cmd: &[Bytes]) -> StoreResult<Reply> {
         let keys: BTreeSet<&Bytes> = declared_keys(cmd)?.into_iter().collect();
-        if keys.iter().any(|key| !key.starts_with(b"realmd:")) {
+        if keys
+            .iter()
+            .any(|key| !key.starts_with(b"realmd:") && !key.starts_with(b"gs-endpoint:"))
+        {
             return Err("key outside realm namespace");
         }
         self.expire(Instant::now());
@@ -536,6 +539,9 @@ impl Engine {
         let reply = apply(&mut staged, &mut staged_expiry, cmd)?;
         if staged_expiry.keys().any(|key| persistent(key)) {
             return Err("persistent realm key cannot expire");
+        }
+        if staged.keys().any(|key| key.starts_with(b"gs-endpoint:") && !staged_expiry.contains_key(key)) {
+            return Err("gs-endpoint key requires expiry");
         }
         for key in keys {
             if let Some((k, value)) = staged.remove_entry(key) {

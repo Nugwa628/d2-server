@@ -16,6 +16,7 @@ d2-mod = { workspace = true }
 d2-realm-tls = { workspace = true }
 d2-save = { workspace = true }
 d2-tables = { workspace = true }
+d2-transport = { workspace = true }
 bnet-crypt-vm = { workspace = true }
 rustls = { workspace = true }
 same-file = { workspace = true }
@@ -30,3 +31,5 @@ d2-server-drlg = { workspace = true, features = ["test-support"] }
 [features]
 # Fixtures and probes the root crate's tests share.
 test-support = ["d2-server-drlg/test-support"]
+# QUIC realm transport; off by default.
+quic = ["d2-transport/quic", "d2-gs/quic"]

@@ -9,6 +9,9 @@
 mod egress_game;
 mod negotiation;
 mod peer;
+mod quic_admission;
+
+pub use quic_admission::{ADMISSION_REJECTED_CODE, CONNECTION_CAP_CODE, PREFACE_REJECTED_CODE};
 
 #[cfg(feature = "test-support")]
 pub mod queued_leave;
@@ -16,7 +19,6 @@ pub mod queued_leave;
 use std::{
     collections::{BTreeMap, VecDeque},
     io,
-    net::{TcpListener, TcpStream},
     num::NonZeroUsize,
     sync::{
         Arc,
@@ -27,14 +29,18 @@ use std::{
     time::{Duration, Instant},
 };
 
+use d2_transport::{PeerListener, PeerStream};
+#[cfg(test)]
+use std::net::{TcpListener, TcpStream};
+
 use d2_gs::{d2gs::Position, d2gs_messages::{ClientMessage, ServerMessage, c2s::{self, JoinGame}, s2c}, movement::{MoveCommand, ServerMotion, UnitUpdate}};
 
 use crate::{
     host::StopHandle,
     in_game_dispatch::{FIRST_SETUP_ID, GameActivity},
     session::{
-        ADMISSION_TIMEOUT, ApplicationLoad, IdleWatchdog, JoinTicket, MAX_REPLIES_PER_PEER,
-        RealmCatalogue, SOCKET_POLL, SessionEnd, graceful_leave_tail, greet_connection,
+        ApplicationLoad, IdleWatchdog, JoinTicket, MAX_REPLIES_PER_PEER,
+        RealmCatalogue, SOCKET_POLL, SessionEnd, admission_timeout, graceful_leave_tail, greet_connection,
         hosted_games, is_intrinsic_hotkey_bind, pack_graceful_leave_queue, pong,
         realm_catalogue_messages,
     },
@@ -706,7 +712,7 @@ pub trait MultiPeerApplication {
 
 /// Run until the host is stopped or an application callback fails.
 pub fn run(
-    listener: TcpListener,
+    listener: impl Into<PeerListener>,
     compression: Compression,
     authorized: &[AuthorizedPeer; 2],
     application: &mut dyn MultiPeerApplication,
@@ -724,7 +730,7 @@ pub fn run(
 
 /// Run the shared-frame host with an optional accept limit and catalogue advertisement.
 pub fn run_with_options(
-    listener: TcpListener,
+    listener: impl Into<PeerListener>,
     compression: Compression,
     authorized: &[AuthorizedPeer; 2],
     application: &mut dyn MultiPeerApplication,
@@ -734,7 +740,7 @@ pub fn run_with_options(
     let started = Instant::now();
     let scale = crate::tick::time_scale();
     run_configured(
-        Intake::Listener(listener),
+        Intake::Listener(listener.into()),
         compression,
         AdmissionPolicy::Fixed(authorized),
         application,
@@ -748,7 +754,7 @@ pub fn run_with_options(
 /// Application callbacks run on the caller. Each active interval starts a fresh 40 ms
 /// cadence, and the frame counter continues across empty intervals.
 pub fn run_with_clock(
-    listener: TcpListener,
+    listener: impl Into<PeerListener>,
     compression: Compression,
     authorized: &[AuthorizedPeer; 2],
     application: &mut dyn MultiPeerApplication,
@@ -756,7 +762,7 @@ pub fn run_with_clock(
     elapsed_millis: impl Fn() -> u64 + Sync,
 ) -> io::Result<()> {
     run_configured(
-        Intake::Listener(listener),
+        Intake::Listener(listener.into()),
         compression,
         AdmissionPolicy::Fixed(authorized),
         application,
@@ -769,7 +775,7 @@ pub fn run_with_clock(
 /// Run a Raw realm data listener with two to eight reusable identities and one application clock.
 /// The caller configures the listener and owns trusted realm control and game lifetime.
 pub fn run_realm(
-    listener: TcpListener,
+    listener: impl Into<PeerListener>,
     identities: impl AsRef<[PeerIdentity]>,
     application: &mut dyn MultiPeerApplication,
     stop: &StopHandle,
@@ -779,7 +785,7 @@ pub fn run_realm(
 
 /// Run one shared realm game with the configured server-to-client framing.
 pub fn run_realm_with_compression(
-    listener: TcpListener,
+    listener: impl Into<PeerListener>,
     compression: Compression,
     identities: impl AsRef<[PeerIdentity]>,
     application: &mut dyn MultiPeerApplication,
@@ -798,7 +804,7 @@ pub fn run_realm_with_compression(
 /// Run two realm game slots on one Raw listener and one simulation and dispatch clock.
 /// The application assigns each game a distinct set of at most eight seat identities.
 pub fn run_realm_pool(
-    listener: TcpListener,
+    listener: impl Into<PeerListener>,
     identities: impl AsRef<[PeerIdentity]>,
     application: &mut dyn MultiPeerApplication,
     stop: &StopHandle,
@@ -808,7 +814,7 @@ pub fn run_realm_pool(
 
 /// Run two realm game slots with the configured server-to-client framing.
 pub fn run_realm_pool_with_compression(
-    listener: TcpListener,
+    listener: impl Into<PeerListener>,
     compression: Compression,
     identities: impl AsRef<[PeerIdentity]>,
     application: &mut dyn MultiPeerApplication,
@@ -835,7 +841,7 @@ pub struct RealmLogon {
     id: ConnectionId,
     deadline: Instant,
     request: JoinGame,
-    connection: Connection<TcpStream>,
+    connection: Connection<PeerStream>,
 }
 
 impl RealmLogon {
@@ -851,7 +857,7 @@ impl RealmLogon {
 /// `pending_limit` connections are in admission at once. Runs until `stop`; connections still
 /// in admission then receive the shutdown broadcast.
 pub fn route_realm_logons(
-    listener: TcpListener,
+    listener: impl Into<PeerListener>,
     compression: Compression,
     catalogue: Option<Arc<RealmCatalogue>>,
     pending_limit: usize,
@@ -866,7 +872,7 @@ pub fn route_realm_logons(
 /// Run a separate realm listener that requires an exact native profile before the
 /// greeting, including for catalogue queries. Character ownership stays with the realm.
 pub fn route_native_realm_logons(
-    listener: TcpListener,
+    listener: impl Into<PeerListener>,
     compression: Compression,
     catalogue: Option<Arc<RealmCatalogue>>,
     pending_limit: usize,
@@ -890,7 +896,7 @@ pub fn route_native_realm_logons(
 /// `bnet-crypt-vm` realm proof gate (`CAP_REALM_PROOF`).
 #[allow(clippy::too_many_arguments)]
 pub fn route_realm_logons_with_proof(
-    listener: TcpListener,
+    listener: impl Into<PeerListener>,
     compression: Compression,
     catalogue: Option<Arc<RealmCatalogue>>,
     pending_limit: usize,
@@ -939,7 +945,7 @@ pub fn route_realm_logons_with_proof(
 
 #[allow(clippy::too_many_arguments)]
 fn route_logons(
-    listener: TcpListener,
+    listener: impl Into<PeerListener>,
     compression: Compression,
     catalogue: Option<Arc<RealmCatalogue>>,
     pending_limit: usize,
@@ -954,6 +960,7 @@ fn route_logons(
         realm_proof,
         ..Catalogue::default()
     };
+    let listener: PeerListener = listener.into();
     listener.set_nonblocking(true)?;
     let policy = AdmissionPolicy::Realm(&[]);
     let mut survivors = Vec::new();
@@ -1058,7 +1065,7 @@ pub fn run_realm_routed(
 /// client creates the game (0x67), later clients join it (0x68) and every client uploads its
 /// save. Returns once the game ended and its clients are gone, or the host stopped.
 pub fn run_open(
-    listener: TcpListener,
+    listener: impl Into<PeerListener>,
     compression: Compression,
     identities: impl AsRef<[PeerIdentity]>,
     application: &mut dyn MultiPeerApplication,
@@ -1073,7 +1080,7 @@ pub fn run_open(
 
 /// [`run_open`] on the given millisecond clock.
 pub fn run_open_with_clock(
-    listener: TcpListener,
+    listener: impl Into<PeerListener>,
     compression: Compression,
     identities: impl AsRef<[PeerIdentity]>,
     application: &mut dyn MultiPeerApplication,
@@ -1093,7 +1100,7 @@ pub fn run_open_with_clock(
         ));
     }
     run_configured(
-        Intake::Listener(listener),
+        Intake::Listener(listener.into()),
         compression,
         AdmissionPolicy::Open(identities),
         application,
@@ -1104,7 +1111,7 @@ pub fn run_open_with_clock(
 }
 
 fn run_realm_with_limit(
-    listener: TcpListener,
+    listener: impl Into<PeerListener>,
     compression: Compression,
     identities: &[PeerIdentity],
     application: &mut dyn MultiPeerApplication,
@@ -1125,7 +1132,7 @@ fn run_realm_with_limit(
     let started = Instant::now();
     let scale = crate::tick::time_scale();
     run_configured(
-        Intake::Listener(listener),
+        Intake::Listener(listener.into()),
         compression,
         AdmissionPolicy::Realm(identities),
         application,
@@ -1145,7 +1152,7 @@ enum AdmissionPolicy<'a> {
 /// Where a host's connections come from.
 enum Intake {
     /// The host accepts and admits its own connections.
-    Listener(TcpListener),
+    Listener(PeerListener),
     /// A router admitted the connections up to their logons (`route_realm_logons`).
     Routed(Receiver<RealmLogon>),
 }
@@ -1167,7 +1174,7 @@ fn run_configured(
                     "configured tickets require a listener",
                 ));
             };
-            if !listener.local_addr()?.ip().is_loopback()
+            if !listener.local_addr()?.ip().to_canonical().is_loopback()
                 || authorized[0].identity == authorized[1].identity
             {
                 return Err(io::Error::new(
@@ -1263,6 +1270,8 @@ struct Catalogue<'a> {
     open_d2r_profile: Option<d2_gs::d2r::Profile>,
     /// Optional TLS 1.3 + `bnet-crypt-vm` realm proof gate.
     realm_proof: Option<Arc<crate::realm_proof::RealmProofGate>>,
+    /// Fallback per-prefix QUIC connection cap when no proof gate is configured.
+    quic_caps: Arc<crate::realm_proof::ConnectionCaps>,
     ticket: Option<&'a JoinTicket>,
     realm_catalogue: Option<Arc<RealmCatalogue>>,
     occupied: AtomicU16,
@@ -1305,10 +1314,10 @@ struct Pending<'scope> {
 }
 
 enum Admission {
-    Fixed(usize, Connection<TcpStream>),
-    Realm(JoinGame, Connection<TcpStream>),
-    Open(OpenLogon, Connection<TcpStream>),
-    Stopped(Connection<TcpStream>),
+    Fixed(usize, Connection<PeerStream>),
+    Realm(JoinGame, Connection<PeerStream>),
+    Open(OpenLogon, Connection<PeerStream>),
+    Stopped(Connection<PeerStream>),
     Closed,
 }
 
@@ -1426,7 +1435,7 @@ enum Departure {
 
 #[derive(Default)]
 struct Drain {
-    survivors: Vec<Connection<TcpStream>>,
+    survivors: Vec<Connection<PeerStream>>,
     error: Option<io::Error>,
 }
 
@@ -1913,7 +1922,7 @@ fn run_loop<'scope, 'env: 'scope>(
             catalogue.publish(sessions.len() + 1);
             let ready = admitted.ticket.readiness(application.game_flags(peer));
             let idle = admitted.ticket.idle_watchdog(elapsed_millis());
-            let join_deadline = Instant::now() + ADMISSION_TIMEOUT;
+            let join_deadline = Instant::now() + admission_timeout(connection.is_quic());
             match peer::spawn(
                 scope,
                 connection,
@@ -2115,15 +2124,15 @@ fn run_loop<'scope, 'env: 'scope>(
 
 fn accept_pending<'scope, 'env: 'scope>(
     scope: &'scope Scope<'scope, 'env>,
-    listener: &TcpListener,
+    listener: &PeerListener,
     compression: Compression,
     policy: AdmissionPolicy<'env>,
     stop: &'env StopHandle,
     next_id: &mut u64,
     catalogue: &'env Catalogue<'env>,
 ) -> io::Result<Option<Pending<'scope>>> {
-    let socket = match stop.while_running(|| listener.accept()) {
-        Some(Ok((socket, _))) => socket,
+    let accepted = match stop.while_running(|| quic_admission::accept(listener)) {
+        Some(Ok(accepted)) => accepted,
         Some(Err(error))
             if matches!(
                 error.kind(),
@@ -2135,15 +2144,30 @@ fn accept_pending<'scope, 'env: 'scope>(
         Some(Err(error)) => return Err(error),
         None => return Ok(None),
     };
+    let quic_peer = accepted.is_quic();
+    // The slot is keyed by the address seen now: a later migration never re-keys it.
+    let slot = if quic_peer {
+        let caps = catalogue
+            .realm_proof
+            .as_deref()
+            .map_or(&catalogue.quic_caps, |gate| gate.connections());
+        let slot = quic_admission::claim_slot(caps, accepted.quic(), accepted.remote);
+        if slot.is_none() {
+            return Ok(None);
+        }
+        slot
+    } else {
+        None
+    };
     let id = ConnectionId(*next_id);
     *next_id = next_id
         .checked_add(1)
         .ok_or_else(|| io::Error::other("connection IDs exhausted"))?;
-    let deadline = Instant::now() + ADMISSION_TIMEOUT;
+    let deadline = Instant::now() + admission_timeout(quic_peer);
     let handler = thread::Builder::new()
         .name("d2r-multi-admission".into())
         .spawn_scoped(scope, move || {
-            admit(socket, compression, policy, stop, deadline, catalogue)
+            admit(accepted, slot, compression, policy, stop, deadline, catalogue)
         })?;
     Ok(Some(Pending {
         id,
@@ -2153,7 +2177,33 @@ fn accept_pending<'scope, 'env: 'scope>(
 }
 
 fn admit(
-    socket: TcpStream,
+    accepted: quic_admission::Accepted,
+    slot: Option<crate::realm_proof::ConnectionSlot>,
+    compression: Compression,
+    policy: AdmissionPolicy<'_>,
+    stop: &StopHandle,
+    deadline: Instant,
+    catalogue: &Catalogue<'_>,
+) -> Admission {
+    let Some((stream, quic)) = quic_admission::open_stream(accepted) else {
+        return Admission::Closed;
+    };
+    admit_stream(stream, quic.as_ref(), slot, compression, policy, stop, deadline, catalogue)
+}
+
+/// Closes the QUIC connection with a nonzero code before the dropped stream can close it with code 0.
+fn reject(quic: Option<&quic_admission::QuicHandle>) -> Admission {
+    if let Some(quic) = quic {
+        quic.close(quic_admission::ADMISSION_REJECTED_CODE, b"admission closed");
+    }
+    Admission::Closed
+}
+
+#[allow(clippy::too_many_arguments)]
+fn admit_stream(
+    mut socket: PeerStream,
+    quic: Option<&quic_admission::QuicHandle>,
+    slot: Option<crate::realm_proof::ConnectionSlot>,
     compression: Compression,
     policy: AdmissionPolicy<'_>,
     stop: &StopHandle,
@@ -2165,33 +2215,70 @@ fn admit(
         AdmissionPolicy::Open(_) => catalogue.open_d2r_profile,
         AdmissionPolicy::Fixed(_) => None,
     };
-    let (socket, verified_login, session_guard) = if let Some(gate) = catalogue.realm_proof.as_deref() {
+    let (socket, verified_login, session_guard, connection_slot) = if socket.is_quic() {
+        if let Some(gate) = catalogue.realm_proof.as_deref() {
+            let Some(profile) = profile else {
+                return reject(quic);
+            };
+            let Ok((login, guard)) =
+                quic_admission::negotiate(&mut socket, quic, gate, profile, slot, stop, deadline)
+            else {
+                return reject(quic);
+            };
+            (socket, Some(login), Some(guard), None)
+        } else {
+            let Some(conn) = quic else {
+                return reject(quic);
+            };
+            if quic_admission::read_preface(
+                &mut socket,
+                conn,
+                deadline.saturating_duration_since(Instant::now()),
+            )
+            .is_err()
+            {
+                return Admission::Closed;
+            }
+            if let Some(profile) = profile
+                && let Err(error) = negotiation::negotiate(&mut socket, profile, stop, deadline)
+            {
+                crate::realm_proof::drain_rejection(&mut socket, &error, deadline);
+                return reject(quic);
+            }
+            (socket, None, None, slot)
+        }
+    } else if let Some(gate) = catalogue.realm_proof.as_deref() {
         let Some(profile) = profile else {
-            return Admission::Closed;
+            return reject(quic);
         };
         let manifest = crate::mods::active_mod_manifest();
-        let Ok((bridged, login, guard)) =
-            gate.authenticate_and_bridge(socket, profile, &manifest, stop, deadline)
-        else {
-            return Admission::Closed;
+        // The TLS bridge serves TCP sockets only.
+        let Ok(tcp) = socket.into_tcp() else {
+            return reject(quic);
         };
-        (bridged, Some(login), Some(guard))
+        let Ok((bridged, login, guard)) =
+            gate.authenticate_and_bridge(tcp, profile, &manifest, stop, deadline)
+        else {
+            return reject(quic);
+        };
+        (PeerStream::from(bridged), Some(login), Some(guard), None)
     } else {
         if let Some(profile) = profile
-            && negotiation::negotiate(&socket, profile, stop, deadline).is_err()
+            && negotiation::negotiate(&mut socket, profile, stop, deadline).is_err()
         {
-            return Admission::Closed;
+            return reject(quic);
         }
-        (socket, None, None)
+        (socket, None, None, None)
     };
     if socket.set_nonblocking(false).is_err() {
-        return Admission::Closed;
+        return reject(quic);
     }
     let Ok(mut connection) = greet_connection(socket, compression, Some(deadline)) else {
-        return Admission::Closed;
+        return reject(quic);
     };
     connection.verified_login = verified_login;
     connection._session_guard = session_guard;
+    connection._connection_slot = connection_slot;
     connection.shared_stash = profile.is_some_and(d2_gs::d2r::Profile::shared_stash);
     connection.difficulty_scaling =
         profile.is_some_and(|p| p.supports(d2_gs::d2r::CAP_DIFFICULTY_SCALING));
@@ -2227,7 +2314,7 @@ fn admit(
                         }
                     }
                 }
-                return Admission::Closed;
+                return reject(quic);
             }
             Ok(Receive::Message(ClientMessage::NewGame(request)))
                 if matches!(policy, AdmissionPolicy::Open(_)) =>
@@ -2235,7 +2322,7 @@ fn admit(
                 if connection.restore_session_timeouts(SOCKET_POLL).is_ok() {
                     return Admission::Open(OpenLogon::Create(request), connection);
                 }
-                return Admission::Closed;
+                return reject(quic);
             }
             // Before logon there is no registered client to ping, join an act or leave.
             Ok(
@@ -2252,7 +2339,7 @@ fn admit(
             Ok(Receive::Undecoded(_)) => {}
             Ok(Receive::Message(ClientMessage::JoinList(_))) => {
                 if catalogue.send(&mut connection, stop, deadline).is_err() {
-                    return Admission::Closed;
+                    return reject(quic);
                 }
             }
             Err(error)
@@ -2260,10 +2347,10 @@ fn admit(
                     error.kind(),
                     io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
                 ) => {}
-            _ => return Admission::Closed,
+            _ => return reject(quic),
         }
     }
-    Admission::Closed
+    reject(quic)
 }
 
 fn retire_finished(
@@ -2281,7 +2368,7 @@ fn retire_finished(
     let saved_leave = |session: &Session<'_>| {
         realm
             && matches!(session.phase, Phase::Closing { cause: DepartureCause::Graceful, .. })
-            && session.io.save_drain_armed()
+            && (session.io.save_drain_armed() || session.io.quic_drain_armed())
     };
     while let Some(id) = sessions
         .iter()
@@ -2524,7 +2611,11 @@ impl Session<'_> {
         self.leave_requested |= matches!(step, Terminal::Leave);
         let after_readiness = matches!(step, Terminal::StopBeforeLoad)
             || (matches!(step, Terminal::Disconnect(_)) && self.joining());
-        if let Some(ack) = self.io.terminal(frames, after_readiness, receipts) {
+        let drain_quic = matches!(
+            step,
+            Terminal::Leave | Terminal::Disconnect(_) | Terminal::CloseAfterWrite
+        );
+        if let Some(ack) = self.io.terminal(frames, after_readiness, drain_quic, receipts) {
             self.phase = Phase::Writing { step, ack };
         } else {
             self.close_with_cause(false, step.disconnect_cause());
@@ -4212,6 +4303,8 @@ mod tests {
     mod open_flush_tests;
     mod open_leave_tests;
     mod open_stop_tests;
+    #[cfg(feature = "quic")]
+    mod quic_admission;
     use std::{
         io::{Read, Write},
         time::Duration,
@@ -4219,8 +4312,9 @@ mod tests {
 
     use d2_gs::d2gs_messages::c2s;
 
-    use crate::session::tests::{
-        LeaveFixture, intrinsic_hotkey_bind, leave_test_wire, queued_leave_fixtures,
+    use crate::session::{
+        ADMISSION_TIMEOUT,
+        tests::{LeaveFixture, intrinsic_hotkey_bind, leave_test_wire, queued_leave_fixtures},
     };
 
     use super::*;
@@ -5252,7 +5346,7 @@ mod tests {
             client.set_read_timeout(Some(TIMEOUT)).unwrap();
             let (socket, _) = listener.accept().unwrap();
             let request = ClientMessage::RequestDisconnect(c2s::RequestDisconnect {}).encode();
-            let connection = greet_connection(socket, compression, None)
+            let connection = greet_connection(PeerStream::from(socket), compression, None)
                 .unwrap()
                 .with_buffered_input(request);
             let ticket = JoinTicket::new(0, 1, "TestReadiness").unwrap();
@@ -5401,7 +5495,7 @@ mod tests {
                 let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
                 client.set_read_timeout(Some(TIMEOUT)).unwrap();
                 let (socket, _) = listener.accept().unwrap();
-                let connection = greet_connection(socket, compression, None).unwrap();
+                let connection = greet_connection(PeerStream::from(socket), compression, None).unwrap();
                 let ticket = JoinTicket::new(0, 1, "TestReadiness").unwrap();
                 let ready = ticket.readiness(s2c::GameFlags::default());
                 let ready_bytes = ready.iter().flat_map(ServerMessage::encode).collect();
@@ -5585,7 +5679,7 @@ mod tests {
             waiter_socket.set_read_timeout(Some(TIMEOUT)).unwrap();
             let (socket, _) = listener.accept().unwrap();
             let request = ClientMessage::RequestDisconnect(c2s::RequestDisconnect {}).encode();
-            let connection = greet_connection(socket, compression, None)
+            let connection = greet_connection(PeerStream::from(socket), compression, None)
                 .unwrap()
                 .with_buffered_input(request);
             let ticket = JoinTicket::new(0, 1, "TestReadiness").unwrap();
@@ -5786,7 +5880,7 @@ mod tests {
             input.extend_from_slice(&ping);
         }
         input.extend(ClientMessage::JoinAct(c2s::JoinAct {}).encode());
-        let connection = greet_connection(socket, compression, None)
+        let connection = greet_connection(PeerStream::from(socket), compression, None)
             .unwrap()
             .with_buffered_input(input);
         let ticket = JoinTicket::new(0, 1, "TestReadiness").unwrap();
@@ -5908,7 +6002,7 @@ mod tests {
         let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         client.set_read_timeout(Some(TIMEOUT)).unwrap();
         let (socket, _) = listener.accept().unwrap();
-        let connection = greet_connection(socket, Compression::Huffman, None).unwrap();
+        let connection = greet_connection(PeerStream::from(socket), Compression::Huffman, None).unwrap();
         let stop = StopHandle::default();
         let clock = || 0;
         let catalogue = Catalogue::default();
@@ -5934,6 +6028,7 @@ mod tests {
                         Frame::Packet(exit_successful()),
                     ],
                     true,
+                    false,
                     Vec::new(),
                 )
                 .unwrap();
@@ -8549,7 +8644,7 @@ mod tests {
             if same_pass {
                 input.extend(ClientMessage::JoinAct(c2s::JoinAct {}).encode());
             }
-            let connection = greet_connection(socket, Compression::Raw, None)
+            let connection = greet_connection(PeerStream::from(socket), Compression::Raw, None)
                 .unwrap()
                 .with_buffered_input(input);
             let ticket = JoinTicket::new(0, 1, "TestReadiness").unwrap();
@@ -8747,7 +8842,7 @@ mod tests {
         let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         client.set_read_timeout(Some(TIMEOUT)).unwrap();
         let (socket, _) = listener.accept().unwrap();
-        let connection = greet_connection(socket, compression, None).unwrap();
+        let connection = greet_connection(PeerStream::from(socket), compression, None).unwrap();
         let mut greeting = [0; 2];
         client.read_exact(&mut greeting).unwrap();
         assert_eq!(
