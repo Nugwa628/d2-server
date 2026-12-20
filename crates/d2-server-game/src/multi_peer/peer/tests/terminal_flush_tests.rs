@@ -236,7 +236,8 @@ fn quic_terminal_disconnect_and_leave_drain_without_drain_after_save() {
         let mut hello = [0; 2];
         server_stream.read_exact(&mut hello).unwrap();
 
-        let connection = Connection::greet(server_stream, Compression::Raw).unwrap();
+        let mut connection = Connection::greet(server_stream, Compression::Raw).unwrap();
+        connection.restore_session_timeouts(SOCKET_POLL).unwrap();
         let stop = StopHandle::default();
         let clock = || 0;
         let catalogue = Catalogue::default();
