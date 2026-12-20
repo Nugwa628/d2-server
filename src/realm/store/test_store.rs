@@ -540,6 +540,9 @@ impl Engine {
         if staged_expiry.keys().any(|key| persistent(key)) {
             return Err("persistent realm key cannot expire");
         }
+        if staged.keys().any(|key| key.starts_with(b"gs-endpoint:") && !staged_expiry.contains_key(key)) {
+            return Err("gs-endpoint key requires expiry");
+        }
         for key in keys {
             if let Some((k, value)) = staged.remove_entry(key) {
                 self.db.insert(k, value);

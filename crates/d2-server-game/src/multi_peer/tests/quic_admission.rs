@@ -16,8 +16,9 @@ use std::{
 use d2_gs::{
     d2gs_messages::{ClientMessage, c2s},
     d2r::{
-        ALL_CAPABILITIES, MACHINE_HASH_SIZE, PROOF_SIZE, Profile, ProofAndModsError, ProofNegotiationError,
-        ProofOutcome, ProofPresentation, ProofStatus, negotiate_client_proof_and_mods,
+        ALL_CAPABILITIES, MACHINE_HASH_SIZE, ModHandshake, ModNegotiationError, PROFILE_LEN, PROOF_SIZE, Profile,
+        ProofAndModsError, ProofNegotiationError, ProofOutcome, ProofPresentation, ProofStatus,
+        exchange_client_mods, negotiate_client_proof_and_mods,
     },
 };
 use d2_transport::{
@@ -524,4 +525,61 @@ fn a_migrating_client_keeps_its_session_and_the_prefix_slot_of_its_accept_addres
 
     drop(logon);
     assert_eq!(realm.gate.connections().total(), 0, "the exact accept-time prefix is released");
+}
+
+/// A QUIC listener with no proof gate that negotiates the plain native `profile`.
+fn gateless_realm(profile: Profile) -> (SocketAddr, ServerTrust, StopHandle, thread::JoinHandle<io::Result<()>>) {
+    let (endpoint, listener, identity) = serve();
+    let addr = endpoint.local_addr().unwrap();
+    let stop = StopHandle::default();
+    let router = {
+        let (stop, _endpoint) = (stop.clone(), endpoint);
+        thread::spawn(move || {
+            route_realm_logons_with_proof(listener, Compression::Raw, None, 8, &stop, Some(profile), None, &mut |_| Ok(()))
+        })
+    };
+    (addr, ServerTrust::Pinned { fingerprint: identity.fingerprint() }, stop, router)
+}
+
+#[test]
+fn a_gateless_listener_delivers_its_profile_and_mod_rejections_before_closing() {
+    let plain = Profile::new(95032, ALL_CAPABILITIES);
+    let (addr, trust, stop, router) = gateless_realm(plain);
+    let client = client();
+    let dial = || {
+        let conn = client.connect(addr, ALPN_GS, &trust, None).unwrap();
+        let mut stream = PeerStream::from(conn.open_bi().unwrap());
+        GsPreface::empty().write_to(&mut stream).unwrap();
+        stream.set_read_timeout(Some(WAIT)).unwrap();
+        (conn, stream)
+    };
+
+    // A client that selects another D2RX profile reads the server's rejection RESULT first.
+    for other in [Profile::new(93847, ALL_CAPABILITIES), Profile::new(95032, d2_gs::d2r::REQUIRED_CAPABILITIES)] {
+        let (conn, mut stream) = dial();
+        let mut hello = [0; PROFILE_LEN];
+        stream.read_exact(&mut hello).unwrap();
+        assert_eq!(hello, plain.hello().unwrap());
+        stream.write_all(&other.select(&other.hello().unwrap()).unwrap()).unwrap();
+        stream.flush().unwrap();
+        let mut result = [0; PROFILE_LEN];
+        stream.read_exact(&mut result).unwrap();
+        assert_eq!(other.accepted(&result).unwrap_err().kind(), io::ErrorKind::ConnectionRefused);
+        expect_rejected(&conn, &mut stream, ADMISSION_REJECTED_CODE);
+    }
+
+    // A client the mod manifest refuses reads the 0xEB rejection before the close.
+    let (conn, mut stream) = dial();
+    let refused = exchange_client_mods(&mut stream, plain, |_| ModHandshake {
+        mods: Vec::new(),
+        refusal_reason: Some("scripted refusal".to_owned()),
+    });
+    let Err(ModNegotiationError::Rejected(reject)) = refused else {
+        panic!("the client's refusal must come back as an 0xEB rejection, not a reset");
+    };
+    assert!(!reject.accepted && reject.message.contains("scripted refusal"), "{reject:?}");
+    expect_rejected(&conn, &mut stream, ADMISSION_REJECTED_CODE);
+
+    stop.request_stop();
+    router.join().unwrap().unwrap();
 }

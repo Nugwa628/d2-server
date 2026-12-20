@@ -58,14 +58,10 @@ fn enqueue_flush(state: &WriterState, writer: &Sender<Job>) -> Receiver<()> {
     let (notify, receipt) = mpsc::channel();
     assert!(state.enqueue(
         writer,
-        Job {
-            frames: vec![Frame::QueuedGroup(vec![0x07, 1, 2, 3, 4, 5])],
-            completion: Completion::Flushed {
+        Job::new(vec![Frame::QueuedGroup(vec![0x07, 1, 2, 3, 4, 5])], Completion::Flushed {
                 notifies: vec![notify],
                 load_complete: false,
-            },
-            flushed: true,
-        },
+            }, true),
     ));
     receipt
 }

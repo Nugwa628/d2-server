@@ -104,6 +104,16 @@ pub struct Config {
     pub soj_threshold: Option<NonZeroU32>,
 }
 
+impl Config {
+    /// Phase 1 of `--quic-only` talks to the realm store only over loopback.
+    pub fn check_quic_store(&self) -> io::Result<()> {
+        if matches!(self.transport, Transport::QuicOnly(_)) && !self.store_addr.ip().to_canonical().is_loopback() {
+            return Err(invalid_input("--quic-only requires a loopback --store address"));
+        }
+        Ok(())
+    }
+}
+
 /// How `serve-realm` accepts players.
 pub enum Transport {
     /// The classic TCP game listener; `advertised` is the IPv4 endpoint the realm hands out.
@@ -122,8 +132,8 @@ impl Transport {
 }
 
 pub struct QuicConfig {
-    /// `<base>.crt` and `<base>.key`, created on first use; `None` generates a fresh identity per start.
-    pub identity: Option<PathBuf>,
+    /// `<base>.crt` and `<base>.key`, created on first use: the node keeps one fingerprint across restarts.
+    pub identity: PathBuf,
     pub threads: Option<NonZeroUsize>,
     #[cfg(feature = "quic")]
     pub congestion: d2_transport::quic::CongestionControl,
@@ -766,6 +776,7 @@ pub fn serve_with_options(
         if !config.live_world {
             return Err(invalid_input("--quic-only requires the live world"));
         }
+        config.check_quic_store()?;
     }
     if shared_stash && (!config.data_root.is_native_d2r() || !config.live_world || !config.write_saves) {
         return Err(invalid_input("shared stash requires a writable native realm"));
@@ -1013,7 +1024,7 @@ impl Bound {
     fn bind_quic(listen: SocketAddr, quic: &QuicConfig) -> io::Result<Self> {
         use d2_transport::quic::QuicEndpoint;
 
-        let identity = quic_identity(quic.identity.as_deref())?;
+        let identity = quic_identity(&quic.identity)?;
         let fingerprint = identity.fingerprint();
         let (endpoint, listener) = QuicEndpoint::server(quic_server_config(listen, identity, quic))?;
         let bound = listener.local_addr()?;
@@ -1047,12 +1058,9 @@ fn quic_unavailable() -> io::Error {
 }
 
 #[cfg(feature = "quic")]
-fn quic_identity(base: Option<&Path>) -> io::Result<d2_transport::quic::Identity> {
-    use d2_transport::quic::{Identity, identity::SELF_SIGNED_NAME};
+fn quic_identity(base: &Path) -> io::Result<d2_transport::quic::Identity> {
+    use d2_transport::quic::Identity;
 
-    let Some(base) = base else {
-        return Identity::generate_self_signed(&[SELF_SIGNED_NAME.to_owned()]);
-    };
     let with_suffix = |suffix: &str| {
         let mut path = base.as_os_str().to_owned();
         path.push(suffix);
@@ -5374,7 +5382,7 @@ mod quic_binding_tests {
 
     fn quic_config(advertise: Vec<Advertise>) -> QuicConfig {
         QuicConfig {
-            identity: None,
+            identity: PathBuf::from("node"),
             threads: None,
             congestion: CongestionControl::Cubic,
             advertise,
@@ -5491,8 +5499,8 @@ mod quic_binding_tests {
     fn the_node_identity_persists_in_its_own_files() {
         let directory = tempfile::tempdir().unwrap();
         let base = directory.path().join("node");
-        let created = quic_identity(Some(&base)).unwrap();
-        let loaded = quic_identity(Some(&base)).unwrap();
+        let created = quic_identity(&base).unwrap();
+        let loaded = quic_identity(&base).unwrap();
         assert_eq!(created.fingerprint(), loaded.fingerprint());
         let private = directory.path().join(["node", ".k", "ey"].concat());
         assert!(directory.path().join("node.crt").is_file() && private.is_file());
@@ -5500,12 +5508,63 @@ mod quic_binding_tests {
             use std::os::unix::fs::PermissionsExt;
             assert_eq!(std::fs::metadata(private).unwrap().permissions().mode() & 0o777, 0o600);
         }
-        assert_ne!(quic_identity(None).unwrap().fingerprint(), quic_identity(None).unwrap().fingerprint());
+    }
+
+    fn quic_only_config(store_addr: SocketAddr) -> Config {
+        Config {
+            data_root: DataRoot::legacy("a data directory that does not exist"),
+            store_addr,
+            listen: address("127.0.0.1:0"),
+            transport: Transport::QuicOnly(quic_config(Vec::new())),
+            gsid: 7,
+            game_id: 40_001,
+            game_count: NonZeroU16::MIN,
+            labels: String::new(),
+            exit_after: None,
+            exit_on_input_end: false,
+            seats: 1,
+            game_slots: 1,
+            compression: Compression::Raw,
+            write_saves: false,
+            public_d2gs_games: BTreeMap::new(),
+            live_world: true,
+            game_seed: None,
+            soj_threshold: None,
+        }
+    }
+
+    #[test]
+    fn a_quic_only_host_takes_only_a_loopback_store() {
+        let outside = [
+            SocketAddr::from((Ipv4Addr::from(0x0808_0808), 1)),
+            SocketAddr::from((Ipv4Addr::UNSPECIFIED, 1)),
+            SocketAddr::from((Ipv6Addr::from(0x2001_0db8_0000_0000_0000_0000_0000_0001), 1)),
+            SocketAddr::from((Ipv6Addr::UNSPECIFIED, 1)),
+            SocketAddr::from((Ipv4Addr::from(0x0808_0808).to_ipv6_mapped(), 1)),
+        ];
+        for store in outside {
+            let config = quic_only_config(store);
+            let error = config.check_quic_store().unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{store}");
+            assert_eq!(error.to_string(), "--quic-only requires a loopback --store address");
+            // The refusal comes before any data is loaded and before any socket is bound.
+            let error = serve_with_options(config, false, None).unwrap_err();
+            assert_eq!(error.to_string(), "--quic-only requires a loopback --store address", "{store}");
+        }
+        for store in ["127.0.0.1:1", "[::1]:1", "[::ffff:127.0.0.1]:1"] {
+            quic_only_config(address(store)).check_quic_store().unwrap();
+        }
+        let mut tcp = quic_only_config(outside[0]);
+        tcp.transport = Transport::Tcp { advertised: None };
+        tcp.check_quic_store().unwrap();
     }
 
     #[test]
     fn a_quic_only_host_binds_no_tcp_and_registers_its_endpoint() {
-        let transport = Transport::QuicOnly(quic_config(Vec::new()));
+        let directory = tempfile::tempdir().unwrap();
+        let mut quic = quic_config(Vec::new());
+        quic.identity = directory.path().join("node");
+        let transport = Transport::QuicOnly(quic);
         let bound = Bound::bind(address("127.0.0.1:0"), &transport).unwrap();
         assert!(bound.listener.is_quic() && bound.listener.as_tcp().is_none());
         let port = bound.listener.local_addr().unwrap().port();

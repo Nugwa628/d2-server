@@ -1008,6 +1008,38 @@ mod tests {
     }
 
     #[test]
+    fn the_test_store_refuses_endpoint_writes_without_an_expiry_and_rolls_back() {
+        use d2_realm::control::gs_endpoint_key;
+        use test_store::TestStore;
+
+        let service = TestStore::start();
+        let mut store = Store::new(service.address());
+        let key = gs_endpoint_key(7);
+        let get = |store: &mut Store| {
+            store
+                .command(&[b"GET", key.as_bytes()], |reader| read_bulk(reader, 256))
+                .unwrap()
+        };
+        store
+            .command(&[b"SET", key.as_bytes(), b"first", b"PX", b"90000"], |reader| read_line(reader).map(drop))
+            .unwrap();
+        let start = service.history_len();
+        let plain: [&[&[u8]]; 3] = [
+            &[b"SET", key.as_bytes(), b"second"],
+            &[b"MSET", key.as_bytes(), b"second"],
+            &[b"INCR", key.as_bytes()],
+        ];
+        for command in plain {
+            assert!(store.command(command, |reader| read_line(reader).map(drop)).is_err(), "{command:?}");
+        }
+        assert!(service.history_since(start).iter().all(|command| !command.ok));
+        let BulkReply::Bytes(kept) = get(&mut store) else {
+            panic!("the refused writes must leave the endpoint record in place");
+        };
+        assert_eq!(kept, b"first");
+    }
+
+    #[test]
     fn fenced_save_script_preflights_each_write_before_any_mutation() {
         let script = std::str::from_utf8(SAVE_CHARACTER).unwrap();
         let (before, mutations) = script.split_once("\nredis.call(").unwrap();

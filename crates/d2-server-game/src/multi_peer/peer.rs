@@ -134,6 +134,8 @@ struct Job {
     completion: Completion,
     /// An egress flush: not counted against [`WRITER_JOBS`]; its bytes are the backlog.
     flushed: bool,
+    /// The writer batches this job's socket writes; split chunks of one send share the final chunk's choice.
+    cork: bool,
 }
 
 enum Completion {
@@ -164,14 +166,11 @@ enum Completion {
 }
 
 impl Completion {
-    /// Ordinary tick output batches its writes; everything a peer waits on goes out uncorked.
+    /// Ordinary tick output batches its writes; everything a peer waits on, bootstrap included, goes out uncorked.
     fn corks(&self) -> bool {
         match self {
-            Self::Ordinary
-            | Self::OrdinaryWritten { .. }
-            | Self::Bootstrap { .. }
-            | Self::Flushed { .. } => true,
-            Self::Readiness | Self::SetupPongs(_) | Self::Terminal { .. } => false,
+            Self::Ordinary | Self::OrdinaryWritten { .. } | Self::Flushed { .. } => true,
+            Self::Readiness | Self::SetupPongs(_) | Self::Bootstrap { .. } | Self::Terminal { .. } => false,
         }
     }
 }
@@ -293,11 +292,7 @@ pub(super) fn spawn<'scope, 'env: 'scope>(
     } else {
         Completion::Ordinary
     };
-    let ready = Job {
-        frames: ready.into_iter().collect(),
-        completion,
-        flushed: false,
-    };
+    let ready = Job::new(ready.into_iter().collect(), completion, false);
     if !ready.bounded() || !state.enqueue(&write, ready) {
         return Err(io::Error::other("could not queue peer admission frames"));
     }
@@ -356,13 +351,28 @@ pub(super) fn spawn<'scope, 'env: 'scope>(
     })
 }
 
+/// Nodes beyond one job's frame limit go ahead in plain jobs that share the final job's corking.
+fn node_jobs(mut nodes: Vec<Vec<u8>>, completion: Completion) -> Vec<Job> {
+    let cork = completion.corks();
+    let mut jobs = Vec::new();
+    while nodes.len() > MAX_WRITE_FRAMES {
+        let rest = nodes.split_off(MAX_WRITE_FRAMES);
+        let head = std::mem::replace(&mut nodes, rest);
+        let frames = head.into_iter().map(Frame::QueuedGroup).collect();
+        jobs.push(Job { cork, ..Job::new(frames, Completion::Ordinary, true) });
+    }
+    jobs.push(Job::new(nodes.into_iter().map(Frame::QueuedGroup).collect(), completion, true));
+    jobs
+}
+
 impl Job {
+    fn new(frames: Vec<Frame>, completion: Completion, flushed: bool) -> Self {
+        let cork = completion.corks();
+        Self { frames, completion, flushed, cork }
+    }
+
     fn packets(packets: Vec<ServerMessage>, completion: Completion) -> Self {
-        Self {
-            frames: packets.into_iter().map(Frame::Packet).collect(),
-            completion,
-            flushed: false,
-        }
+        Self::new(packets.into_iter().map(Frame::Packet).collect(), completion, false)
     }
 
     fn flushed_bytes(&self) -> usize {
@@ -456,28 +466,16 @@ impl PeerIo<'_> {
     }
 
     pub(super) fn send_stash(&self, batch: Vec<Vec<u8>>) -> bool {
-        self.shared_stash && (batch.is_empty() || self.queue(Job {
-            frames: vec![Frame::Stash(batch)],
-            completion: Completion::Ordinary,
-            flushed: false,
-        }))
+        self.shared_stash && (batch.is_empty() || self.queue(Job::new(vec![Frame::Stash(batch)], Completion::Ordinary, false)))
     }
 
     pub(super) fn send_mod_messages(&self, batch: Vec<Vec<u8>>) -> bool {
-        self.mod_protocol && (batch.is_empty() || self.queue(Job {
-            frames: vec![Frame::ModMessage(batch)],
-            completion: Completion::Ordinary,
-            flushed: false,
-        }))
+        self.mod_protocol && (batch.is_empty() || self.queue(Job::new(vec![Frame::ModMessage(batch)], Completion::Ordinary, false)))
     }
 
     pub(super) fn send_injected_packets(&self, batch: Vec<Vec<u8>>) -> bool {
         batch.is_empty()
-            || self.queue(Job {
-                frames: vec![Frame::InjectedPackets(batch)],
-                completion: Completion::Ordinary,
-                flushed: false,
-            })
+            || self.queue(Job::new(vec![Frame::InjectedPackets(batch)], Completion::Ordinary, false))
     }
 
     pub fn readiness_written(&self) -> bool {
@@ -598,22 +596,14 @@ impl PeerIo<'_> {
         };
         let mut frames: Vec<_> = groups.into_iter().map(Frame::QueuedGroup).collect();
         frames.extend(packets.into_iter().map(Frame::Packet));
-        self.try_queue(Job {
-            frames,
-            completion,
-            flushed: false,
-        })
+        self.try_queue(Job::new(frames, completion, false))
     }
 
     pub fn send_setup_pongs(&self, count: usize, deadline: Instant) -> bool {
         let Ok(groups) = pack_queued_messages(vec![pong(); count]) else {
             return false;
         };
-        self.queue(Job {
-            frames: groups.into_iter().map(Frame::QueuedGroup).collect(),
-            completion: Completion::SetupPongs(deadline),
-            flushed: false,
-        })
+        self.queue(Job::new(groups.into_iter().map(Frame::QueuedGroup).collect(), Completion::SetupPongs(deadline), false))
     }
 
     pub fn bootstrap(&self, load: ApplicationLoad, queue_active_pongs: bool) -> bool {
@@ -631,20 +621,12 @@ impl PeerIo<'_> {
         };
         let job = match load {
             ApplicationLoad::Ready(packets) => Job::packets(packets, completion),
-            ApplicationLoad::ReadyGrouped(packets) => Job {
-                frames: vec![Frame::Group(packets.into_boxed_slice())],
-                completion,
-                flushed: false,
-            },
+            ApplicationLoad::ReadyGrouped(packets) => Job::new(vec![Frame::Group(packets.into_boxed_slice())], completion, false),
             ApplicationLoad::ReadyQueued(packets) => {
                 let Ok(groups) = pack_queued_messages(packets) else {
                     return false;
                 };
-                Job {
-                    frames: groups.into_iter().map(Frame::QueuedGroup).collect(),
-                    completion,
-                    flushed: false,
-                }
+                Job::new(groups.into_iter().map(Frame::QueuedGroup).collect(), completion, false)
             }
             ApplicationLoad::Refused(_) => return false,
         };
@@ -689,11 +671,7 @@ impl PeerIo<'_> {
         while !packets.is_empty() {
             let rest = packets.split_off(packets.len().min(MAX_WRITE_FRAMES));
             let head = std::mem::replace(&mut packets, rest);
-            self.try_queue(Job {
-                frames: head.into_iter().map(Frame::Packet).collect(),
-                completion: Completion::Ordinary,
-                flushed: true,
-            })?;
+            self.try_queue(Job::new(head.into_iter().map(Frame::Packet).collect(), Completion::Ordinary, true))?;
         }
         Ok(())
     }
@@ -703,32 +681,11 @@ impl PeerIo<'_> {
         if !self.native_d2r {
             return self.send_direct(parts.into_iter().map(ServerMessage::SavePart).collect());
         }
-        self.try_queue(Job {
-            frames: vec![Frame::D2rSave(parts)],
-            completion: Completion::Ordinary,
-            flushed: true,
-        })
+        self.try_queue(Job::new(vec![Frame::D2rSave(parts)], Completion::Ordinary, true))
     }
 
-    fn queue_nodes(
-        &self,
-        mut nodes: Vec<Vec<u8>>,
-        completion: Completion,
-    ) -> Result<(), WriterQueueError> {
-        while nodes.len() > MAX_WRITE_FRAMES {
-            let rest = nodes.split_off(MAX_WRITE_FRAMES);
-            let head = std::mem::replace(&mut nodes, rest);
-            self.try_queue(Job {
-                frames: head.into_iter().map(Frame::QueuedGroup).collect(),
-                completion: Completion::Ordinary,
-                flushed: true,
-            })?;
-        }
-        self.try_queue(Job {
-            frames: nodes.into_iter().map(Frame::QueuedGroup).collect(),
-            completion,
-            flushed: true,
-        })
+    fn queue_nodes(&self, nodes: Vec<Vec<u8>>, completion: Completion) -> Result<(), WriterQueueError> {
+        node_jobs(nodes, completion).into_iter().try_for_each(|job| self.try_queue(job))
     }
 
     /// The save and control frames must fit one terminal job so a stop cannot interrupt
@@ -757,15 +714,11 @@ impl PeerIo<'_> {
         notifies: Vec<Sender<()>>,
     ) -> Option<Receiver<()>> {
         let (done, ack) = mpsc::channel();
-        self.queue(Job {
-            frames,
-            completion: Completion::Terminal {
+        self.queue(Job::new(frames, Completion::Terminal {
                 written: done,
                 after_readiness,
                 notifies,
-            },
-            flushed: false,
-        })
+            }, false))
         .then_some(ack)
     }
 
@@ -1070,8 +1023,8 @@ fn run_io<const NONBLOCKING_READS: bool>(
                         ..
                     }
                 );
-            // Only ordinary tick output is corked; readiness, setup pongs and terminal output go out at once.
-            let Some(completed) = (if job.completion.corks() {
+            // Only ordinary tick output is corked; readiness, bootstrap, setup pongs and terminal output go out at once.
+            let Some(completed) = (if job.cork {
                 write_job(&mut Corked::new(connection), job.frames, job.flushed, terminal, may_send, deadline, state, stop)
             } else {
                 write_job(connection, job.frames, job.flushed, terminal, may_send, deadline, state, stop)
@@ -1614,29 +1567,21 @@ mod tests {
             let (batch, batch_ack) = mpsc::channel();
             assert!(state.enqueue(
                 &writer,
-                Job {
-                    frames: vec![Frame::Packet(ordinary)],
-                    completion: Completion::OrdinaryWritten {
+                Job::new(vec![Frame::Packet(ordinary)], Completion::OrdinaryWritten {
                         notify,
                         load_complete: false,
                         observation_written: Some(observation_written),
-                    },
-                    flushed: false,
-                },
+                    }, false),
             ));
             assert!(state.enqueue(
                 &writer,
-                Job {
-                    frames: vec![Frame::Packet(ServerMessage::GameExitSuccessful(
+                Job::new(vec![Frame::Packet(ServerMessage::GameExitSuccessful(
                         s2c::GameExitSuccessful {},
-                    ))],
-                    completion: Completion::Terminal {
+                    ))], Completion::Terminal {
                         written,
                         after_readiness: false,
                         notifies: vec![batch],
-                    },
-                    flushed: false,
-                },
+                    }, false),
             ));
             assert_eq!(ordinary_ack.try_recv(), Err(TryRecvError::Empty));
             assert_eq!(observation_ack.try_recv(), Err(TryRecvError::Empty));
@@ -1738,6 +1683,15 @@ mod tests {
         let jobs = [
             (Completion::Readiness, false, 0),
             (Completion::SetupPongs(Instant::now() + Duration::from_secs(60)), false, 0),
+            (
+                Completion::Bootstrap {
+                    queue_active_pongs: false,
+                    load_complete: false,
+                    notifies: Vec::new(),
+                },
+                false,
+                0,
+            ),
             (Completion::Ordinary, false, 1),
             (
                 Completion::OrdinaryWritten {
@@ -1775,7 +1729,7 @@ mod tests {
         let mut expected = Vec::new();
         for (completion, flushed, corked) in jobs {
             expected.push(corked);
-            assert!(state.enqueue(&writer, Job { frames: vec![packet()], completion, flushed }));
+            assert!(state.enqueue(&writer, Job::new(vec![packet()], completion, flushed)));
         }
         drop(writer);
         run_io::<{ cfg!(windows) }>(
@@ -1791,6 +1745,28 @@ mod tests {
         .unwrap();
         assert_eq!(*writes.borrow(), expected);
         assert_eq!(depth.get(), 0);
+    }
+
+    #[test]
+    fn split_node_jobs_share_the_final_jobs_corking() {
+        let nodes = || vec![vec![0x55]; MAX_WRITE_FRAMES * 2 + 1];
+        let bootstrap = || Completion::Bootstrap {
+            queue_active_pongs: false,
+            load_complete: false,
+            notifies: Vec::new(),
+        };
+        let (flush_done, _flush_ack) = mpsc::channel();
+        let flushed = Completion::Flushed { notifies: vec![flush_done], load_complete: false };
+
+        let single = node_jobs(vec![vec![0x55]], bootstrap());
+        assert_eq!(single.iter().map(|job| job.cork).collect::<Vec<_>>(), [false]);
+        let split = node_jobs(nodes(), bootstrap());
+        assert_eq!(split.iter().map(|job| job.cork).collect::<Vec<_>>(), [false; 3]);
+        assert!(split.iter().all(|job| job.flushed));
+        assert!(matches!(split[2].completion, Completion::Bootstrap { .. }));
+        assert!(split[..2].iter().all(|job| matches!(job.completion, Completion::Ordinary)));
+        let split = node_jobs(nodes(), flushed);
+        assert_eq!(split.iter().map(|job| job.cork).collect::<Vec<_>>(), [true; 3]);
     }
 
     #[test]
@@ -1840,11 +1816,7 @@ mod tests {
         let (input, _inputs) = mpsc::sync_channel(FRAME_INPUTS);
         assert!(state.enqueue(
             &writer,
-            Job {
-                frames: vec![Frame::Packet(ServerMessage::RoomAdd(s2c::RoomAdd { x: 1, y: 2, area: 2 }))],
-                completion: Completion::Ordinary,
-                flushed: false,
-            },
+            Job::new(vec![Frame::Packet(ServerMessage::RoomAdd(s2c::RoomAdd { x: 1, y: 2, area: 2 }))], Completion::Ordinary, false),
         ));
         let error = run_io::<{ cfg!(windows) }>(
             &mut connection,
@@ -2226,11 +2198,7 @@ mod tests {
     fn egress_flushes_bypass_the_job_cap_and_count_as_backlog() {
         let state = WriterState::default();
         let (writer, writes) = mpsc::channel();
-        let ordinary = || Job {
-            frames: Vec::new(),
-            completion: Completion::Ordinary,
-            flushed: false,
-        };
+        let ordinary = || Job::new(Vec::new(), Completion::Ordinary, false);
         for _ in 0..WRITER_JOBS {
             assert!(state.enqueue(&writer, ordinary()));
         }
@@ -2239,11 +2207,7 @@ mod tests {
         for _ in 0..3 * WRITER_JOBS {
             assert!(state.enqueue(
                 &writer,
-                Job {
-                    frames: vec![Frame::QueuedGroup(vec![0; 300]), Frame::QueuedGroup(vec![0; 212])],
-                    completion: Completion::Ordinary,
-                    flushed: true,
-                },
+                Job::new(vec![Frame::QueuedGroup(vec![0; 300]), Frame::QueuedGroup(vec![0; 212])], Completion::Ordinary, true),
             ));
         }
         assert_eq!(state.queued.load(Ordering::Relaxed), WRITER_JOBS);
@@ -2252,11 +2216,7 @@ mod tests {
         assert_eq!(
             state.try_enqueue(
                 &writer,
-                Job {
-                    frames: vec![Frame::QueuedGroup(vec![0; 9])],
-                    completion: Completion::Ordinary,
-                    flushed: true,
-                },
+                Job::new(vec![Frame::QueuedGroup(vec![0; 9])], Completion::Ordinary, true),
             ),
             Err(WriterQueueError::Disconnected)
         );

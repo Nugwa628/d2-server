@@ -2239,8 +2239,9 @@ fn admit_stream(
                 return Admission::Closed;
             }
             if let Some(profile) = profile
-                && negotiation::negotiate(&mut socket, profile, stop, deadline).is_err()
+                && let Err(error) = negotiation::negotiate(&mut socket, profile, stop, deadline)
             {
+                crate::realm_proof::drain_rejection(&mut socket, &error, deadline);
                 return reject(quic);
             }
             (socket, None, None, slot)

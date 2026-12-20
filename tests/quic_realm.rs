@@ -51,6 +51,23 @@ fn quic_only_refuses_the_tcp_realm_proof_files() {
 }
 
 #[cfg(feature = "quic")]
+#[test]
+fn quic_only_refuses_a_missing_identity_and_a_remote_store() {
+    assert_refused(&["--quic-only"], "--quic-only requires --quic-identity BASE");
+
+    let remote = format!("{}:1", std::net::Ipv4Addr::from(0x0808_0808));
+    let output = Command::new(env!("CARGO_BIN_EXE_d2-server"))
+        .args(["serve-realm", "--data-dir", "no such data directory", "--store", &remote])
+        .args(["--gsid", "7", "--game-id", "1", "--quic-only", "--quic-identity", "node"])
+        .stdin(Stdio::null())
+        .output()
+        .expect("run d2-server");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success() && output.stdout.is_empty());
+    assert!(stderr.contains("--quic-only requires a loopback --store address"), "{stderr}");
+}
+
+#[cfg(feature = "quic")]
 mod running_host {
     use std::{
         collections::HashSet,

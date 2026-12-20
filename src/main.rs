@@ -111,7 +111,7 @@ Usage:
       [--public-d2gs-game ID NAME]...
       [--listen ADDR] [--advertise IPV4:PORT] [--huffman] [--write-saves] [--exit-after SECONDS]
       [--exit-on-input-end] [--live-world | --admission-probe] [--game-seed SEED]
-      [--quic-only [--quic-identity BASE] [--quic-threads N] [--quic-cc cubic|bbr] [--realm-proof]
+      [--quic-only --quic-identity BASE [--quic-threads N] [--quic-cc cubic|bbr] [--realm-proof]
        [--advertise ADDR|IP]... (at most 4)]
   d2-server serve-tcpip -ip ADDR[:PORT] [--d2r] [--shared-stash] [--data-dir PATH] [--data legacy|d2r] [--mod-dir PATH]
       [--realm-proof-cert PATH --realm-proof-key PATH [--realm-proof-bans PATH] [--realm-proof-ttl SECONDS]
@@ -321,9 +321,9 @@ Use serve-realm --d2r for a 3.4 private realm. Choose a separate --listen addres
 Use --admission-probe for the isolated Raw edge-backend admission probe instead of the live world.
 Use --huffman with a direct realm client that receives the backend's AF 01 greeting.
 Use --quic-only (builds with the quic feature) to host over QUIC and bind no TCP game listener: --listen
-takes any unicast address ([::]:4000 by default), --quic-identity BASE keeps the node key and certificate in
-BASE.crt and BASE.key (a fresh identity per start without it), and each --advertise (up to four) is an IP or
-ADDR:PORT clients dial. --realm-proof turns on the realm proof over QUIC; --realm-proof-cert and
+takes any unicast address ([::]:4000 by default), --quic-identity BASE (required) keeps the node key and
+certificate in BASE.crt and BASE.key so the fingerprint survives restarts, --store must be a loopback address,
+and each --advertise (up to four) is an IP or ADDR:PORT clients dial. --realm-proof turns on the realm proof over QUIC; --realm-proof-cert and
 --realm-proof-key are for TCP only. The host prints \"realm quic listening ADDR FINGERPRINT\".
 Use --game-count N to cap successful game creations on consecutive IDs starting at --game-id.
 Use --game-slots N to host up to 64 live games at once, within that lifetime limit, each with its own
@@ -1960,6 +1960,7 @@ fn parse_realm_options(
         live_world,
         game_seed,
     };
+    config.check_quic_store()?;
     Ok((config, shared_stash, realm_proof))
 }
 
@@ -2032,8 +2033,9 @@ fn realm_transport(
         .map(str::parse)
         .transpose()?
         .unwrap_or_default();
+    let identity = quic.identity.ok_or("--quic-only requires --quic-identity BASE")?;
     Ok(realm::Transport::QuicOnly(realm::QuicConfig {
-        identity: quic.identity,
+        identity,
         threads: quic.threads,
         #[cfg(feature = "quic")]
         congestion,
@@ -3857,13 +3859,14 @@ mod tests {
     fn quic_only_defaults_and_every_flag_combination() {
         use d2_transport::quic::CongestionControl;
 
-        let config = super::parse_realm_config(quic_realm_args(&["--quic-only"])).unwrap();
+        let config = super::parse_realm_config(quic_realm_args(&["--quic-only", "--quic-identity", "node"])).unwrap();
         assert_eq!(config.listen, "[::]:4000".parse::<std::net::SocketAddr>().unwrap());
         let super::realm::Transport::QuicOnly(quic) = &config.transport else {
             panic!("--quic-only selects the QUIC transport");
         };
         assert_eq!(config.transport.policy(), d2_transport::TransportPolicy::QuicOnly);
-        assert!(quic.identity.is_none() && quic.threads.is_none() && quic.advertise.is_empty());
+        assert!(quic.threads.is_none() && quic.advertise.is_empty());
+        assert_eq!(quic.identity, std::path::Path::new("node"));
         assert_eq!(quic.congestion, CongestionControl::Cubic);
 
         let config = super::parse_realm_config(quic_realm_args(&[
@@ -3898,10 +3901,12 @@ mod tests {
         );
         assert_eq!(quic.congestion, CongestionControl::Bbr);
         assert_eq!(quic.threads.map(std::num::NonZeroUsize::get), Some(3));
-        assert_eq!(quic.identity.as_deref(), Some(std::path::Path::new("keys/node")));
+        assert_eq!(quic.identity, std::path::Path::new("keys/node"));
 
         let (_, _, proof) = super::parse_realm_options(quic_realm_args(&[
             "--quic-only",
+            "--quic-identity",
+            "node",
             "--realm-proof",
             "--realm-proof-ttl",
             "20",
@@ -3928,6 +3933,58 @@ mod tests {
             (&too_many, "--quic-only accepts at most four --advertise addresses"),
         ] {
             assert_eq!(realm_error(options), expected, "{options:?}");
+        }
+    }
+
+    #[cfg(feature = "quic")]
+    #[test]
+    fn quic_only_requires_a_persistent_identity() {
+        assert_eq!(realm_error(&["--quic-only"]), "--quic-only requires --quic-identity BASE");
+        assert_eq!(
+            realm_error(&["--quic-only", "--quic-threads", "2", "--quic-cc", "bbr"]),
+            "--quic-only requires --quic-identity BASE"
+        );
+    }
+
+    #[cfg(feature = "quic")]
+    #[test]
+    fn quic_only_takes_only_a_loopback_store() {
+        use std::net::{Ipv4Addr, Ipv6Addr};
+
+        let outside = [
+            Ipv4Addr::from(0x0808_0808).to_string(),
+            Ipv4Addr::UNSPECIFIED.to_string(),
+            format!("[{}]", Ipv6Addr::from(0x2001_0db8_0000_0000_0000_0000_0000_0001)),
+            format!("[{}]", Ipv6Addr::UNSPECIFIED),
+            format!("[{}]", Ipv4Addr::from(0x0808_0808).to_ipv6_mapped()),
+        ];
+        for host in outside {
+            let store = format!("{host}:4100");
+            let args = |store: &str| {
+                ["--data-dir", "unopened fixture directory", "--store", store, "--gsid", "7", "--game-id", "40001"]
+                    .into_iter()
+                    .chain(["--quic-only", "--quic-identity", "node"])
+                    .map(OsString::from)
+                    .collect::<Vec<_>>()
+                    .into_iter()
+            };
+            match super::parse_realm_config(args(&store)) {
+                Ok(_) => panic!("--store {store} must be refused under --quic-only"),
+                Err(error) => assert_eq!(error.to_string(), "--quic-only requires a loopback --store address", "{store}"),
+            }
+            // The same store stays valid for the TCP realm.
+            let tcp = ["--data-dir", "unopened fixture directory", "--store", &store, "--gsid", "7", "--game-id", "40001"]
+                .into_iter()
+                .map(OsString::from)
+                .collect::<Vec<_>>();
+            super::parse_realm_config(tcp.into_iter()).unwrap();
+        }
+        for store in ["127.0.0.1:4100", "[::1]:4100", "[::ffff:127.0.0.1]:4100"] {
+            let args = ["--data-dir", "unopened fixture directory", "--store", store, "--gsid", "7", "--game-id", "40001", "--quic-only", "--quic-identity", "node"]
+                .into_iter()
+                .map(OsString::from)
+                .collect::<Vec<_>>();
+            super::parse_realm_config(args.into_iter()).unwrap();
         }
     }
 

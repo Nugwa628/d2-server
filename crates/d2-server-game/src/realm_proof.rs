@@ -707,15 +707,14 @@ impl RealmProofGate {
     }
 }
 
-/// The longest a rejected QUIC peer gets to take the final `0xED` result before the connection closes.
-#[cfg(feature = "quic")]
+/// The longest a rejected QUIC peer gets to take the final rejection bytes before the connection closes.
 const REJECTION_DRAIN: Duration = Duration::from_secs(2);
 /// How often a blocked QUIC read wakes to look for a host stop.
 #[cfg(feature = "quic")]
 const STOP_SLICE: Duration = Duration::from_millis(50);
 
-#[cfg(feature = "quic")]
-fn drain_rejection(stream: &mut PeerStream, error: &io::Error, deadline: Instant) {
+/// Flushes a rejection to a live peer within a bounded budget before the caller closes the connection.
+pub(crate) fn drain_rejection(stream: &mut d2_transport::PeerStream, error: &io::Error, deadline: Instant) {
     let dead = matches!(
         error.kind(),
         ErrorKind::TimedOut
