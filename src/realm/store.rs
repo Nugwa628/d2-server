@@ -5,6 +5,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+use d2_realm::control::{GS_ENDPOINT_MAX_BYTES, gs_endpoint_key};
+
 use super::wire::valid_identity;
 
 mod pair;
@@ -30,6 +32,7 @@ const CHARACTER_LENGTH: &Range<usize> = &(0x30..0x4000);
 const NATIVE_CHARACTER_LENGTH: &Range<usize> =
     &(CHARACTER_LENGTH.start..d2_gs::open_game::D2R_UPLOAD_LIMIT as usize);
 const EVENT_LIST: &[u8] = b"realmd:gsev";
+const HEARTBEAT_EXPIRY_MS: &[u8] = b"90000";
 
 // Keep revisions as strings across the script to preserve every signed 64-bit integer.
 // Validate set types before the first write because a script error does not roll back.
@@ -98,24 +101,18 @@ impl Store {
         }
     }
 
-    pub(super) fn put_heartbeat(&mut self, gsid: u32, payload: &[u8]) -> io::Result<()> {
-        if !HEARTBEAT_LENGTH.contains(&payload.len()) {
-            return Err(invalid_input("invalid realm heartbeat length"));
-        }
-        let key = hex_key("realmd:gs:", gsid);
-        let member = format!("{gsid:x}");
+    /// Registers the game server: its realmd heartbeat, and with `endpoint` its QUIC endpoint record.
+    pub(super) fn put_heartbeat(
+        &mut self,
+        gsid: u32,
+        payload: &[u8],
+        endpoint: Option<&[u8]>,
+    ) -> io::Result<()> {
+        let registration = Registration::new(gsid, payload, endpoint)?;
+        let mut commands = Vec::with_capacity(3);
+        registration.push_commands(&mut commands);
         // One round trip: the realm's exit and admission paths wait on these replies.
-        self.pipeline(
-            &[
-                &[b"SET", key.as_bytes(), payload, b"PX", b"90000"],
-                &[b"SADD", b"realmd:gs", member.as_bytes()],
-            ],
-            |reader| {
-                let stored = read_ok(reader);
-                let indexed = read_flag(reader);
-                stored.and(indexed)
-            },
-        )
+        self.pipeline(&as_slices(&commands), |reader| registration.read_replies(reader))
     }
 
     pub(super) fn pop_request(&mut self, gsid: u32) -> io::Result<Option<Vec<u8>>> {
@@ -229,42 +226,35 @@ impl Store {
         packets: &[&[u8]],
         gsid: u32,
         payload: &[u8],
+        endpoint: Option<&[u8]>,
     ) -> io::Result<()> {
         if packets.is_empty() {
-            return self.put_heartbeat(gsid, payload);
+            return self.put_heartbeat(gsid, payload, endpoint);
         }
-        if !HEARTBEAT_LENGTH.contains(&payload.len()) {
-            return Err(invalid_input("invalid realm heartbeat length"));
-        }
+        let registration = Registration::new(gsid, payload, endpoint)?;
         for packet in packets {
             check_packet_length(packet)?;
         }
-        let key = hex_key("realmd:gs:", gsid);
-        let member = format!("{gsid:x}");
         let mut push: Vec<&[u8]> = vec![b"RPUSH", EVENT_LIST];
         push.extend_from_slice(packets);
-        self.pipeline(
-            &[
-                &push,
-                &[b"LTRIM", EVENT_LIST, b"-4096", b"-1"],
-                &[b"EXPIRE", EVENT_LIST, b"3600"],
-                &[b"SET", key.as_bytes(), payload, b"PX", b"90000"],
-                &[b"SADD", b"realmd:gs", member.as_bytes()],
-            ],
-            |reader| {
-                let pushed = read_count(reader).and_then(|count| {
-                    if count < packets.len() as u64 {
-                        return Err(invalid_response());
-                    }
-                    Ok(())
-                });
-                let trimmed = read_ok(reader);
-                let expired = read_flag(reader);
-                let stored = read_ok(reader);
-                let indexed = read_flag(reader);
-                pushed.and(trimmed).and(expired).and(stored).and(indexed)
-            },
-        )
+        let mut commands = vec![
+            push,
+            vec![b"LTRIM", EVENT_LIST, b"-4096", b"-1"],
+            vec![b"EXPIRE", EVENT_LIST, b"3600"],
+        ];
+        registration.push_commands(&mut commands);
+        self.pipeline(&as_slices(&commands), |reader| {
+            let pushed = read_count(reader).and_then(|count| {
+                if count < packets.len() as u64 {
+                    return Err(invalid_response());
+                }
+                Ok(())
+            });
+            let trimmed = read_ok(reader);
+            let expired = read_flag(reader);
+            let registered = registration.read_replies(reader);
+            pushed.and(trimmed).and(expired).and(registered)
+        })
     }
 
     pub(super) fn command<T>(
@@ -296,6 +286,62 @@ impl Store {
         }
         result
     }
+}
+
+/// The registration writes of one heartbeat: the optional endpoint record, the heartbeat and its fleet index entry.
+struct Registration<'a> {
+    heartbeat_key: String,
+    member: String,
+    payload: &'a [u8],
+    endpoint: Option<(String, &'a [u8])>,
+}
+
+impl<'a> Registration<'a> {
+    fn new(gsid: u32, payload: &'a [u8], endpoint: Option<&'a [u8]>) -> io::Result<Self> {
+        if !HEARTBEAT_LENGTH.contains(&payload.len()) {
+            return Err(invalid_input("invalid realm heartbeat length"));
+        }
+        let endpoint = endpoint
+            .map(|bytes| {
+                if !(1..=GS_ENDPOINT_MAX_BYTES).contains(&bytes.len()) {
+                    return Err(invalid_input("invalid realm endpoint record length"));
+                }
+                Ok((gs_endpoint_key(gsid), bytes))
+            })
+            .transpose()?;
+        Ok(Self {
+            heartbeat_key: hex_key("realmd:gs:", gsid),
+            member: format!("{gsid:x}"),
+            payload,
+            endpoint,
+        })
+    }
+
+    /// The endpoint record goes first so a visible heartbeat never lacks it.
+    fn push_commands<'b>(&'b self, commands: &mut Vec<Vec<&'b [u8]>>) {
+        if let Some((key, bytes)) = &self.endpoint {
+            commands.push(vec![b"SET", key.as_bytes(), bytes, b"PX", HEARTBEAT_EXPIRY_MS]);
+        }
+        commands.push(vec![
+            b"SET",
+            self.heartbeat_key.as_bytes(),
+            self.payload,
+            b"PX",
+            HEARTBEAT_EXPIRY_MS,
+        ]);
+        commands.push(vec![b"SADD", b"realmd:gs", self.member.as_bytes()]);
+    }
+
+    fn read_replies(&self, reader: &mut dyn BufRead) -> io::Result<()> {
+        let endpoint = if self.endpoint.is_some() { read_ok(reader) } else { Ok(()) };
+        let stored = read_ok(reader);
+        let indexed = read_flag(reader);
+        endpoint.and(stored).and(indexed)
+    }
+}
+
+fn as_slices<'a, 'b>(commands: &'b [Vec<&'a [u8]>]) -> Vec<&'b [&'a [u8]]> {
+    commands.iter().map(Vec::as_slice).collect()
 }
 
 struct Connection {
@@ -804,10 +850,161 @@ mod tests {
                 socket.write_all(b":2\r\n+OK\r\n:1\r\n+OK\r\n:0\r\n").unwrap();
             });
             store
-                .push_events_and_heartbeat(&[b"leave", b"close"], 7, &heartbeat)
+                .push_events_and_heartbeat(&[b"leave", b"close"], 7, &heartbeat, None)
                 .unwrap();
             peer.join().unwrap();
         });
+    }
+
+    /// Runs `call` on a fresh store connection against the one exchange the fixture serves.
+    fn serve_one_exchange(
+        listener: &TcpListener,
+        expected: &[u8],
+        reply: &[u8],
+        call: impl FnOnce(&mut Store) -> io::Result<()>,
+    ) {
+        let mut store = Store::new(listener.local_addr().unwrap());
+        thread::scope(|scope| {
+            let peer = scope.spawn(|| {
+                let mut socket = expect_store_request(listener, expected);
+                socket.write_all(reply).unwrap();
+            });
+            call(&mut store).unwrap();
+            peer.join().unwrap();
+        });
+    }
+
+    fn maximal_endpoint() -> Vec<u8> {
+        use d2_realm::control::{GsEndpoint, encode_gs_endpoint};
+        let candidates = (1..=4u16)
+            .map(|index| {
+                SocketAddr::new(
+                    std::net::Ipv6Addr::new(0x2001, 0xdb8, index, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff).into(),
+                    65_535 - index,
+                )
+            })
+            .collect();
+        encode_gs_endpoint(&GsEndpoint {
+            player_hosted: false,
+            candidates,
+            node_cert_sha256: [0xa5; 32],
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn endpoint_record_is_written_with_the_heartbeat_in_one_round_trip() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let heartbeat = vec![0x5a; *HEARTBEAT_LENGTH.end()];
+        let endpoint = maximal_endpoint();
+        assert_eq!(endpoint.len(), 111);
+        let expected: Vec<u8> = [
+            encode(&[b"SET", b"gs-endpoint:7", &endpoint, b"PX", b"90000"]),
+            encode(&[b"SET", b"realmd:gs:7", &heartbeat, b"PX", b"90000"]),
+            encode(&[b"SADD", b"realmd:gs", b"7"]),
+        ]
+        .concat();
+        serve_one_exchange(&listener, &expected, b"+OK\r\n+OK\r\n:0\r\n", |store| {
+            store.put_heartbeat(7, &heartbeat, Some(&endpoint))
+        });
+
+        let packets: [&[u8]; 2] = [b"leave", b"close"];
+        let expected: Vec<u8> = [
+            encode(&[b"RPUSH", EVENT_LIST, b"leave", b"close"]),
+            encode(&[b"LTRIM", EVENT_LIST, b"-4096", b"-1"]),
+            encode(&[b"EXPIRE", EVENT_LIST, b"3600"]),
+            encode(&[b"SET", b"gs-endpoint:255", &endpoint, b"PX", b"90000"]),
+            encode(&[b"SET", b"realmd:gs:ff", &heartbeat, b"PX", b"90000"]),
+            encode(&[b"SADD", b"realmd:gs", b"ff"]),
+        ]
+        .concat();
+        serve_one_exchange(
+            &listener,
+            &expected,
+            b":2\r\n+OK\r\n:1\r\n+OK\r\n+OK\r\n:1\r\n",
+            |store| store.push_events_and_heartbeat(&packets, 255, &heartbeat, Some(&endpoint)),
+        );
+    }
+
+    #[test]
+    fn a_host_without_an_endpoint_writes_the_unchanged_commands() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let heartbeat = vec![0x5a; *HEARTBEAT_LENGTH.start()];
+        let expected: Vec<u8> = [
+            encode(&[b"SET", b"realmd:gs:7", &heartbeat, b"PX", b"90000"]),
+            encode(&[b"SADD", b"realmd:gs", b"7"]),
+        ]
+        .concat();
+        assert!(!String::from_utf8_lossy(&expected).contains("gs-endpoint"));
+        serve_one_exchange(&listener, &expected, b"+OK\r\n:1\r\n", |store| {
+            store.put_heartbeat(7, &heartbeat, None)
+        });
+    }
+
+    #[test]
+    fn endpoint_records_outside_their_bound_are_refused_before_any_write() {
+        // Nothing listens: a refused record must fail before the store is even contacted.
+        let mut store = Store::new(SocketAddr::from(([127, 0, 0, 1], 1)));
+        let heartbeat = vec![0x5a; *HEARTBEAT_LENGTH.start()];
+        for endpoint in [vec![], vec![0; d2_realm::control::GS_ENDPOINT_MAX_BYTES + 1]] {
+            let error = store.put_heartbeat(7, &heartbeat, Some(&endpoint)).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+            let error = store
+                .push_events_and_heartbeat(&[b"event"], 7, &heartbeat, Some(&endpoint))
+                .unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        }
+        let maximal = vec![0; d2_realm::control::GS_ENDPOINT_MAX_BYTES];
+        let error = store.put_heartbeat(7, &heartbeat, Some(&maximal)).unwrap_err();
+        assert_ne!(error.kind(), io::ErrorKind::InvalidInput, "the largest record passes validation");
+        let oversized_heartbeat = vec![0; *HEARTBEAT_LENGTH.end() + 1];
+        let error = store.put_heartbeat(7, &oversized_heartbeat, Some(&maximal)).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn the_endpoint_record_round_trips_and_expires_like_the_heartbeat() {
+        use d2_realm::control::{decode_gs_endpoint, gs_endpoint_key};
+        use test_store::TestStore;
+
+        let service = TestStore::start();
+        let mut store = Store::new(service.address());
+        let endpoint = maximal_endpoint();
+        // The heartbeat stays inside the realmd bound whatever the endpoint record weighs.
+        let heartbeat = vec![0x5a; *HEARTBEAT_LENGTH.end()];
+        let start = service.history_len();
+        store.put_heartbeat(7, &heartbeat, Some(&endpoint)).unwrap();
+
+        let key = gs_endpoint_key(7);
+        let stored = |store: &mut Store, key: &str| {
+            store
+                .command(&[b"GET", key.as_bytes()], |reader| read_bulk(reader, 256))
+                .unwrap()
+        };
+        let BulkReply::Bytes(read_back) = stored(&mut store, &key) else {
+            panic!("the endpoint record was not stored");
+        };
+        assert_eq!(read_back, endpoint);
+        let decoded = decode_gs_endpoint(&read_back).unwrap();
+        assert_eq!((decoded.candidates.len(), decoded.node_cert_sha256), (4, [0xa5; 32]));
+        let BulkReply::Bytes(beat) = stored(&mut store, "realmd:gs:7") else {
+            panic!("the heartbeat was not stored");
+        };
+        assert!(HEARTBEAT_LENGTH.contains(&beat.len()));
+
+        let history = service.history_since(start);
+        let expiries: Vec<_> = history
+            .iter()
+            .filter(|command| command.args[0] == b"SET")
+            .map(|command| (command.args[1].clone(), command.args[3..].to_vec(), command.ok))
+            .collect();
+        let px = vec![b"PX".to_vec(), b"90000".to_vec()];
+        assert_eq!(
+            expiries,
+            [(key.into_bytes(), px.clone(), true), (b"realmd:gs:7".to_vec(), px, true)]
+        );
     }
 
     #[test]

@@ -9,6 +9,9 @@
 mod egress_game;
 mod negotiation;
 mod peer;
+mod quic_admission;
+
+pub use quic_admission::{ADMISSION_REJECTED_CODE, CONNECTION_CAP_CODE, PREFACE_REJECTED_CODE};
 
 #[cfg(feature = "test-support")]
 pub mod queued_leave;
@@ -36,8 +39,8 @@ use crate::{
     host::StopHandle,
     in_game_dispatch::{FIRST_SETUP_ID, GameActivity},
     session::{
-        ADMISSION_TIMEOUT, ApplicationLoad, IdleWatchdog, JoinTicket, MAX_REPLIES_PER_PEER,
-        RealmCatalogue, SOCKET_POLL, SessionEnd, graceful_leave_tail, greet_connection,
+        ApplicationLoad, IdleWatchdog, JoinTicket, MAX_REPLIES_PER_PEER,
+        RealmCatalogue, SOCKET_POLL, SessionEnd, admission_timeout, graceful_leave_tail, greet_connection,
         hosted_games, is_intrinsic_hotkey_bind, pack_graceful_leave_queue, pong,
         realm_catalogue_messages,
     },
@@ -1266,6 +1269,8 @@ struct Catalogue<'a> {
     open_d2r_profile: Option<d2_gs::d2r::Profile>,
     /// Optional TLS 1.3 + `bnet-crypt-vm` realm proof gate.
     realm_proof: Option<Arc<crate::realm_proof::RealmProofGate>>,
+    /// Fallback per-prefix QUIC connection cap when no proof gate is configured.
+    quic_caps: Arc<crate::realm_proof::ConnectionCaps>,
     ticket: Option<&'a JoinTicket>,
     realm_catalogue: Option<Arc<RealmCatalogue>>,
     occupied: AtomicU16,
@@ -1916,7 +1921,7 @@ fn run_loop<'scope, 'env: 'scope>(
             catalogue.publish(sessions.len() + 1);
             let ready = admitted.ticket.readiness(application.game_flags(peer));
             let idle = admitted.ticket.idle_watchdog(elapsed_millis());
-            let join_deadline = Instant::now() + ADMISSION_TIMEOUT;
+            let join_deadline = Instant::now() + admission_timeout(connection.is_quic());
             match peer::spawn(
                 scope,
                 connection,
@@ -2125,8 +2130,8 @@ fn accept_pending<'scope, 'env: 'scope>(
     next_id: &mut u64,
     catalogue: &'env Catalogue<'env>,
 ) -> io::Result<Option<Pending<'scope>>> {
-    let socket = match stop.while_running(|| listener.accept()) {
-        Some(Ok((socket, _))) => socket,
+    let accepted = match stop.while_running(|| quic_admission::accept(listener)) {
+        Some(Ok(accepted)) => accepted,
         Some(Err(error))
             if matches!(
                 error.kind(),
@@ -2138,15 +2143,30 @@ fn accept_pending<'scope, 'env: 'scope>(
         Some(Err(error)) => return Err(error),
         None => return Ok(None),
     };
+    let quic_peer = accepted.is_quic();
+    // The slot is keyed by the address seen now: a later migration never re-keys it.
+    let slot = if quic_peer {
+        let caps = catalogue
+            .realm_proof
+            .as_deref()
+            .map_or(&catalogue.quic_caps, |gate| gate.connections());
+        let slot = quic_admission::claim_slot(caps, accepted.quic(), accepted.remote);
+        if slot.is_none() {
+            return Ok(None);
+        }
+        slot
+    } else {
+        None
+    };
     let id = ConnectionId(*next_id);
     *next_id = next_id
         .checked_add(1)
         .ok_or_else(|| io::Error::other("connection IDs exhausted"))?;
-    let deadline = Instant::now() + ADMISSION_TIMEOUT;
+    let deadline = Instant::now() + admission_timeout(quic_peer);
     let handler = thread::Builder::new()
         .name("d2r-multi-admission".into())
         .spawn_scoped(scope, move || {
-            admit(socket, compression, policy, stop, deadline, catalogue)
+            admit(accepted, slot, compression, policy, stop, deadline, catalogue)
         })?;
     Ok(Some(Pending {
         id,
@@ -2156,7 +2176,33 @@ fn accept_pending<'scope, 'env: 'scope>(
 }
 
 fn admit(
+    accepted: quic_admission::Accepted,
+    slot: Option<crate::realm_proof::ConnectionSlot>,
+    compression: Compression,
+    policy: AdmissionPolicy<'_>,
+    stop: &StopHandle,
+    deadline: Instant,
+    catalogue: &Catalogue<'_>,
+) -> Admission {
+    let Some((stream, quic)) = quic_admission::open_stream(accepted) else {
+        return Admission::Closed;
+    };
+    admit_stream(stream, quic.as_ref(), slot, compression, policy, stop, deadline, catalogue)
+}
+
+/// Closes the QUIC connection with a nonzero code before the dropped stream can close it with code 0.
+fn reject(quic: Option<&quic_admission::QuicHandle>) -> Admission {
+    if let Some(quic) = quic {
+        quic.close(quic_admission::ADMISSION_REJECTED_CODE, b"admission closed");
+    }
+    Admission::Closed
+}
+
+#[allow(clippy::too_many_arguments)]
+fn admit_stream(
     mut socket: PeerStream,
+    quic: Option<&quic_admission::QuicHandle>,
+    slot: Option<crate::realm_proof::ConnectionSlot>,
     compression: Compression,
     policy: AdmissionPolicy<'_>,
     stop: &StopHandle,
@@ -2168,37 +2214,69 @@ fn admit(
         AdmissionPolicy::Open(_) => catalogue.open_d2r_profile,
         AdmissionPolicy::Fixed(_) => None,
     };
-    let (socket, verified_login, session_guard) = if let Some(gate) = catalogue.realm_proof.as_deref() {
+    let (socket, verified_login, session_guard, connection_slot) = if socket.is_quic() {
+        if let Some(gate) = catalogue.realm_proof.as_deref() {
+            let Some(profile) = profile else {
+                return reject(quic);
+            };
+            let Ok((login, guard)) =
+                quic_admission::negotiate(&mut socket, quic, gate, profile, slot, stop, deadline)
+            else {
+                return reject(quic);
+            };
+            (socket, Some(login), Some(guard), None)
+        } else {
+            let Some(conn) = quic else {
+                return reject(quic);
+            };
+            if quic_admission::read_preface(
+                &mut socket,
+                conn,
+                deadline.saturating_duration_since(Instant::now()),
+            )
+            .is_err()
+            {
+                return Admission::Closed;
+            }
+            if let Some(profile) = profile
+                && negotiation::negotiate(&mut socket, profile, stop, deadline).is_err()
+            {
+                return reject(quic);
+            }
+            (socket, None, None, slot)
+        }
+    } else if let Some(gate) = catalogue.realm_proof.as_deref() {
         let Some(profile) = profile else {
-            return Admission::Closed;
+            return reject(quic);
         };
         let manifest = crate::mods::active_mod_manifest();
-        // The proof gate bridges TCP sockets only.
+        // The TLS bridge serves TCP sockets only.
         let Ok(tcp) = socket.into_tcp() else {
-            return Admission::Closed;
+            return reject(quic);
         };
         let Ok((bridged, login, guard)) =
             gate.authenticate_and_bridge(tcp, profile, &manifest, stop, deadline)
         else {
-            return Admission::Closed;
+            return reject(quic);
         };
-        (PeerStream::from(bridged), Some(login), Some(guard))
+        (PeerStream::from(bridged), Some(login), Some(guard), None)
     } else {
         if let Some(profile) = profile
             && negotiation::negotiate(&mut socket, profile, stop, deadline).is_err()
         {
-            return Admission::Closed;
+            return reject(quic);
         }
-        (socket, None, None)
+        (socket, None, None, None)
     };
     if socket.set_nonblocking(false).is_err() {
-        return Admission::Closed;
+        return reject(quic);
     }
     let Ok(mut connection) = greet_connection(socket, compression, Some(deadline)) else {
-        return Admission::Closed;
+        return reject(quic);
     };
     connection.verified_login = verified_login;
     connection._session_guard = session_guard;
+    connection._connection_slot = connection_slot;
     connection.shared_stash = profile.is_some_and(d2_gs::d2r::Profile::shared_stash);
     connection.difficulty_scaling =
         profile.is_some_and(|p| p.supports(d2_gs::d2r::CAP_DIFFICULTY_SCALING));
@@ -2234,7 +2312,7 @@ fn admit(
                         }
                     }
                 }
-                return Admission::Closed;
+                return reject(quic);
             }
             Ok(Receive::Message(ClientMessage::NewGame(request)))
                 if matches!(policy, AdmissionPolicy::Open(_)) =>
@@ -2242,7 +2320,7 @@ fn admit(
                 if connection.restore_session_timeouts(SOCKET_POLL).is_ok() {
                     return Admission::Open(OpenLogon::Create(request), connection);
                 }
-                return Admission::Closed;
+                return reject(quic);
             }
             // Before logon there is no registered client to ping, join an act or leave.
             Ok(
@@ -2259,7 +2337,7 @@ fn admit(
             Ok(Receive::Undecoded(_)) => {}
             Ok(Receive::Message(ClientMessage::JoinList(_))) => {
                 if catalogue.send(&mut connection, stop, deadline).is_err() {
-                    return Admission::Closed;
+                    return reject(quic);
                 }
             }
             Err(error)
@@ -2267,10 +2345,10 @@ fn admit(
                     error.kind(),
                     io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
                 ) => {}
-            _ => return Admission::Closed,
+            _ => return reject(quic),
         }
     }
-    Admission::Closed
+    reject(quic)
 }
 
 fn retire_finished(
@@ -4219,6 +4297,8 @@ mod tests {
     mod open_flush_tests;
     mod open_leave_tests;
     mod open_stop_tests;
+    #[cfg(feature = "quic")]
+    mod quic_admission;
     use std::{
         io::{Read, Write},
         time::Duration,
@@ -4226,8 +4306,9 @@ mod tests {
 
     use d2_gs::d2gs_messages::c2s;
 
-    use crate::session::tests::{
-        LeaveFixture, intrinsic_hotkey_bind, leave_test_wire, queued_leave_fixtures,
+    use crate::session::{
+        ADMISSION_TIMEOUT,
+        tests::{LeaveFixture, intrinsic_hotkey_bind, leave_test_wire, queued_leave_fixtures},
     };
 
     use super::*;

@@ -32,6 +32,14 @@ use egress_frames::EgressFrames;
 
 pub(crate) const SOCKET_POLL: Duration = Duration::from_millis(4);
 pub(crate) const ADMISSION_TIMEOUT: Duration = Duration::from_secs(5);
+/// Admission budget of a QUIC realm connection: a cold WAN join takes about six round trips plus a Retry.
+pub const QUIC_ADMISSION_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// The admission budget for a connection: single player and LAN TCP keep [`ADMISSION_TIMEOUT`].
+pub(crate) const fn admission_timeout(quic: bool) -> Duration {
+    if quic { QUIC_ADMISSION_TIMEOUT } else { ADMISSION_TIMEOUT }
+}
+
 const MAX_REALM_PRE_LOGON_PEERS: usize = 4;
 const MAX_COMMANDS_PER_FRAME: usize = 128;
 pub(crate) const MAX_REPLIES_PER_PEER: usize = 128;

@@ -269,6 +269,7 @@ pub struct Connection<S> {
     pub(crate) mod_protocol: bool,
     pub(crate) verified_login: Option<crate::realm_proof::VerifiedLogin>,
     pub(crate) _session_guard: Option<crate::realm_proof::ActiveSessionGuard>,
+    pub(crate) _connection_slot: Option<crate::realm_proof::ConnectionSlot>,
     // Prefix received before the writer completed the load, including partial frames.
     before_load: usize,
     input: Vec<u8>,
@@ -292,6 +293,7 @@ impl<S: Read + Write> Connection<S> {
             mod_protocol: false,
             verified_login: None,
             _session_guard: None,
+            _connection_slot: None,
             before_load: 0,
             input: Vec::new(),
             codebook: (compression == Compression::Huffman).then(Codebook::default),
@@ -302,6 +304,14 @@ impl<S: Read + Write> Connection<S> {
     /// The verified `bnet-crypt-vm` login attached when `CAP_REALM_PROOF` authenticated this stream.
     pub fn verified_login(&self) -> Option<&crate::realm_proof::VerifiedLogin> {
         self.verified_login.as_ref()
+    }
+
+    /// True when this connection runs over a QUIC stream.
+    pub(crate) fn is_quic(&self) -> bool
+    where
+        S: d2_transport::PeerSocket,
+    {
+        self.stream.is_quic()
     }
 
     /// Receive the next packet. EOF between packets returns None.

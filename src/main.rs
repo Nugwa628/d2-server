@@ -7,7 +7,7 @@ use std::{
     fs,
     io::{self, Write},
     net::{SocketAddr, TcpListener},
-    num::NonZeroU16,
+    num::{NonZeroU16, NonZeroUsize},
     ops::Range,
     path::PathBuf,
     process::ExitCode,
@@ -111,6 +111,8 @@ Usage:
       [--public-d2gs-game ID NAME]...
       [--listen ADDR] [--advertise IPV4:PORT] [--huffman] [--write-saves] [--exit-after SECONDS]
       [--exit-on-input-end] [--live-world | --admission-probe] [--game-seed SEED]
+      [--quic-only [--quic-identity BASE] [--quic-threads N] [--quic-cc cubic|bbr] [--realm-proof]
+       [--advertise ADDR|IP]... (at most 4)]
   d2-server serve-tcpip -ip ADDR[:PORT] [--d2r] [--shared-stash] [--data-dir PATH] [--data legacy|d2r] [--mod-dir PATH]
       [--realm-proof-cert PATH --realm-proof-key PATH [--realm-proof-bans PATH] [--realm-proof-ttl SECONDS]
        [--realm-proof-login-limit N]]
@@ -318,6 +320,11 @@ Use serve-realm --d2r for a 3.4 private realm. Choose a separate --listen addres
 --data, --mod-dir, --config-dir and --d2r-unverified-build.
 Use --admission-probe for the isolated Raw edge-backend admission probe instead of the live world.
 Use --huffman with a direct realm client that receives the backend's AF 01 greeting.
+Use --quic-only (builds with the quic feature) to host over QUIC and bind no TCP game listener: --listen
+takes any unicast address ([::]:4000 by default), --quic-identity BASE keeps the node key and certificate in
+BASE.crt and BASE.key (a fresh identity per start without it), and each --advertise (up to four) is an IP or
+ADDR:PORT clients dial. --realm-proof turns on the realm proof over QUIC; --realm-proof-cert and
+--realm-proof-key are for TCP only. The host prints \"realm quic listening ADDR FINGERPRINT\".
 Use --game-count N to cap successful game creations on consecutive IDs starting at --game-id.
 Use --game-slots N to host up to 64 live games at once, within that lifetime limit, each with its own
 world and frame clock behind the one game listener. The admission probe hosts one or two games at once.
@@ -1195,6 +1202,8 @@ struct RealmProofCliOptions {
     ttl_secs: Option<u16>,
     login_limit: Option<std::num::NonZeroUsize>,
     require_rotw: bool,
+    /// `serve-realm --realm-proof`: the proof over QUIC, which has no certificate of its own.
+    quic: bool,
 }
 
 impl RealmProofCliOptions {
@@ -1294,6 +1303,26 @@ impl RealmProofCliOptions {
             }
             _ => Err("realm proof requires both --realm-proof-cert and --realm-proof-key".into()),
         }
+    }
+
+    /// The gate of a QUIC realm, which authenticates over the connection's own TLS 1.3 exporter.
+    fn build_quic(
+        &self,
+    ) -> Result<std::sync::Arc<d2_server::realm_proof::RealmProofGate>, Box<dyn Error>> {
+        let bans = match &self.bans {
+            Some(path) => d2_server::realm_proof::BanList::from_file(path)?,
+            None => d2_server::realm_proof::BanList::new(),
+        };
+        let login_limit = self
+            .login_limit
+            .unwrap_or_else(|| std::thread::available_parallelism().unwrap_or(NonZeroUsize::MIN));
+        Ok(std::sync::Arc::new(d2_server::realm_proof::RealmProofGate::new_quic(
+            bans,
+            self.ttl_secs
+                .unwrap_or(d2_server::realm_proof::DEFAULT_CHALLENGE_TTL_SECS),
+            login_limit,
+            self.require_rotw,
+        )))
     }
 }
 
@@ -1685,7 +1714,11 @@ fn parse_tcpip_config(
 
 fn serve_realm(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Error>> {
     let (config, shared_stash, realm_proof_opts) = parse_realm_options(args)?;
-    let realm_proof = realm_proof_opts.build(false)?;
+    let realm_proof = if realm_proof_opts.quic {
+        Some(realm_proof_opts.build_quic()?)
+    } else {
+        realm_proof_opts.build(false)?
+    };
     realm::serve_with_options(config, shared_stash, realm_proof)?;
     Ok(())
 }
@@ -1705,8 +1738,12 @@ fn parse_realm_options(
     let mut realm_proof = RealmProofCliOptions::default();
     let mut mod_dir = None;
     let mut store_addr = None;
-    let mut listen = SocketAddr::from(([127, 0, 0, 1], 4000));
-    let mut advertised = None;
+    let mut listen = None;
+    let mut advertise = Vec::new();
+    let mut quic_only = false;
+    let mut quic_identity = None;
+    let mut quic_threads = None;
+    let mut quic_cc = None;
     let mut gsid = None;
     let mut game_id = None;
     let mut game_count = NonZeroU16::MIN;
@@ -1723,6 +1760,20 @@ fn parse_realm_options(
     let mut game_seed = None;
     while let Some(arg) = args.next() {
         if realm_proof.parse_option(&arg, &mut args, true)? {
+            continue;
+        }
+        if arg == "--quic-only" {
+            if quic_only {
+                return Err("serve-realm accepts --quic-only only once".into());
+            }
+            quic_only = true;
+            continue;
+        }
+        if arg == "--realm-proof" {
+            if realm_proof.quic {
+                return Err("serve-realm accepts --realm-proof only once".into());
+            }
+            realm_proof.quic = true;
             continue;
         }
         if arg == "--shared-stash" {
@@ -1772,8 +1823,27 @@ fn parse_realm_options(
             Some("--data") => data_kind = Some(data_kind_option(Some(value))?),
             Some("--mod-dir" | "--config-dir") => mod_dir = Some(PathBuf::from(value)),
             Some("--store") => store_addr = Some(text()?.parse()?),
-            Some("--listen") => listen = text()?.parse()?,
-            Some("--advertise") => advertised = Some(text()?.parse()?),
+            Some("--listen") => {
+                let address: SocketAddr = text()?.parse()?;
+                d2_transport::udp::validate_endpoint_ip(address.ip())?;
+                listen = Some(address);
+            }
+            Some("--advertise") => advertise.push(parse_advertise(text()?)?),
+            Some("--quic-identity") => {
+                if quic_identity.replace(PathBuf::from(value)).is_some() {
+                    return Err("--quic-identity may only be specified once".into());
+                }
+            }
+            Some("--quic-threads") => {
+                if quic_threads.replace(text()?.parse::<NonZeroUsize>()?).is_some() {
+                    return Err("--quic-threads may only be specified once".into());
+                }
+            }
+            Some("--quic-cc") => {
+                if quic_cc.replace(text()?.to_owned()).is_some() {
+                    return Err("--quic-cc may only be specified once".into());
+                }
+            }
             Some("--gsid") => gsid = Some(text()?.parse()?),
             Some("--game-id") => game_id = Some(text()?.parse()?),
             Some("--game-count") => game_count = text()?.parse()?,
@@ -1822,6 +1892,19 @@ fn parse_realm_options(
     if shared_stash && !write_saves {
         return Err("--shared-stash requires --write-saves on serve-realm".into());
     }
+    let transport = realm_transport(
+        quic_only,
+        RealmQuicOptions { identity: quic_identity, threads: quic_threads, congestion: quic_cc },
+        advertise,
+        &realm_proof,
+    )?;
+    let listen = listen.unwrap_or_else(|| {
+        if quic_only {
+            SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, 4000))
+        } else {
+            SocketAddr::from(([127, 0, 0, 1], 4000))
+        }
+    });
     if live_world && admission_probe {
         return Err("--admission-probe cannot be combined with --live-world".into());
     }
@@ -1861,7 +1944,7 @@ fn parse_realm_options(
         data_root,
         store_addr: store_addr.ok_or("serve-realm requires --store ADDR")?,
         listen,
-        advertised,
+        transport,
         gsid: gsid.ok_or("serve-realm requires --gsid N")?,
         game_id: game_id.ok_or("serve-realm requires --game-id N")?,
         game_count,
@@ -1881,6 +1964,82 @@ fn parse_realm_options(
 }
 
 
+struct RealmQuicOptions {
+    identity: Option<PathBuf>,
+    threads: Option<NonZeroUsize>,
+    congestion: Option<String>,
+}
+
+/// An `--advertise` value: `IP` (the bound port follows) or `IP:PORT`, `[V6]` and `[V6]:PORT`.
+fn parse_advertise(text: &str) -> Result<realm::Advertise, Box<dyn Error>> {
+    let (host, port) = d2_transport::udp::parse_host_port(text, 0)?;
+    let ip: std::net::IpAddr = host
+        .parse()
+        .map_err(|_| format!("--advertise needs an IP address, not {host:?}"))?;
+    d2_transport::udp::validate_endpoint_ip(ip)?;
+    Ok(match port {
+        0 => realm::Advertise::Host(ip),
+        port => realm::Advertise::Endpoint(SocketAddr::new(ip, port)),
+    })
+}
+
+/// Checks every transport flag before any socket is bound, so a refused combination never listens.
+fn realm_transport(
+    quic_only: bool,
+    quic: RealmQuicOptions,
+    advertise: Vec<realm::Advertise>,
+    proof: &RealmProofCliOptions,
+) -> Result<realm::Transport, Box<dyn Error>> {
+    if !quic_only {
+        for (given, flag) in [
+            (quic.identity.is_some(), "--quic-identity"),
+            (quic.threads.is_some(), "--quic-threads"),
+            (quic.congestion.is_some(), "--quic-cc"),
+            (proof.quic, "--realm-proof"),
+        ] {
+            if given {
+                return Err(format!("{flag} requires --quic-only").into());
+            }
+        }
+        let advertised = match advertise.last() {
+            None => None,
+            Some(realm::Advertise::Endpoint(SocketAddr::V4(address))) => Some(*address),
+            Some(_) => return Err("--advertise needs IPV4:PORT without --quic-only".into()),
+        };
+        return Ok(realm::Transport::Tcp { advertised });
+    }
+    if !cfg!(feature = "quic") {
+        return Err("--quic-only needs a build with the quic feature".into());
+    }
+    if proof.cert.is_some() || proof.key.is_some() {
+        return Err("--realm-proof-cert and --realm-proof-key are for TCP realms; --quic-only uses --realm-proof".into());
+    }
+    if !proof.quic
+        && (proof.bans.is_some()
+            || proof.ttl_secs.is_some()
+            || proof.login_limit.is_some()
+            || proof.require_rotw)
+    {
+        return Err("realm proof options require --realm-proof with --quic-only".into());
+    }
+    if advertise.len() > d2_realm::control::GS_ENDPOINT_MAX_CANDIDATES {
+        return Err("--quic-only accepts at most four --advertise addresses".into());
+    }
+    #[cfg(feature = "quic")]
+    let congestion = quic
+        .congestion
+        .as_deref()
+        .map(str::parse)
+        .transpose()?
+        .unwrap_or_default();
+    Ok(realm::Transport::QuicOnly(realm::QuicConfig {
+        identity: quic.identity,
+        threads: quic.threads,
+        #[cfg(feature = "quic")]
+        congestion,
+        advertise,
+    }))
+}
 
 #[cfg(test)]
 mod tests {
@@ -3635,6 +3794,143 @@ mod tests {
         );
     }
 
+    fn quic_realm_args(options: &[&str]) -> std::vec::IntoIter<OsString> {
+        ["--data-dir", "unopened fixture directory", "--store", "127.0.0.1:1", "--gsid", "7", "--game-id", "40001"]
+            .into_iter()
+            .chain(options.iter().copied())
+            .map(OsString::from)
+            .collect::<Vec<_>>()
+            .into_iter()
+    }
+
+    fn realm_error(options: &[&str]) -> String {
+        match super::parse_realm_config(quic_realm_args(options)) {
+            Ok(_) => panic!("{options:?} must be refused"),
+            Err(error) => error.to_string(),
+        }
+    }
+
+    #[test]
+    fn tcp_realm_flags_stay_what_they_were() {
+        let multicast = "[ff02::1]:4000";
+        let broadcast = format!("{}:4000", std::net::Ipv4Addr::BROADCAST);
+        for (options, expected) in [
+            (&["--quic-identity", "node"][..], "--quic-identity requires --quic-only"),
+            (&["--quic-threads", "2"], "--quic-threads requires --quic-only"),
+            (&["--quic-cc", "bbr"], "--quic-cc requires --quic-only"),
+            (&["--realm-proof"], "--realm-proof requires --quic-only"),
+            (&["--advertise", "127.0.0.1"], "--advertise needs IPV4:PORT without --quic-only"),
+            (&["--advertise", "[::1]:4000"], "--advertise needs IPV4:PORT without --quic-only"),
+            (&["--listen", multicast], "ff02::1 is not a unicast endpoint address"),
+            (&["--listen", &broadcast], &format!("{} is not a unicast endpoint address", std::net::Ipv4Addr::BROADCAST)),
+        ] {
+            assert_eq!(realm_error(options), expected, "{options:?}");
+        }
+        let tcp = super::parse_realm_config(quic_realm_args(&[])).unwrap();
+        assert_eq!(tcp.listen, std::net::SocketAddr::from(([127, 0, 0, 1], 4000)));
+        assert_eq!(tcp.transport.policy(), d2_transport::TransportPolicy::Tcp);
+        let last_wins = super::parse_realm_config(quic_realm_args(&[
+            "--advertise",
+            "127.0.0.1:4001",
+            "--advertise",
+            "127.0.0.1:4002",
+        ]))
+        .unwrap();
+        let super::realm::Transport::Tcp { advertised: Some(advertised) } = last_wins.transport else {
+            panic!("a TCP realm keeps its IPv4 endpoint");
+        };
+        assert_eq!(advertised.port(), 4002);
+    }
+
+    #[cfg(not(feature = "quic"))]
+    #[test]
+    fn quic_only_is_refused_without_the_quic_feature() {
+        assert_eq!(realm_error(&["--quic-only"]), "--quic-only needs a build with the quic feature");
+        assert_eq!(
+            realm_error(&["--quic-only", "--listen", "[::]:0"]),
+            "--quic-only needs a build with the quic feature"
+        );
+    }
+
+    #[cfg(feature = "quic")]
+    #[test]
+    fn quic_only_defaults_and_every_flag_combination() {
+        use d2_transport::quic::CongestionControl;
+
+        let config = super::parse_realm_config(quic_realm_args(&["--quic-only"])).unwrap();
+        assert_eq!(config.listen, "[::]:4000".parse::<std::net::SocketAddr>().unwrap());
+        let super::realm::Transport::QuicOnly(quic) = &config.transport else {
+            panic!("--quic-only selects the QUIC transport");
+        };
+        assert_eq!(config.transport.policy(), d2_transport::TransportPolicy::QuicOnly);
+        assert!(quic.identity.is_none() && quic.threads.is_none() && quic.advertise.is_empty());
+        assert_eq!(quic.congestion, CongestionControl::Cubic);
+
+        let config = super::parse_realm_config(quic_realm_args(&[
+            "--quic-only",
+            "--listen",
+            "127.0.0.1:0",
+            "--advertise",
+            "127.0.0.1",
+            "--advertise",
+            "[::1]:4100",
+            "--advertise",
+            "[::1]",
+            "--quic-cc",
+            "bbr",
+            "--quic-threads",
+            "3",
+            "--quic-identity",
+            "keys/node",
+        ]))
+        .unwrap();
+        assert_eq!(config.listen, "127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap());
+        let super::realm::Transport::QuicOnly(quic) = config.transport else {
+            panic!("--quic-only selects the QUIC transport");
+        };
+        assert_eq!(
+            quic.advertise,
+            [
+                super::realm::Advertise::Host("127.0.0.1".parse().unwrap()),
+                super::realm::Advertise::Endpoint("[::1]:4100".parse().unwrap()),
+                super::realm::Advertise::Host("::1".parse().unwrap()),
+            ]
+        );
+        assert_eq!(quic.congestion, CongestionControl::Bbr);
+        assert_eq!(quic.threads.map(std::num::NonZeroUsize::get), Some(3));
+        assert_eq!(quic.identity.as_deref(), Some(std::path::Path::new("keys/node")));
+
+        let (_, _, proof) = super::parse_realm_options(quic_realm_args(&[
+            "--quic-only",
+            "--realm-proof",
+            "--realm-proof-ttl",
+            "20",
+            "--realm-proof-require-rotw",
+        ]))
+        .unwrap();
+        assert!(proof.quic && proof.cert.is_none() && proof.key.is_none());
+
+        let multicast = "ff02::1";
+        let crowded = ["--advertise", "[::1]:1", "--advertise", "[::1]:2", "--advertise", "[::1]:3", "--advertise", "[::1]:4", "--advertise", "[::1]:5"];
+        let mut too_many = vec!["--quic-only"];
+        too_many.extend(crowded);
+        for (options, expected) in [
+            (&["--quic-only", "--realm-proof-cert", "cert.pem"][..], "--realm-proof-cert and --realm-proof-key are for TCP realms; --quic-only uses --realm-proof"),
+            (&["--quic-only", "--realm-proof-key", "key.pem"], "--realm-proof-cert and --realm-proof-key are for TCP realms; --quic-only uses --realm-proof"),
+            (&["--quic-only", "--realm-proof-ttl", "20"], "realm proof options require --realm-proof with --quic-only"),
+            (&["--quic-only", "--realm-proof", "--realm-proof"], "serve-realm accepts --realm-proof only once"),
+            (&["--quic-only", "--quic-only"], "serve-realm accepts --quic-only only once"),
+            (&["--quic-only", "--quic-cc", "reno"], "unknown congestion control \"reno\" (expected cubic or bbr)"),
+            (&["--quic-only", "--quic-threads", "0"], "number would be zero for non-zero type"),
+            (&["--quic-only", "--advertise", multicast], "ff02::1 is not a unicast endpoint address"),
+            (&["--quic-only", "--advertise", "realm.example.org"], "--advertise needs an IP address, not \"realm.example.org\""),
+            (&["--quic-only", "--listen", "[ff02::1]:4000"], "ff02::1 is not a unicast endpoint address"),
+            (&too_many, "--quic-only accepts at most four --advertise addresses"),
+        ] {
+            assert_eq!(realm_error(options), expected, "{options:?}");
+        }
+    }
+
     #[test]
     fn public_d2gs_games_require_explicit_exact_bindings() {
         let realm_args = |options: &[&str]| {
@@ -3681,7 +3977,10 @@ mod tests {
         let with_endpoint =
             super::parse_realm_config(realm_args(&["--advertise", "127.0.0.1:4000"])).unwrap();
         assert!(with_endpoint.public_d2gs_games.is_empty());
-        assert!(with_endpoint.advertised.is_some());
+        assert!(matches!(
+            with_endpoint.transport,
+            super::realm::Transport::Tcp { advertised: Some(_) }
+        ));
 
         let option = "--public-d2gs-game";
         let config = super::parse_realm_config(realm_args(&[

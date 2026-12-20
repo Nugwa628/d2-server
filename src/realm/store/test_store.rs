@@ -518,7 +518,10 @@ impl Engine {
 
     fn execute(&mut self, cmd: &[Bytes]) -> StoreResult<Reply> {
         let keys: BTreeSet<&Bytes> = declared_keys(cmd)?.into_iter().collect();
-        if keys.iter().any(|key| !key.starts_with(b"realmd:")) {
+        if keys
+            .iter()
+            .any(|key| !key.starts_with(b"realmd:") && !key.starts_with(b"gs-endpoint:"))
+        {
             return Err("key outside realm namespace");
         }
         self.expire(Instant::now());

@@ -24,10 +24,10 @@
 //!   native D2R listeners remain byte-identical with zero probes and zero TLS overhead.
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs,
     io::{self, ErrorKind, Read, Write},
-    net::{Ipv4Addr, Shutdown, TcpListener, TcpStream},
+    net::{IpAddr, Ipv4Addr, Shutdown, TcpListener, TcpStream},
     num::NonZeroUsize,
     path::Path,
     sync::{Arc, Mutex},
@@ -43,6 +43,9 @@ use d2_gs::d2r::{
 use d2_realm_tls::{
     build_tls_server_config, export_server_channel_binding, load_pem_certs, load_pem_private_key,
 };
+#[cfg(feature = "quic")]
+use d2_transport::PeerStream;
+use d2_transport::limits::AddrKey;
 use rustls::{ServerConfig, ServerConnection};
 
 use crate::{host::StopHandle, session::SOCKET_POLL};
@@ -199,6 +202,7 @@ impl SessionRegistry {
             Some(ActiveSessionGuard {
                 registry: Arc::clone(self),
                 user_hash,
+                _slot: None,
             })
         } else {
             None
@@ -221,11 +225,19 @@ impl SessionRegistry {
 pub struct ActiveSessionGuard {
     registry: Arc<SessionRegistry>,
     user_hash: [u8; 32],
+    // Released with the session so a QUIC connection holds its source-prefix slot for its whole life.
+    _slot: Option<ConnectionSlot>,
 }
 
 impl ActiveSessionGuard {
     pub const fn user_hash(&self) -> &[u8; 32] {
         &self.user_hash
+    }
+
+    #[cfg(feature = "quic")]
+    pub(crate) fn holding(mut self, slot: Option<ConnectionSlot>) -> Self {
+        self._slot = slot;
+        self
     }
 }
 
@@ -233,6 +245,78 @@ impl Drop for ActiveSessionGuard {
     fn drop(&mut self) {
         let mut active = self.registry.active.lock().unwrap_or_else(|e| e.into_inner());
         active.remove(&self.user_hash);
+    }
+}
+
+/// Default cap on simultaneous QUIC connections per source prefix (IPv4 /32, IPv6 /64); CGNAT-safe.
+pub const DEFAULT_MAX_CONNECTIONS_PER_PREFIX: usize = 64;
+
+/// Concurrent QUIC connection counts per source prefix, keyed by the address seen at accept time.
+pub struct ConnectionCaps {
+    limit: NonZeroUsize,
+    active: Mutex<HashMap<AddrKey, usize>>,
+}
+
+impl ConnectionCaps {
+    pub fn new(limit: NonZeroUsize) -> Self {
+        Self {
+            limit,
+            active: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Claims a slot for `ip`'s prefix, or `None` at the cap; the slot releases the same prefix whatever the peer's address becomes.
+    pub fn try_acquire(self: &Arc<Self>, ip: IpAddr) -> Option<ConnectionSlot> {
+        let key = AddrKey::of(ip);
+        let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        let count = active.entry(key).or_insert(0);
+        if *count >= self.limit.get() {
+            return None;
+        }
+        *count += 1;
+        Some(ConnectionSlot {
+            caps: Arc::clone(self),
+            key,
+        })
+    }
+
+    /// Connections currently holding a slot in `ip`'s prefix.
+    pub fn count(&self, ip: IpAddr) -> usize {
+        let active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        active.get(&AddrKey::of(ip)).copied().unwrap_or(0)
+    }
+
+    pub fn total(&self) -> usize {
+        let active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        active.values().sum()
+    }
+
+    pub const fn limit(&self) -> usize {
+        self.limit.get()
+    }
+}
+
+impl Default for ConnectionCaps {
+    fn default() -> Self {
+        Self::new(NonZeroUsize::new(DEFAULT_MAX_CONNECTIONS_PER_PREFIX).expect("the default cap is nonzero"))
+    }
+}
+
+/// RAII claim on one source prefix's connection cap; releases the exact prefix recorded at accept time.
+pub struct ConnectionSlot {
+    caps: Arc<ConnectionCaps>,
+    key: AddrKey,
+}
+
+impl Drop for ConnectionSlot {
+    fn drop(&mut self) {
+        let mut active = self.caps.active.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(count) = active.get_mut(&self.key) {
+            *count -= 1;
+            if *count == 0 {
+                active.remove(&self.key);
+            }
+        }
     }
 }
 
@@ -308,12 +392,24 @@ impl BanList {
 /// Complete server-side TLS 1.3 + `bnet-crypt-vm` v2 proof gate shared across accepted connections.
 #[derive(Clone)]
 pub struct RealmProofGate {
-    tls_config: Arc<ServerConfig>,
+    // `None` on a QUIC-only gate, which refuses every TCP connection.
+    tls_config: Option<Arc<ServerConfig>>,
     verifier: Arc<dyn RealmProofVerifier>,
     sessions: Arc<SessionRegistry>,
     bans: Arc<BanList>,
+    connections: Arc<ConnectionCaps>,
     require_rotw_dlc: bool,
     ttl_secs: u16,
+}
+
+fn validate_ttl(ttl_secs: u16) -> io::Result<()> {
+    if ttl_secs == 0 || ttl_secs > d2_gs::d2r::MAX_PROOF_TTL_SECS {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            "realm proof TTL must be between 1 and 300 seconds",
+        ));
+    }
+    Ok(())
 }
 
 impl RealmProofGate {
@@ -356,17 +452,54 @@ impl RealmProofGate {
         require_rotw_dlc: bool,
         ttl_secs: u16,
     ) -> io::Result<Self> {
-        if ttl_secs == 0 || ttl_secs > d2_gs::d2r::MAX_PROOF_TTL_SECS {
-            return Err(io::Error::new(
-                ErrorKind::InvalidInput,
-                "realm proof TTL must be between 1 and 300 seconds",
-            ));
-        }
+        validate_ttl(ttl_secs)?;
         Ok(Self {
-            tls_config,
+            tls_config: Some(tls_config),
             verifier,
             sessions,
             bans,
+            connections: Arc::default(),
+            require_rotw_dlc,
+            ttl_secs,
+        })
+    }
+
+    /// Build a QUIC-only production gate on the bundled `bnet-crypt-vm` image; it refuses TCP connections.
+    ///
+    /// # Panics
+    /// When the bundled VM image cannot load or `challenge_ttl_secs` is outside 1 to 300.
+    pub fn new_quic(
+        bans: BanList,
+        challenge_ttl_secs: u16,
+        login_limit: NonZeroUsize,
+        require_rotw_dlc: bool,
+    ) -> Self {
+        let verifier = EmbeddedVmVerifier::new(Some(login_limit)).expect("the bundled bnet-crypt-vm image loads");
+        Self::quic_with_verifier(
+            Arc::new(verifier),
+            Arc::new(SessionRegistry::new()),
+            Arc::new(bans),
+            require_rotw_dlc,
+            challenge_ttl_secs,
+        )
+        .expect("the realm proof challenge TTL is between 1 and 300 seconds")
+    }
+
+    /// Build a QUIC-only gate with an explicit verifier, session registry, and ban list.
+    pub fn quic_with_verifier(
+        verifier: Arc<dyn RealmProofVerifier>,
+        sessions: Arc<SessionRegistry>,
+        bans: Arc<BanList>,
+        require_rotw_dlc: bool,
+        ttl_secs: u16,
+    ) -> io::Result<Self> {
+        validate_ttl(ttl_secs)?;
+        Ok(Self {
+            tls_config: None,
+            verifier,
+            sessions,
+            bans,
+            connections: Arc::default(),
             require_rotw_dlc,
             ttl_secs,
         })
@@ -376,13 +509,20 @@ impl RealmProofGate {
     /// with an updated `require_rotw_dlc` flag (e.g., per hosted game edition in `serve-control`).
     pub fn with_require_rotw_dlc(&self, require_rotw_dlc: bool) -> Self {
         Self {
-            tls_config: Arc::clone(&self.tls_config),
+            tls_config: self.tls_config.clone(),
             verifier: Arc::clone(&self.verifier),
             sessions: Arc::clone(&self.sessions),
             bans: Arc::clone(&self.bans),
+            connections: Arc::clone(&self.connections),
             require_rotw_dlc,
             ttl_secs: self.ttl_secs,
         }
+    }
+
+    /// Replaces the per-prefix QUIC connection cap; clones made afterwards share the new counters.
+    pub fn with_connection_cap(mut self, per_prefix: NonZeroUsize) -> Self {
+        self.connections = Arc::new(ConnectionCaps::new(per_prefix));
+        self
     }
 
     pub fn sessions(&self) -> &Arc<SessionRegistry> {
@@ -391,6 +531,10 @@ impl RealmProofGate {
 
     pub fn bans(&self) -> &Arc<BanList> {
         &self.bans
+    }
+
+    pub fn connections(&self) -> &Arc<ConnectionCaps> {
+        &self.connections
     }
 
     pub const fn require_rotw_dlc(&self) -> bool {
@@ -418,9 +562,15 @@ impl RealmProofGate {
                 "RealmProofGate requires a profile with CAP_REALM_PROOF",
             ));
         }
+        let Some(tls_config) = &self.tls_config else {
+            return Err(io::Error::new(
+                ErrorKind::PermissionDenied,
+                "a QUIC-only realm proof gate refuses TCP connections",
+            ));
+        };
         let _ = socket.set_nodelay(true);
         socket.set_nonblocking(true)?;
-        let mut conn = ServerConnection::new(Arc::clone(&self.tls_config))
+        let mut conn = ServerConnection::new(Arc::clone(tls_config))
             .map_err(|err| io::Error::other(format!("TLS server connection init failed: {err}")))?;
 
         let mut io_socket = DeadlineSocket {
@@ -433,9 +583,6 @@ impl RealmProofGate {
 
         let mut admitted: Option<(VerifiedLogin, ActiveSessionGuard)> = None;
         let ttl = Duration::from_secs(u64::from(self.ttl_secs));
-        let require_rotw = self.require_rotw_dlc;
-        let sessions = &self.sessions;
-        let bans = &self.bans;
         let ttl_secs = self.ttl_secs;
 
         let negotiation = self.verifier.run_challenge(exporter, ttl, &mut |nonce, authorize| {
@@ -445,32 +592,9 @@ impl RealmProofGate {
                 &mut tls_stream,
                 profile,
                 &challenge,
-                |pres| match authorize(&pres.proof, &pres.token, &pres.machine_hash) {
-                    Err(vm_status) => ProofResult::from_vm_status(vm_status),
-                    Ok(login) => {
-                        if bans.is_banned(&login.user_hash) {
-                            return ProofResult::rejected(
-                                ProofStatus::InvalidProof,
-                                "account is banned from this realm",
-                            );
-                        }
-                        if require_rotw && !login.has_rotw_dlc() {
-                            return ProofResult::rejected(
-                                ProofStatus::EntitlementMissing,
-                                "Reign of the Warlock DLC entitlement required",
-                            );
-                        }
-                        match sessions.try_acquire(login.user_hash) {
-                            Some(guard) => {
-                                admitted = Some((login, guard));
-                                ProofResult::accepted()
-                            }
-                            None => ProofResult::rejected(
-                                ProofStatus::DuplicateIdentity,
-                                "account already has an active session",
-                            ),
-                        }
-                    }
+                |pres| {
+                    let authorized = authorize(&pres.proof, &pres.token, &pres.machine_hash);
+                    self.verdict(authorized, &mut admitted)
                 },
                 manifest,
             )
@@ -493,6 +617,171 @@ impl RealmProofGate {
         let ext_socket = io_socket.socket;
         let app_socket = spawn_tls_bridge(conn, ext_socket, stop.clone())?;
         Ok((app_socket, login, guard))
+    }
+
+    /// The final `0xED` result for the VM's answer; an admitted login is recorded with its session lease.
+    fn verdict(
+        &self,
+        authorized: Result<VerifiedLogin, u32>,
+        admitted: &mut Option<(VerifiedLogin, ActiveSessionGuard)>,
+    ) -> ProofResult {
+        let login = match authorized {
+            Ok(login) => login,
+            Err(vm_status) => return ProofResult::from_vm_status(vm_status),
+        };
+        if self.bans.is_banned(&login.user_hash) {
+            return ProofResult::rejected(ProofStatus::InvalidProof, "account is banned from this realm");
+        }
+        if self.require_rotw_dlc && !login.has_rotw_dlc() {
+            return ProofResult::rejected(
+                ProofStatus::EntitlementMissing,
+                "Reign of the Warlock DLC entitlement required",
+            );
+        }
+        match self.sessions.try_acquire(login.user_hash) {
+            Some(guard) => {
+                *admitted = Some((login, guard));
+                ProofResult::accepted()
+            }
+            None => ProofResult::rejected(
+                ProofStatus::DuplicateIdentity,
+                "account already has an active session",
+            ),
+        }
+    }
+
+    /// Authenticates one QUIC stream natively (no TLS bridge) on its connection's own exporter; a rejection is flushed before it returns.
+    #[cfg(feature = "quic")]
+    pub(crate) fn authenticate_quic(
+        &self,
+        stream: &mut PeerStream,
+        conn: &d2_transport::quic::QuicConn,
+        profile: Profile,
+        manifest: &ModManifest,
+        stop: &StopHandle,
+        deadline: Instant,
+    ) -> io::Result<(VerifiedLogin, ActiveSessionGuard)> {
+        if !profile.supports(CAP_REALM_PROOF) {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                "RealmProofGate requires a profile with CAP_REALM_PROOF",
+            ));
+        }
+        let exporter = conn.channel_binding()?;
+        let previous_read = stream.read_timeout()?;
+        let mut admitted: Option<(VerifiedLogin, ActiveSessionGuard)> = None;
+        let ttl = Duration::from_secs(u64::from(self.ttl_secs));
+        let ttl_secs = self.ttl_secs;
+        let negotiation = self.verifier.run_challenge(exporter, ttl, &mut |nonce, authorize| {
+            let challenge = ProofChallenge::new(ttl_secs, nonce);
+            let mut io_stream = PeerDeadline {
+                stream: &mut *stream,
+                stop,
+                deadline,
+            };
+            negotiate_server_with_proof_and_mods(
+                &mut io_stream,
+                profile,
+                &challenge,
+                |pres| {
+                    let authorized = authorize(&pres.proof, &pres.token, &pres.machine_hash);
+                    self.verdict(authorized, &mut admitted)
+                },
+                manifest,
+            )
+            .map(|_| ())
+        });
+        if let Err(err) = negotiation {
+            drain_rejection(stream, &err, deadline);
+            return Err(err);
+        }
+        let Some(admission) = admitted else {
+            return Err(io::Error::new(
+                ErrorKind::PermissionDenied,
+                "realm proof accepted without verified login state",
+            ));
+        };
+        stream.set_read_timeout(previous_read)?;
+        stream.set_write_timeout(None)?;
+        Ok(admission)
+    }
+}
+
+/// The longest a rejected QUIC peer gets to take the final `0xED` result before the connection closes.
+#[cfg(feature = "quic")]
+const REJECTION_DRAIN: Duration = Duration::from_secs(2);
+/// How often a blocked QUIC read wakes to look for a host stop.
+#[cfg(feature = "quic")]
+const STOP_SLICE: Duration = Duration::from_millis(50);
+
+#[cfg(feature = "quic")]
+fn drain_rejection(stream: &mut PeerStream, error: &io::Error, deadline: Instant) {
+    let dead = matches!(
+        error.kind(),
+        ErrorKind::TimedOut
+            | ErrorKind::ConnectionAborted
+            | ErrorKind::ConnectionReset
+            | ErrorKind::NotConnected
+            | ErrorKind::BrokenPipe
+            | ErrorKind::UnexpectedEof
+    );
+    if !dead {
+        let budget = deadline.saturating_duration_since(Instant::now()).min(REJECTION_DRAIN);
+        let _ = stream.finish_and_drain(budget);
+    }
+}
+
+/// A blocking QUIC stream bounded by the admission deadline and the host stop.
+#[cfg(feature = "quic")]
+struct PeerDeadline<'a> {
+    stream: &'a mut PeerStream,
+    stop: &'a StopHandle,
+    deadline: Instant,
+}
+
+#[cfg(feature = "quic")]
+impl PeerDeadline<'_> {
+    fn remaining(&self) -> io::Result<Duration> {
+        if self.stop.is_requested() {
+            return Err(ErrorKind::ConnectionAborted.into());
+        }
+        let remaining = self.deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(ErrorKind::TimedOut.into());
+        }
+        Ok(remaining)
+    }
+}
+
+#[cfg(feature = "quic")]
+impl Read for PeerDeadline<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        loop {
+            let remaining = self.remaining()?;
+            self.stream.set_read_timeout(Some(remaining.min(STOP_SLICE)))?;
+            match self.stream.read(buf) {
+                Err(err) if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted) => {}
+                result => return result,
+            }
+        }
+    }
+}
+
+#[cfg(feature = "quic")]
+impl Write for PeerDeadline<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        loop {
+            let remaining = self.remaining()?;
+            self.stream.set_write_timeout(Some(remaining))?;
+            match self.stream.write(buf) {
+                Err(err) if err.kind() == ErrorKind::Interrupted => {}
+                result => return result,
+            }
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.stream.flush()
     }
 }
 
@@ -749,4 +1038,96 @@ fn pump_tls_loop(
     }
     let _ = local.shutdown(Shutdown::Both);
     let _ = ext.shutdown(Shutdown::Both);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn caps(limit: usize) -> Arc<ConnectionCaps> {
+        Arc::new(ConnectionCaps::new(NonZeroUsize::new(limit).unwrap()))
+    }
+
+    fn ip(text: &str) -> IpAddr {
+        text.parse().unwrap()
+    }
+
+    #[test]
+    fn the_cap_counts_per_prefix_and_releases_on_drop() {
+        let caps = caps(2);
+        let a = caps.try_acquire(ip("203.0.113.7")).unwrap();
+        let b = caps.try_acquire(ip("203.0.113.7")).unwrap();
+        assert!(caps.try_acquire(ip("203.0.113.7")).is_none());
+        let other = caps.try_acquire(ip("203.0.113.8")).expect("another IPv4 address has its own prefix");
+        assert_eq!(caps.count(ip("203.0.113.7")), 2);
+        drop(a);
+        assert_eq!(caps.count(ip("203.0.113.7")), 1);
+        let c = caps.try_acquire(ip("203.0.113.7")).unwrap();
+        drop((b, c));
+        assert_eq!(caps.count(ip("203.0.113.7")), 0);
+        assert_eq!(caps.total(), 1, "only the other address's slot is left");
+        drop(other);
+        assert_eq!(caps.total(), 0);
+    }
+
+    #[test]
+    fn mapped_and_native_ipv4_share_a_prefix_and_ipv6_counts_per_64() {
+        let caps = caps(2);
+        let _a = caps.try_acquire(ip("::ffff:198.51.100.1")).unwrap();
+        let _b = caps.try_acquire(ip("198.51.100.1")).unwrap();
+        assert!(caps.try_acquire(ip("::ffff:198.51.100.1")).is_none());
+
+        let _c = caps.try_acquire(ip("2001:db8:1:2::1")).unwrap();
+        let _d = caps.try_acquire(ip("2001:db8:1:2:ffff::9")).unwrap();
+        assert!(caps.try_acquire(ip("2001:db8:1:2::3")).is_none(), "one /64 is one prefix");
+        let _e = caps.try_acquire(ip("2001:db8:1:3::1")).expect("the next /64 is another");
+    }
+
+    #[test]
+    fn a_slot_releases_the_prefix_it_was_acquired_for() {
+        let caps = caps(1);
+        let slot = caps.try_acquire(ip("192.0.2.1")).unwrap();
+        // The peer address changing later cannot re-key the slot: only the recorded key is released.
+        let other = caps.try_acquire(ip("192.0.2.2")).unwrap();
+        drop(slot);
+        assert_eq!(caps.count(ip("192.0.2.1")), 0);
+        assert_eq!(caps.count(ip("192.0.2.2")), 1);
+        drop(other);
+        assert_eq!(caps.total(), 0);
+    }
+
+    #[test]
+    fn a_quic_gate_has_no_tls_and_clones_share_the_counters() {
+        let gate = RealmProofGate::quic_with_verifier(
+            Arc::new(EmbeddedVmVerifier::new(None).unwrap()),
+            Arc::new(SessionRegistry::new()),
+            Arc::new(BanList::new()),
+            false,
+            DEFAULT_CHALLENGE_TTL_SECS,
+        )
+        .unwrap();
+        assert!(gate.tls_config.is_none());
+        let clone = gate.with_require_rotw_dlc(true);
+        assert!(clone.tls_config.is_none() && clone.require_rotw_dlc());
+        let _slot = gate.connections().try_acquire(ip("192.0.2.9")).unwrap();
+        assert_eq!(clone.connections().total(), 1);
+        assert_eq!(gate.connections().limit(), DEFAULT_MAX_CONNECTIONS_PER_PREFIX);
+        assert!(
+            RealmProofGate::quic_with_verifier(
+                Arc::new(EmbeddedVmVerifier::new(None).unwrap()),
+                Arc::new(SessionRegistry::new()),
+                Arc::new(BanList::new()),
+                false,
+                0,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn new_quic_builds_a_production_gate() {
+        let gate = RealmProofGate::new_quic(BanList::new(), 30, NonZeroUsize::new(4).unwrap(), true);
+        assert!(gate.tls_config.is_none() && gate.require_rotw_dlc());
+        assert!(gate.bans().is_empty());
+    }
 }
