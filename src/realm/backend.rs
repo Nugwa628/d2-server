@@ -162,9 +162,9 @@ impl RespRealmBackend {
     }
 
     /// Only the native listener accepts larger save images.
-    pub(super) fn new_native(address: SocketAddr) -> Self {
+    pub(super) fn new_native(address: SocketAddr, expected_save_version: u32) -> Self {
         Self {
-            store: Store::new_native(address),
+            store: Store::new_native(address, expected_save_version),
         }
     }
 }

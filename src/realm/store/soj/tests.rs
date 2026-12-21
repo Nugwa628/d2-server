@@ -317,7 +317,7 @@ fn native_store_bounds_both_images_and_leaves_oversized_replies_unread() {
     for (mut store, limit) in [
         (Store::new(address), 0x4000),
         (
-            Store::new_native(address),
+            Store::new_native(address, d2_save::d2r::DEFAULT_VERSION),
             d2_gs::open_game::D2R_UPLOAD_LIMIT as usize,
         ),
     ] {
@@ -351,7 +351,7 @@ fn native_store_bounds_both_images_and_leaves_oversized_replies_unread() {
 fn native_store_fences_large_saves_and_sale_retries() {
     let seller = Seller::new();
     let account = seller.account.as_bytes();
-    let mut store = Store::new_native(seller.fixture.address());
+    let mut store = Store::new_native(seller.fixture.address(), d2_save::d2r::DEFAULT_VERSION);
     store.soj_test_namespace = Some(seller.fixture.namespace.clone());
     let original = vec![0x55; d2_gs::open_game::D2R_UPLOAD_LIMIT as usize - 1];
     let mut updated = original.clone();

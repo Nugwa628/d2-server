@@ -69,6 +69,7 @@ return redis.call('GET', KEYS[2])
 pub(super) struct Store {
     address: SocketAddr,
     character_length: &'static Range<usize>,
+    native_save_version: Option<u32>,
     connection: Option<BufReader<Connection>>,
     #[cfg(test)]
     soj_test_namespace: Option<String>,
@@ -79,6 +80,7 @@ impl Store {
         Self {
             address,
             character_length: CHARACTER_LENGTH,
+            native_save_version: None,
             connection: None,
             #[cfg(test)]
             soj_test_namespace: None,
@@ -86,9 +88,10 @@ impl Store {
     }
 
     /// Only the native listener accepts larger save images. Admission checks their contents.
-    pub(super) fn new_native(address: SocketAddr) -> Self {
+    pub(super) fn new_native(address: SocketAddr, expected_save_version: u32) -> Self {
         Self {
             character_length: NATIVE_CHARACTER_LENGTH,
+            native_save_version: Some(expected_save_version),
             ..Self::new(address)
         }
     }

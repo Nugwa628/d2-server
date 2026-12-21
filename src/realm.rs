@@ -1214,11 +1214,19 @@ pub fn serve_with_options(
     Ok(None)
 }
 
+const fn expected_native_save_version(profile: d2_tables::DataProfile) -> u32 {
+    if profile.is_extended() {
+        d2_save::d2r::EXTENDED_VERSION
+    } else {
+        d2_save::d2r::DEFAULT_VERSION
+    }
+}
+
 fn resp_backend(store_addr: Option<SocketAddr>, data_root: &DataRoot) -> io::Result<Box<dyn RealmBackend>> {
     let store = store_addr
         .ok_or_else(|| invalid_input("a realm host needs a --store address"))?;
     Ok(Box::new(if data_root.is_native_d2r() {
-        RespRealmBackend::new_native(store)
+        RespRealmBackend::new_native(store, expected_native_save_version(data_root.data_profile()))
     } else {
         RespRealmBackend::new(store)
     }))
@@ -6691,5 +6699,102 @@ mod bound_listener_tests {
         assert!(!bound.listener.is_quic() && bound.listener.as_tcp().is_some());
         assert!(bound.endpoint.is_none());
         assert_eq!(bound.heartbeat_addr.port(), bound.listener.local_addr().unwrap().port());
+    }
+
+    #[test]
+    fn resp_backend_wires_expected_save_version_from_data_profile() {
+        use d2_save::d2r::{DEFAULT_VERSION, EXTENDED_VERSION, game_version};
+        use d2_tables::DataProfile;
+
+        fn native_image(version: u32, edition: u8, tag: u8) -> Vec<u8> {
+            let mut bytes = vec![0; 403];
+            bytes[4..8].copy_from_slice(&version.to_le_bytes());
+            bytes[0x14] = 0x20;
+            bytes[0xF8] = edition;
+            bytes[40] = tag;
+            bytes
+        }
+
+        let service = store::test_store::TestStore::start();
+        let addr = service.address();
+        let mut seeder = store::Store::new(addr);
+        let v105_before = native_image(DEFAULT_VERSION, game_version::WARLOCK, 1);
+        let v105_after = native_image(DEFAULT_VERSION, game_version::WARLOCK, 2);
+        let ext_before = native_image(EXTENDED_VERSION, game_version::EXPANSION, 3);
+        let ext_after = native_image(EXTENDED_VERSION, game_version::EXPANSION, 4);
+
+        seeder
+            .command(
+                &[
+                    b"MSET",
+                    b"realmd:char:Acct:VanillaHero",
+                    &v105_before,
+                    b"realmd:charver:Acct/VanillaHero",
+                    b"5",
+                    b"realmd:char:Acct:ExtHero",
+                    &ext_before,
+                    b"realmd:charver:Acct/ExtHero",
+                    b"7",
+                ],
+                |reader| reader.skip_until(b'\n').map(drop),
+            )
+            .unwrap();
+
+        let vanilla_root = DataRoot::native_d2r("base")
+            .with_data_profile(DataProfile::D2r34Vanilla)
+            .unwrap();
+        let mut vanilla = resp_backend(Some(addr), &vanilla_root).unwrap();
+        let stash = vanilla
+            .load_pair(b"Acct", b"VanillaHero", 5, &v105_before)
+            .unwrap()
+            .unwrap();
+        assert_eq!(stash, backend::LoadedStash { version: 0, bytes: Vec::new() });
+        assert_eq!(
+            vanilla
+                .save_pair(b"Acct", b"VanillaHero", 5, &v105_before, &v105_after, &stash, b"vs", None)
+                .unwrap(),
+            backend::PairSaveOutcome::Stored { character: 6, stash: 1 }
+        );
+        assert_eq!(
+            vanilla
+                .load_pair(b"Acct", b"ExtHero", 7, &ext_before)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+
+        let extended_root = DataRoot::native_d2r("base")
+            .with_data_profile(DataProfile::D2r34Extended)
+            .unwrap();
+        let mut extended = resp_backend(Some(addr), &extended_root).unwrap();
+        let stash = extended
+            .load_pair(b"Acct", b"ExtHero", 7, &ext_before)
+            .unwrap()
+            .unwrap();
+        assert_eq!(stash, backend::LoadedStash { version: 0, bytes: Vec::new() });
+        assert_eq!(
+            extended
+                .save_pair(b"Acct", b"ExtHero", 7, &ext_before, &ext_after, &stash, b"es", None)
+                .unwrap(),
+            backend::PairSaveOutcome::Stored { character: 8, stash: 1 }
+        );
+        assert_eq!(
+            extended
+                .load_pair(b"Acct", b"VanillaHero", 6, &v105_after)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+
+        let mut legacy = resp_backend(Some(addr), &DataRoot::legacy("base")).unwrap();
+        for (name, rev, image) in [
+            (b"VanillaHero".as_slice(), 6, v105_after.as_slice()),
+            (b"ExtHero".as_slice(), 8, ext_after.as_slice()),
+        ] {
+            assert_eq!(
+                legacy.load_pair(b"Acct", name, rev, image).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput
+            );
+        }
     }
 }

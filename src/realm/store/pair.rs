@@ -13,18 +13,18 @@ use super::{
 #[cfg(test)]
 mod tests;
 
-/// Fixed header length and `ladder_v104.game_version` byte offset in a v105 `.d2s` save.
-const V105_HEADER_LEN: usize = 403;
-const V105_GAME_VERSION_OFFSET: usize = 0xF8;
+/// Fixed header length and `ladder_v104.game_version` byte offset in a v104+ native `.d2s` save.
+const NATIVE_HEADER_LEN: usize = 403;
+const NATIVE_GAME_VERSION_OFFSET: usize = 0xF8;
 
-fn mode(image: &[u8]) -> io::Result<&'static [u8]> {
+fn mode(image: &[u8], expected_save_version: u32) -> io::Result<&'static [u8]> {
     if !NATIVE_CHARACTER_LENGTH.contains(&image.len())
-        || image.len() < V105_HEADER_LEN
-        || image[4..8] != 105u32.to_le_bytes()
+        || image.len() < NATIVE_HEADER_LEN
+        || image[4..8] != expected_save_version.to_le_bytes()
     {
         return Err(invalid_input("invalid native pair character"));
     }
-    let edition = image[V105_GAME_VERSION_OFFSET];
+    let edition = image[NATIVE_GAME_VERSION_OFFSET];
     let status = u16::from(image[0x14]);
     Ok(match (
         edition,
@@ -63,11 +63,14 @@ impl Store {
         revision: u64,
         original: &[u8],
     ) -> io::Result<Option<LoadedStash>> {
-        if self.character_length != NATIVE_CHARACTER_LENGTH || revision > i64::MAX as u64 {
+        let Some(expected_save_version) = self.native_save_version else {
+            return Err(invalid_input("invalid native pair lookup"));
+        };
+        if revision > i64::MAX as u64 {
             return Err(invalid_input("invalid native pair lookup"));
         }
         let [cv, blob] = character_keys(account, character)?;
-        let [sv, stash] = stash_keys(account, mode(original)?);
+        let [sv, stash] = stash_keys(account, mode(original, expected_save_version)?);
         self.command(&[b"D2PAIR.LOAD1", &cv, &blob, &sv, &stash], |reader| {
             read_pair(reader, revision, original)
         })
@@ -86,11 +89,13 @@ impl Store {
         updated: &[u8],
         sale: Option<(SojScope, SojSale)>,
     ) -> io::Result<PairSaveOutcome> {
+        let Some(expected_save_version) = self.native_save_version else {
+            return Err(invalid_input("invalid native pair save"));
+        };
         let request = self.save_request(account, character, revision, original, snapshot)?;
-        let partition = mode(original)?;
+        let partition = mode(original, expected_save_version)?;
         let lengths = 1..NATIVE_CHARACTER_LENGTH.end;
-        if self.character_length != NATIVE_CHARACTER_LENGTH
-            || mode(snapshot)? != partition
+        if mode(snapshot, expected_save_version)? != partition
             || stash.version >= i64::MAX as u64
             || !lengths.contains(&updated.len())
             || !(stash.version == 0 && stash.bytes.is_empty()

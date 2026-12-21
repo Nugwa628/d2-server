@@ -420,3 +420,119 @@ fn a_dropped_link_is_redialed_with_the_adopted_generation() {
     assert!(matches!(conn.next(), ControlFrame::GamesSnapshot { .. }));
     assert!(node.exit_reason().is_none());
 }
+
+#[test]
+fn link_backend_load_pair_accepts_extended_version_save_and_stash() {
+    use crate::realm::backend::{LoadedStash, RealmBackend};
+
+    let node_identity = Identity::generate_self_signed(&["node.test".to_owned()]).unwrap();
+    let hub = hub_for(&node_identity);
+    let mut node = start_node(&hub, &node_identity);
+    let (mut conn, hello) = HubConn::accept(&hub);
+    conn.welcome(&hello, 1);
+    assert!(matches!(conn.next_raw(), ControlFrame::GamesSnapshot { .. }));
+    conn.ack_first_heartbeat();
+    wait_unfenced(&node);
+
+    let open = GameOpen {
+        game_uid: GAME,
+        local_id: 1,
+        mgen: 0,
+        name: "ext".into(),
+        difficulty: 0,
+        game_flags: 1,
+        creator_level: 1,
+        level_difference: 0,
+        max_players: 8,
+    };
+    node.open_game(open, [0; 32]).unwrap();
+    assert!(matches!(conn.next(), ControlFrame::GameOpen(g) if g.game_uid == GAME));
+
+    let hub_now = unix_ms();
+    let nonce = [9u8; 16];
+    let identity_ref = identity_ref_from_user_hash(&USER_HASH);
+    let body = TicketBody {
+        hardcore: false,
+        ladder: false,
+        edition: d2_save::d2r::game_version::EXPANSION,
+        issued_ms: hub_now,
+        ttl_ms: TICKET_TTL_MS,
+        nonce,
+        lease_id: 1,
+        lease_epoch: 1,
+        node_id: encode_node_id("node-a").unwrap(),
+        node_cert_sha256: node_identity.fingerprint(),
+        gsid: 7,
+        game_uid: GAME,
+        request_id: 5,
+        account_ref: [1; 16],
+        character: encode_character_name("Hero").unwrap(),
+        mod_manifest_sha256: MANIFEST,
+        incarnation: [0x44; 16],
+        identity_ref,
+        dev_menu: false,
+    };
+    let ticket = signer().sign(&body).unwrap().to_vec();
+    conn.send(&ControlFrame::SeatOffer(SeatOffer {
+        lease_id: 1,
+        lease_epoch: 1,
+        game_uid: GAME,
+        request_id: 5,
+        offer_expires_hub_ms: hub_now + 30_000,
+        account_ref: [1; 16],
+        identity_ref,
+        account: "Acct1".into(),
+        character: "Hero".into(),
+        edition: d2_save::d2r::game_version::EXPANSION,
+        mode_flags: 0,
+        requires_stash: true,
+        ticket_nonce_hash: nonce_hash(&nonce),
+    }));
+    let mut char_image = vec![0; 403];
+    char_image[4..8].copy_from_slice(&d2_save::d2r::EXTENDED_VERSION.to_le_bytes());
+    char_image[0x14] = 0x20;
+    char_image[0xF8] = d2_save::d2r::game_version::EXPANSION;
+    let stash_bytes = d2_save::stash::Stash::empty_extended_bytes();
+    let record = SeatRecord {
+        lease_id: 1,
+        lease_epoch: 1,
+        game_uid: GAME,
+        char_rev: 12,
+        char_sha256: sha(&char_image),
+        char_image: char_image.clone(),
+        stash: Some((4, sha(&stash_bytes), stash_bytes.clone())),
+    };
+    conn.send_uni(&record.encode().unwrap());
+    assert!(matches!(
+        conn.next(),
+        ControlFrame::SeatOfferAck { lease_id: 1, ok: true, .. }
+    ));
+
+    let target = TargetGame {
+        game_uid: GAME,
+        edition: d2_save::d2r::game_version::EXPANSION,
+        hardcore: false,
+        ladder: false,
+    };
+    let claim = {
+        let node = node.clone();
+        std::thread::spawn(move || node.claim_ticket(&ticket, target, WAIT).unwrap())
+    };
+    let ControlFrame::SeatClaim { attempt_id, .. } = conn.next() else {
+        panic!("no claim")
+    };
+    conn.send(&ControlFrame::SeatClaimAck {
+        lease_id: 1,
+        lease_epoch: 1,
+        attempt_id,
+        verdict: SeatClaimVerdict::Admitting,
+    });
+    assert_eq!(claim.join().unwrap().lease_id, 1);
+
+    let loaded = node.load_pair(b"Acct1", b"Hero", 12, &char_image).unwrap();
+    assert_eq!(loaded, Some(LoadedStash { version: 4, bytes: stash_bytes }));
+    assert_eq!(node.load_pair(b"Acct1", b"Hero", 11, &char_image).unwrap(), None);
+    let mut wrong_version = char_image.clone();
+    wrong_version[4..8].copy_from_slice(&d2_save::d2r::DEFAULT_VERSION.to_le_bytes());
+    assert_eq!(node.load_pair(b"Acct1", b"Hero", 12, &wrong_version).unwrap(), None);
+}
