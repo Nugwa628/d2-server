@@ -1,22 +1,26 @@
 //! Loopback tests of the live driver against a scripted hub on a real `d2-node/1` endpoint.
 
-use std::net::SocketAddr;
+use std::net::{SocketAddr, UdpSocket};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use d2_link::control::{
-    ControlFrame, GameOpen, HeartbeatAck, HeartbeatVerdict, HeartbeatVerdictKind, SaveOutcome,
-    SaveReceipt, SaveRejectReason, SeatClaimVerdict, SeatOffer, SeatTakeVerdict, Welcome,
+    ControlFrame, GameOpen, HeartbeatAck, HeartbeatVerdict, HeartbeatVerdictKind, PunchHint,
+    SaveOutcome, SaveReceipt, SaveRejectReason, SeatClaimVerdict, SeatOffer, SeatTakeVerdict,
+    Welcome,
 };
 use d2_link::streams::SaveReason;
-use d2_link::{SaveGroup, SeatRecord, read_control_frame, write_control_frame};
+use d2_link::{
+    AuditChainVerifier, AuditEvent, AuditEventKind, MAX_JOURNAL_LEN, SaveGroup, SeatRecord,
+    read_control_frame, write_control_frame,
+};
 use d2_tickets::{
     KeyState, SigningKeyPair, TICKET_TTL_MS, TicketBody, encode_character_name, encode_node_id,
     identity_ref_from_user_hash, nonce_hash,
 };
 use d2_transport::ServerTrust;
 use d2_transport::quic::{
-    Identity, LINK_SUPERSEDED_ERROR_CODE, NodeCertAllowlist, QuicConn, QuicEndpoint, QuicStream,
-    ServerEndpointConfig,
+    Identity, LINK_SUPERSEDED_ERROR_CODE, NodeCertAllowlist, PUNCH_PACKET_LEN, PunchDirection,
+    QuicConn, QuicEndpoint, QuicStream, ServerEndpointConfig, verify_punch_packet,
 };
 use sha2::{Digest, Sha256};
 
@@ -116,6 +120,7 @@ impl HubConn {
             margin_ms: 2_000,
             keys: vec![signer().public_entry(KeyState::Active)],
             verdicts: Vec::new(),
+            observed_addr: None,
         };
         let active_key_id = signer().public_entry(KeyState::Active).key_id;
         self.send(&ControlFrame::Welcome(welcome));
@@ -142,6 +147,7 @@ impl HubConn {
             hub_unix_ms: unix_ms(),
             granted_ttl_ms: 10_000,
             verdicts,
+            observed_addr: None,
         }));
     }
 
@@ -535,4 +541,120 @@ fn link_backend_load_pair_accepts_extended_version_save_and_stash() {
     let mut wrong_version = char_image.clone();
     wrong_version[4..8].copy_from_slice(&d2_save::d2r::DEFAULT_VERSION.to_le_bytes());
     assert_eq!(node.load_pair(b"Acct1", b"Hero", 12, &wrong_version).unwrap(), None);
+}
+
+#[test]
+fn live_d2jr_audit_chain_delivers_sequentially_and_publish_heartbeat_preserves_observed_addr() {
+    use crate::realm::backend::RealmBackend;
+
+    let node_identity = Identity::generate_self_signed(&["node.test".to_owned()]).unwrap();
+    let hub = hub_for(&node_identity);
+    let mut node = start_node(&hub, &node_identity);
+    let static_endpoint_bytes = d2_realm::encode_gs_endpoint(&d2_realm::GsEndpoint {
+        player_hosted: false,
+        candidates: vec!["127.0.0.1:4000".parse().unwrap()],
+        node_cert_sha256: node_identity.fingerprint(),
+    })
+    .unwrap();
+
+    let (mut conn, hello) = HubConn::accept(&hub);
+    let wan_addr: SocketAddr = "203.0.113.77:4000".parse().unwrap();
+    let welcome = Welcome {
+        hello_nonce: hello.hello_nonce,
+        attempt_no: hello.attempt_no,
+        gen_: 1,
+        incarnation: [0x44; 16],
+        hub_unix_ms: unix_ms(),
+        heartbeat_ms: 2_000,
+        ttl_ms: 10_000,
+        margin_ms: 2_000,
+        keys: vec![signer().public_entry(KeyState::Active)],
+        verdicts: Vec::new(),
+        observed_addr: Some(wan_addr),
+    };
+    conn.send(&ControlFrame::Welcome(welcome));
+    conn.conn.promote_authenticated_node().unwrap();
+    assert!(matches!(conn.next_raw(), ControlFrame::KeysAck { .. }));
+    assert!(matches!(conn.next_raw(), ControlFrame::GamesSnapshot { .. }));
+    let ControlFrame::Heartbeat(first_hb) = conn.next_raw() else {
+        panic!("expected first heartbeat");
+    };
+    assert_eq!(first_hb.endpoint.candidates, vec![wan_addr]);
+    conn.ack(&first_hb);
+    wait_unfenced(&node);
+
+    // Static startup endpoint from publish_heartbeat must not clobber observed_addr.
+    node.publish_heartbeat(7, &[], Some(&static_endpoint_bytes))
+        .unwrap();
+    assert_eq!(node.shared().lock().cfg.endpoint.candidates, vec![wan_addr]);
+
+    // Emit 3 audit events and verify sequential D2JR uni-stream delivery & hash chain.
+    for i in 0..3u64 {
+        let mut ev = AuditEvent::new(AuditEventKind::ItemDrop, 0, GAME);
+        ev.lease_id = 10 + i;
+        ev.account_ref = [i as u8; 16];
+        ev.character = format!("Hero{i}");
+        ev.amount_delta = i as i64 * 10;
+        node.emit_audit(ev);
+    }
+
+    let mut verifier = AuditChainVerifier::new();
+    for expected_seq in 0..3u64 {
+        let mut stream = conn.conn.accept_uni_timeout(WAIT).unwrap();
+        let bytes = stream.read_to_end(MAX_JOURNAL_LEN, WAIT).unwrap();
+        let entry = verifier.verify_wire(&bytes).unwrap();
+        assert_eq!(entry.seq, expected_seq);
+        assert_eq!(entry.event.character, format!("Hero{expected_seq}"));
+    }
+    assert!(node.wait_journal_drained(WAIT));
+}
+
+#[test]
+fn live_punch_hint_triggers_authenticated_d2pn_datagram_on_node_endpoint() {
+    let node_identity = Identity::generate_self_signed(&["node.test".to_owned()]).unwrap();
+    let hub = hub_for(&node_identity);
+    let node = start_node(&hub, &node_identity);
+
+    let (mut conn, hello) = HubConn::accept(&hub);
+    conn.welcome(&hello, 1);
+    assert!(matches!(conn.next_raw(), ControlFrame::GamesSnapshot { .. }));
+    conn.ack_first_heartbeat();
+    wait_unfenced(&node);
+
+    let hub_now = unix_ms();
+    let nonce = [0x5Au8; 16];
+    let hash = nonce_hash(&nonce);
+    conn.send(&ControlFrame::SeatOffer(SeatOffer {
+        lease_id: 42,
+        lease_epoch: 1,
+        game_uid: GAME,
+        request_id: 9,
+        offer_expires_hub_ms: hub_now + 30_000,
+        account_ref: [0x42; 16],
+        identity_ref: identity_ref_from_user_hash(&USER_HASH),
+        account: "Acct42".into(),
+        character: "Puncher".into(),
+        edition: 1,
+        mode_flags: 0,
+        requires_stash: false,
+        ticket_nonce_hash: hash,
+    }));
+
+    let peer_udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+    peer_udp.set_read_timeout(Some(WAIT)).unwrap();
+    let peer_addr = peer_udp.local_addr().unwrap();
+
+    conn.send(&ControlFrame::PunchHint(PunchHint {
+        lease_id: 42,
+        lease_epoch: 1,
+        game_uid: GAME,
+        ticket_nonce_hash: hash,
+        punch_peer: peer_addr,
+        punch_start_hub_ms: hub_now,
+    }));
+
+    let mut buf = [0u8; 64];
+    let (n, _from) = peer_udp.recv_from(&mut buf).unwrap();
+    assert_eq!(n, PUNCH_PACKET_LEN);
+    assert!(verify_punch_packet(&buf[..n], &hash, PunchDirection::NodeToClient));
 }

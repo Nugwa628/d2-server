@@ -79,6 +79,104 @@ mod placement_tests;
 mod terror_zone_tests;
 
 #[cfg(test)]
+mod audit_boss_tests {
+    use super::*;
+    use crate::egress::vitals::PlayerVitals;
+    use combat::summon::{montype, uflag};
+
+    fn test_area_with_monster(flags: u8, mon_type: u16, boss_no: Option<i16>, revived: bool) -> (Area, UnitId, UnitId) {
+        let mut game = Game::default();
+        game.clients.push(Client {
+            guid: 10,
+            room: Some(1),
+            adjacent_rooms: vec![1],
+            unit: Some(PlayerVitals { hitpoints: 100 << 8, max_life: 100 << 8, position: (100, 100), ..Default::default() }),
+            ..Default::default()
+        });
+        let player = PlayerSpec {
+            client: 0,
+            strength: 20,
+            dexterity: 20,
+            armor_class: 0,
+            tohit: 0,
+            tohit_factor: 5,
+            seed: (1, 2),
+            vitality: 20,
+            energy: 15,
+            stats: &[],
+        };
+        let mut rules = crate::monster::live_tests::fixture_rules();
+        rules.class.id = 156;
+        rules.class.flags[0] |= flags;
+        let monster = SpawnSpec { guid: 20, x: 104, y: 100, seed: (3, 4), room: 1, class: Some(156), creation_level: None };
+        let mut area = Area::new(rules, &game, &[player], &[monster]);
+        let player_id = area.st.units[0].id;
+        let monster_id = area.st.units[1].id;
+        area.st.units[monster_id as usize].set(stat::LEVEL, 37);
+        if mon_type != 0 {
+            area.st.combat.summon.mon_type.insert(monster_id, mon_type);
+        }
+        if let Some(no) = boss_no {
+            area.st.combat.monskill.boss_no.insert(monster_id, no);
+        }
+        if revived {
+            area.st.combat.summon.set_flag(monster_id, uflag::ISREVIVE, true);
+        }
+        (area, player_id, monster_id)
+    }
+
+    #[test]
+    fn disabled_area_emits_no_boss_kills_and_enabled_filters_and_captures() {
+        let (mut area, player, boss) = test_area_with_monster(1 << flag::BOSS, 0, None, false);
+        area.with_ctx(|ctx| ctx.kill_monster_core(boss, Some(player)));
+        assert!(area.st.take_audit_boss_kills().is_empty());
+
+        let (mut area, player, normal) = test_area_with_monster(0, 0, None, false);
+        area.st.audit_enabled = true;
+        area.with_ctx(|ctx| ctx.kill_monster_core(normal, Some(player)));
+        assert!(area.st.take_audit_boss_kills().is_empty());
+
+        let (mut area, player, revived) = test_area_with_monster(1 << flag::BOSS, 0, None, true);
+        area.st.audit_enabled = true;
+        area.with_ctx(|ctx| ctx.kill_monster_core(revived, Some(player)));
+        assert!(area.st.take_audit_boss_kills().is_empty());
+
+        let (mut area, player, prime) = test_area_with_monster((1 << flag::BOSS) | (1 << flag::PRIME_EVIL), montype::SUPERUNIQUE, Some(5), false);
+        area.st.audit_enabled = true;
+        area.with_ctx(|ctx| ctx.kill_monster_core(prime, Some(player)));
+        let kills = area.st.take_audit_boss_kills();
+        assert_eq!(
+            kills,
+            vec![AuditBossKill {
+                killer_client: Some(0),
+                victim_class_id: 156,
+                victim_level: 37,
+                boss_no: 5,
+                is_prime_evil: true,
+                is_superunique: true,
+            }]
+        );
+        assert!(area.st.take_audit_boss_kills().is_empty());
+
+        let (mut area, player, boss) = test_area_with_monster(1 << flag::BOSS, 0, None, false);
+        area.st.audit_enabled = true;
+        let pet_spawn = SpawnSpec { guid: 30, x: 102, y: 100, seed: (5, 6), room: 1, class: Some(156), creation_level: None };
+        let pet = push_monster(&mut area.st, &pet_spawn, 1).id;
+        let player_guid = area.st.units[player as usize].guid;
+        let pet_ai = area.st.units[pet as usize].ai.as_mut().expect("monster ai");
+        pet_ai.ai.owner_ex_type = UNIT_PLAYER;
+        pet_ai.ai.owner_ex_guid = player_guid;
+        area.with_ctx(|ctx| ctx.kill_monster_core(boss, Some(pet)));
+        let kills = area.st.take_audit_boss_kills();
+        assert_eq!(kills.len(), 1);
+        assert_eq!(kills[0].killer_client, Some(0));
+        assert_eq!(kills[0].boss_no, -1);
+        assert!(!kills[0].is_prime_evil);
+        assert!(!kills[0].is_superunique);
+    }
+}
+
+#[cfg(test)]
 mod cast_visibility_tests {
     use super::*;
     use crate::egress::vitals::PlayerVitals;
@@ -1222,6 +1320,18 @@ pub(crate) struct Barricade {
     pub(crate) mask: u16,
 }
 
+const MAX_PENDING_AUDIT_BOSS_KILLS: usize = 256;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AuditBossKill {
+    pub killer_client: Option<usize>,
+    pub victim_class_id: i32,
+    pub victim_level: i32,
+    pub boss_no: i32,
+    pub is_prime_evil: bool,
+    pub is_superunique: bool,
+}
+
 /// The area state outside the timer queue.
 pub(crate) struct State {
     pub(crate) rules: Rules,
@@ -1285,6 +1395,8 @@ pub(crate) struct State {
     pub(crate) resist_penalty: i32,
     /// Rooms occupied by clients at the last player sync.
     pub(crate) occupied_rooms: std::collections::BTreeSet<u32>,
+    pub(crate) audit_enabled: bool,
+    pub(crate) audit_boss_kills: Vec<AuditBossKill>,
 }
 
 /// The rules of monster class `class_id`: one of `classes`, else the primary rules.
@@ -1305,6 +1417,13 @@ pub(crate) fn arrival_grace_frames() -> u32 {
 }
 
 impl State {
+    pub(crate) fn take_audit_boss_kills(&mut self) -> Vec<AuditBossKill> {
+        if !self.audit_enabled {
+            return Vec::new();
+        }
+        std::mem::take(&mut self.audit_boss_kills)
+    }
+
     pub(crate) fn is_arrival_protected(&self, unit: UnitId) -> bool {
         self.units
             .get(unit as usize)
@@ -1966,6 +2085,8 @@ impl Area {
             cube_portal_counts: BTreeMap::new(),
             resist_penalty: 0,
             occupied_rooms: std::collections::BTreeSet::new(),
+            audit_enabled: false,
+            audit_boss_kills: Vec::new(),
         };
         for spec in players {
             push_player(&mut st, game, spec);
@@ -6899,6 +7020,9 @@ impl Ctx<'_> {
         self.lifecycle_transition(victim, change, true);
         // Quests can credit nearby players even when the poison owner is gone.
         if !self.st.combat.summon.has_flag(victim, uflag::ISREVIVE) {
+            if self.st.audit_enabled {
+                self.record_audit_boss_kill(victim, attacker);
+            }
             if let Some(attacker) = attacker && self.st.terror_zone.is_some() {
                 self.herald_kill(victim, attacker);
             }
@@ -6915,6 +7039,38 @@ impl Ctx<'_> {
             self.st.map.remove_vector(Some(obj.room as usize), obj.pos.0, obj.pos.1, sx.max(0) as u32, sy.max(0) as u32, obj.mask);
             self.st.broken_barricades.push(obj.guid);
         }
+    }
+
+    fn record_audit_boss_kill(&mut self, victim: UnitId, attacker: Option<UnitId>) {
+        use combat::summon::montype;
+        if self.st.audit_boss_kills.len() >= MAX_PENDING_AUDIT_BOSS_KILLS {
+            return;
+        }
+        let unit = self.u(victim);
+        if unit.kind != UNIT_MONSTER {
+            return;
+        }
+        let victim_class_id = unit.class_id;
+        let victim_level = unit.stat(stat::LEVEL);
+        let class = &self.st.class_rules(victim).class;
+        let is_boss = class.flag(flag::BOSS);
+        let is_prime_evil = class.flag(flag::PRIME_EVIL);
+        let is_superunique = self.check_monster_type(victim, montype::SUPERUNIQUE);
+        if !(is_boss || is_prime_evil || is_superunique) {
+            return;
+        }
+        let killer_client = attacker
+            .and_then(|k| self.drop_quest_player(k))
+            .and_then(|p| self.u(p).client);
+        let boss_no = i32::from(self.st.combat.monskill.boss_no.get(&victim).copied().unwrap_or(-1));
+        self.st.audit_boss_kills.push(AuditBossKill {
+            killer_client,
+            victim_class_id,
+            victim_level,
+            boss_no,
+            is_prime_evil,
+            is_superunique,
+        });
     }
 
     /// Combat rules also cover kills by player-owned monsters, hirelings and party shares.
@@ -7101,16 +7257,16 @@ impl Ctx<'_> {
         let Some(mut loot) = self.st.loot.take() else { return };
         let attacker = self.u(unit).target;
         let party_in_level = attacker.and_then(|k| self.drop_party_in_level(k));
+        let killer_client = attacker
+            .and_then(|k| self.drop_quest_player(k))
+            .and_then(|p| self.u(p).client);
         let killer = attacker.map(|k| {
-            let quest_record = self
-                .drop_quest_player(k)
-                .and_then(|p| self.u(p).client)
-                .and_then(|client| {
-                    self.st
-                        .quests
-                        .as_deref()
-                        .and_then(|q| q.player_by_client(client).map(|pi| q.players[pi].record))
-                });
+            let quest_record = killer_client.and_then(|client| {
+                self.st
+                    .quests
+                    .as_deref()
+                    .and_then(|q| q.player_by_client(client).map(|pi| q.players[pi].record))
+            });
             crate::item::ground::Killer {
                 // This flag gates the party contribution to NoDrop.
                 is_player: party_in_level.is_some(),
@@ -7154,7 +7310,15 @@ impl Ctx<'_> {
             object: false,
         };
         let mut seed = self.u(unit).seed.clone();
+        let prev_audit_client = if loot.audit_enabled {
+            std::mem::replace(&mut loot.audit_drop_client, killer_client)
+        } else {
+            None
+        };
         loot.decide_drops_with(&mut self.st.map, &game, &victim, killer.as_ref(), &mut seed, conditions);
+        if loot.audit_enabled {
+            loot.audit_drop_client = prev_audit_client;
+        }
         self.um(unit).seed = seed;
         let frame = self.now();
         for (_, what) in loot.unported.drain(..) {

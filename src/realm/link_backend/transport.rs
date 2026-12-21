@@ -3,18 +3,20 @@
 use std::collections::HashMap;
 use std::io;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use d2_link::control::ControlFrame;
 use d2_link::{
     FenceClock, MAX_SEAT_RECORD_LEN, SaveGroup, SeatRecord, read_control_frame, write_control_frame,
 };
 use d2_transport::ServerTrust;
-use d2_transport::quic::{Identity, QuicConn, QuicEndpoint, QuicStream};
+use d2_transport::quic::{
+    Identity, PunchConfig, PunchDirection, QuicConn, QuicEndpoint, QuicStream,
+};
 
 use super::fsm::{
     CODE_LBYE, CODE_LPRO, Effect, GameAbortReason, IdSource, LinkConfig, LinkCore, LinkSignal,
@@ -42,6 +44,73 @@ const OPEN_UNI_TIMEOUT: Duration = Duration::from_secs(10);
 const GROUP_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
 const RECORD_READ_DEADLINE: Duration = Duration::from_secs(30);
 const MAX_IDLE_WAIT_MS: u64 = 200;
+pub(super) const MAX_CONCURRENT_PUNCHES: usize = 16;
+const PUNCH_DROP_WARN_INTERVAL: Duration = Duration::from_secs(30);
+
+pub(super) struct PunchLimiter {
+    active: Arc<AtomicUsize>,
+    max: usize,
+    last_warn: Mutex<Option<Instant>>,
+}
+
+pub(super) struct PunchSlot {
+    active: Arc<AtomicUsize>,
+}
+
+impl Drop for PunchSlot {
+    fn drop(&mut self) {
+        self.active.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+impl PunchLimiter {
+    pub(super) fn new(max: usize) -> Self {
+        Self {
+            active: Arc::new(AtomicUsize::new(0)),
+            max,
+            last_warn: Mutex::new(None),
+        }
+    }
+
+    pub(super) fn try_acquire(&self) -> Option<PunchSlot> {
+        let mut cur = self.active.load(Ordering::Acquire);
+        loop {
+            if cur >= self.max {
+                return None;
+            }
+            match self.active.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    return Some(PunchSlot {
+                        active: Arc::clone(&self.active),
+                    });
+                }
+                Err(observed) => cur = observed,
+            }
+        }
+    }
+
+    pub(super) fn active_count(&self) -> usize {
+        self.active.load(Ordering::Acquire)
+    }
+
+    fn warn_dropped(&self) {
+        let now = Instant::now();
+        let mut last = self.last_warn.lock().unwrap_or_else(PoisonError::into_inner);
+        let should_warn = last.is_none_or(|prev| now.saturating_duration_since(prev) >= PUNCH_DROP_WARN_INTERVAL);
+        if should_warn {
+            *last = Some(now);
+            eprintln!(
+                "realm link punch concurrency cap ({}) reached; dropping excess punch hint",
+                self.max
+            );
+        }
+    }
+}
 
 /// Where and as whom the node dials.
 #[derive(Clone)]
@@ -78,6 +147,14 @@ enum Inbound {
     Record(u64, SeatRecord),
     Closed(u64, Option<u32>),
     Unsendable(u64),
+    JournalSent { conn_id: u64, seq: u64, ok: bool },
+}
+
+struct JournalJob {
+    conn_id: u64,
+    conn: QuicConn,
+    seq: u64,
+    bytes: Arc<[u8]>,
 }
 
 struct ConnIo {
@@ -105,9 +182,27 @@ impl Shared {
         let _ = tx.send(Inbound::Wake);
     }
 
+    /// Moves queued `Effect::Signal`s into `self.signals` while `core` is still held,
+    /// preserving the `core -> signals` lock order so waiters never observe state transitions
+    /// before their accompanying signals are visible.
+    fn flush_signals(&self, core: &mut LinkCore<NodeClock>) {
+        let pending = core.take_signal_effects();
+        if !pending.is_empty() {
+            self.signals
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .extend(pending);
+        }
+    }
+
     /// Runs `f` on the core, then wakes the driver to flush what it queued.
     pub(super) fn with_core<R>(&self, f: impl FnOnce(&mut LinkCore<NodeClock>) -> R) -> R {
-        let result = f(&mut self.lock());
+        let result = {
+            let mut core = self.lock();
+            let result = f(&mut core);
+            self.flush_signals(&mut core);
+            result
+        };
         self.wake();
         result
     }
@@ -122,6 +217,7 @@ impl Shared {
         let mut core = self.lock();
         loop {
             core.enforce_deadlines();
+            self.flush_signals(&mut core);
             let answer = check(&mut core);
             let left = deadline.checked_duration_since(std::time::Instant::now());
             if answer.is_some() || left.is_none() {
@@ -173,6 +269,7 @@ impl Shared {
 pub(super) struct LinkRuntime {
     pub(super) shared: Arc<Shared>,
     driver: Option<JoinHandle<()>>,
+    journal_worker: Option<JoinHandle<()>>,
 }
 
 impl LinkRuntime {
@@ -188,6 +285,7 @@ impl LinkRuntime {
             ));
         }
         let (tx, rx) = mpsc::channel();
+        let (journal_tx, journal_rx) = mpsc::channel::<JournalJob>();
         let wall: WallClock = Arc::new(|| {
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -203,6 +301,12 @@ impl LinkRuntime {
             stop: AtomicBool::new(false),
             tx: Mutex::new(tx.clone()),
         });
+        let journal_worker = {
+            let tx = tx.clone();
+            thread::Builder::new()
+                .name("d2-link-journal".into())
+                .spawn(move || run_journal_worker(journal_rx, tx))?
+        };
         let driver = {
             let shared = Arc::clone(&shared);
             thread::Builder::new()
@@ -212,6 +316,8 @@ impl LinkRuntime {
                         shared,
                         target,
                         tx,
+                        journal_tx,
+                        punch_limiter: PunchLimiter::new(MAX_CONCURRENT_PUNCHES),
                         conns: HashMap::new(),
                     }
                     .run(rx)
@@ -220,6 +326,7 @@ impl LinkRuntime {
         Ok(Self {
             shared,
             driver: Some(driver),
+            journal_worker: Some(journal_worker),
         })
     }
 }
@@ -231,6 +338,9 @@ impl Drop for LinkRuntime {
         if let Some(driver) = self.driver.take() {
             let _ = driver.join();
         }
+        if let Some(journal_worker) = self.journal_worker.take() {
+            let _ = journal_worker.join();
+        }
     }
 }
 
@@ -238,6 +348,8 @@ struct Driver {
     shared: Arc<Shared>,
     target: LinkTarget,
     tx: Sender<Inbound>,
+    journal_tx: Sender<JournalJob>,
+    punch_limiter: PunchLimiter,
     conns: HashMap<u64, ConnIo>,
 }
 
@@ -247,6 +359,7 @@ impl Driver {
             let (effects, wait_ms) = {
                 let mut core = self.shared.lock();
                 core.tick();
+                self.shared.flush_signals(&mut core);
                 let now = core.now_ms();
                 let wait = core.next_wake_ms().map_or(MAX_IDLE_WAIT_MS, |at| {
                     at.saturating_sub(now).clamp(1, MAX_IDLE_WAIT_MS)
@@ -287,16 +400,39 @@ impl Driver {
         match inbound {
             Inbound::Wake => {}
             Inbound::Dialed(conn_id, Ok((conn, control))) => self.on_dialed(conn_id, conn, control),
-            Inbound::Dialed(conn_id, Err(_)) => self.shared.lock().on_dial_failed(conn_id),
-            Inbound::Frame(conn_id, frame) => self.shared.lock().on_frame(conn_id, frame),
-            Inbound::Record(conn_id, record) => self.shared.lock().on_seat_record(conn_id, record),
+            Inbound::Dialed(conn_id, Err(_)) => {
+                let mut core = self.shared.lock();
+                core.on_dial_failed(conn_id);
+                self.shared.flush_signals(&mut core);
+            }
+            Inbound::Frame(conn_id, frame) => {
+                let mut core = self.shared.lock();
+                core.on_frame(conn_id, frame);
+                self.shared.flush_signals(&mut core);
+            }
+            Inbound::Record(conn_id, record) => {
+                let mut core = self.shared.lock();
+                core.on_seat_record(conn_id, record);
+                self.shared.flush_signals(&mut core);
+            }
             Inbound::Closed(conn_id, code) => {
                 if let Some(io) = self.conns.remove(&conn_id) {
                     io.conn.close(CODE_LBYE, b"closed");
                 }
-                self.shared.lock().on_conn_closed(conn_id, code);
+                let mut core = self.shared.lock();
+                core.on_conn_closed(conn_id, code);
+                self.shared.flush_signals(&mut core);
             }
-            Inbound::Unsendable(game_uid) => self.shared.lock().abort_game_unsendable(game_uid),
+            Inbound::Unsendable(game_uid) => {
+                let mut core = self.shared.lock();
+                core.abort_game_unsendable(game_uid);
+                self.shared.flush_signals(&mut core);
+            }
+            Inbound::JournalSent { conn_id, seq, ok } => {
+                let mut core = self.shared.lock();
+                core.on_journal_sent(conn_id, seq, ok);
+                self.shared.flush_signals(&mut core);
+            }
         }
     }
 
@@ -311,6 +447,7 @@ impl Driver {
             Err(_) => {
                 conn.close(CODE_LBYE, b"stream clone");
                 core.on_dial_failed(conn_id);
+                self.shared.flush_signals(&mut core);
                 return;
             }
         };
@@ -319,6 +456,7 @@ impl Driver {
         spawn_uni_acceptor(conn_id, conn.clone(), self.tx.clone());
         self.conns.insert(conn_id, ConnIo { conn, control });
         core.on_connected(conn_id);
+        self.shared.flush_signals(&mut core);
     }
 
     fn execute(&mut self, effect: Effect) {
@@ -343,6 +481,62 @@ impl Driver {
                         self.tx.clone(),
                     );
                 }
+            }
+            Effect::SendJournal {
+                conn_id,
+                seq,
+                bytes,
+            } => {
+                if let Some(io) = self.conns.get(&conn_id) {
+                    if self
+                        .journal_tx
+                        .send(JournalJob {
+                            conn_id,
+                            conn: io.conn.clone(),
+                            seq,
+                            bytes,
+                        })
+                        .is_err()
+                    {
+                        let _ = self.tx.send(Inbound::JournalSent {
+                            conn_id,
+                            seq,
+                            ok: false,
+                        });
+                    }
+                } else {
+                    let _ = self.tx.send(Inbound::JournalSent {
+                        conn_id,
+                        seq,
+                        ok: false,
+                    });
+                }
+            }
+            Effect::Punch {
+                peer,
+                ticket_nonce_hash,
+                initial_delay,
+            } => {
+                let Some(slot) = self.punch_limiter.try_acquire() else {
+                    self.punch_limiter.warn_dropped();
+                    return;
+                };
+                let endpoint = Arc::clone(&self.target.endpoint);
+                let _ = thread::Builder::new()
+                    .name("d2-link-punch".into())
+                    .spawn(move || {
+                        let _slot = slot;
+                        let config = PunchConfig {
+                            initial_delay,
+                            ..PunchConfig::default()
+                        };
+                        let _ = endpoint.punch_and_wait(
+                            peer,
+                            &ticket_nonce_hash,
+                            PunchDirection::NodeToClient,
+                            config,
+                        );
+                    });
             }
             Effect::Close {
                 conn_id,
@@ -463,6 +657,30 @@ fn spawn_group_sender(
         });
         let _ = (conn_id, sent);
     });
+}
+
+fn run_journal_worker(rx: Receiver<JournalJob>, tx: Sender<Inbound>) {
+    while let Ok(job) = rx.recv() {
+        let ok = job
+            .conn
+            .open_uni(OPEN_UNI_TIMEOUT)
+            .and_then(|mut stream| {
+                stream.set_write_timeout(Some(WRITE_TIMEOUT));
+                stream.write_all(&job.bytes)?;
+                stream.finish_and_drain(GROUP_DRAIN_TIMEOUT)
+            })
+            .is_ok();
+        if tx
+            .send(Inbound::JournalSent {
+                conn_id: job.conn_id,
+                seq: job.seq,
+                ok,
+            })
+            .is_err()
+        {
+            return;
+        }
+    }
 }
 
 /// Frames that change hub state; they are never put on the wire once the fence has fallen.

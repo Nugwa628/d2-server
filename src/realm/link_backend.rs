@@ -123,6 +123,30 @@ impl LinkBackend {
         self.shared().with_core(|core| core.set_endpoint(endpoint));
     }
 
+    pub(crate) fn emit_audit(&self, event: d2_link::AuditEvent) {
+        self.shared().with_core(|core| {
+            let _ = core.emit_audit(event);
+        });
+    }
+
+    pub(crate) fn wait_journal_drained(&self, timeout: Duration) -> bool {
+        self.shared()
+            .wait_for(timeout, |core| {
+                if !core.has_pending_journal() {
+                    Some(true)
+                } else if core.exit_reason().is_some() {
+                    Some(false)
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(false)
+    }
+
+    pub(crate) fn seat_account_ref(&self, lease_id: u64) -> Option<[u8; 16]> {
+        self.shared().lock().seat_account_ref(lease_id)
+    }
+
     /// Asks the hub for a clean goodbye before shutdown.
     pub(crate) fn goodbye(&self, reason: u8) {
         self.shared().with_core(|core| core.begin_goodbye(reason));
@@ -413,7 +437,8 @@ impl RealmBackend for LinkBackend {
         }
         if let Some(bytes) = endpoint {
             let endpoint = d2_realm::decode_gs_endpoint(bytes)?;
-            self.set_endpoint(endpoint);
+            self.shared()
+                .with_core(|core| core.update_base_endpoint(endpoint));
         }
         Ok(())
     }

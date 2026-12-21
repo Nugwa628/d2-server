@@ -93,6 +93,32 @@ struct Seat {
     gold: Option<u32>,
 }
 
+const MAX_PENDING_AUDIT_TRADES: usize = 256;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AuditTrade {
+    pub seat_a: usize,
+    pub seat_b: usize,
+    pub gold_a_to_b: u32,
+    pub gold_b_to_a: u32,
+    pub items_a_to_b: u16,
+    pub items_b_to_a: u16,
+    pub item_fingerprint: u64,
+}
+
+fn combine_trade_fingerprint(acc: u64, side: u8, fp: u64) -> u64 {
+    const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+    const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+    let mut hash = if acc == 0 { FNV_OFFSET_BASIS } else { acc };
+    hash ^= u64::from(side);
+    hash = hash.wrapping_mul(FNV_PRIME);
+    for byte in fp.to_le_bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(FNV_PRIME);
+    }
+    hash
+}
+
 pub(super) struct PairedTrade {
     seats: Vec<Seat>,
     /// Player event 13 timers in insertion order: (frame, seat).
@@ -107,6 +133,8 @@ pub(super) struct PairedTrade {
     pub(super) classic_completed: bool,
     /// Exchanges completed since the last drain.
     completed: u32,
+    audit_enabled: bool,
+    audit_trades: Vec<AuditTrade>,
 }
 
 /// The placed players by seat.
@@ -134,10 +162,10 @@ pub(super) trait TradeItems {
     fn offer_pickable(&mut self, _owner: usize, _receiver: usize) -> bool {
         true
     }
-    /// Move the offer and insert direct item messages at `at_reply`. Return false when a clone
+    /// Move the offer and insert direct item messages at `at_reply`. Return `None` when a clone
     /// does not fit so the caller can send the errors.
-    fn move_offer(&mut self, _src: usize, _dst: usize, _at_reply: usize) -> bool {
-        true
+    fn move_offer(&mut self, _src: usize, _dst: usize, _at_reply: usize) -> Option<(u16, u64)> {
+        Some((0, 0))
     }
     /// Clone an offer on the partner's grid 1. Return false if there is no room.
     fn add_clone(&mut self, _seat: usize, _partner: usize, _guid: u32) -> bool {
@@ -244,7 +272,20 @@ impl PairedTrade {
             departure: Vec::new(),
             classic_completed: false,
             completed: 0,
+            audit_enabled: false,
+            audit_trades: Vec::new(),
         }
+    }
+
+    pub(super) fn set_audit_enabled(&mut self, enabled: bool) {
+        self.audit_enabled = enabled;
+    }
+
+    pub(super) fn take_audit_trades(&mut self) -> Vec<AuditTrade> {
+        if !self.audit_enabled {
+            return Vec::new();
+        }
+        std::mem::take(&mut self.audit_trades)
     }
 
     /// Drain the count of trades that completed an exchange.
@@ -858,20 +899,40 @@ impl PairedTrade {
         }
         self.set_event(unit2, game_frame.wrapping_add(1));
         self.set_event(unit, game_frame.wrapping_add(1));
+        let mut items_a_to_b = 0u16;
+        let mut items_b_to_a = 0u16;
+        let mut item_fingerprint = 0u64;
         // A clone that does not fit sends 0x77 0a to the source and 0x77 09 to the receiver.
-        for (src, dst) in [(unit2, unit), (unit, unit2)] {
+        for (idx, (src, dst)) in [(unit2, unit), (unit, unit2)].into_iter().enumerate() {
             let at_reply = out.replies.len();
-            if !out.items.move_offer(src, dst, at_reply) {
+            let Some((count, fp)) = out.items.move_offer(src, dst, at_reply) else {
                 out.action(src, 10);
                 out.action(dst, 9);
                 self.reset(unit2, unit, game_frame, out);
                 return;
+            };
+            if self.audit_enabled {
+                if idx == 0 {
+                    items_a_to_b = count;
+                } else {
+                    items_b_to_a = count;
+                }
+                if fp != 0 {
+                    item_fingerprint = combine_trade_fingerprint(item_fingerprint, idx as u8, fp);
+                }
             }
         }
-        for (payer, payee) in [(unit2, unit), (unit, unit2)] {
+        let mut gold_a_to_b = 0u32;
+        let mut gold_b_to_a = 0u32;
+        for (idx, (payer, payee)) in [(unit2, unit), (unit, unit2)].into_iter().enumerate() {
             let amount = offered(payer, self);
             if amount == 0 {
                 continue;
+            }
+            if idx == 0 {
+                gold_a_to_b = amount;
+            } else {
+                gold_b_to_a = amount;
             }
             if self.current_gold(payer, traders) as i32 >= amount as i32 {
                 self.change_gold(payer, (amount as i32).wrapping_neg(), traders);
@@ -886,6 +947,17 @@ impl PairedTrade {
         out.action(unit2, 0x0d);
         out.action(unit, 0x0d);
         self.completed += 1;
+        if self.audit_enabled && self.audit_trades.len() < MAX_PENDING_AUDIT_TRADES {
+            self.audit_trades.push(AuditTrade {
+                seat_a: unit2,
+                seat_b: unit,
+                gold_a_to_b,
+                gold_b_to_a,
+                items_a_to_b,
+                items_b_to_a,
+                item_fingerprint,
+            });
+        }
     }
 
     /// Abort after party removal. The departing client is released during cleanup.
@@ -1413,5 +1485,68 @@ mod tests {
         assert_eq!(trade.gold(0), Some(100_000));
         assert_eq!(trade.gold(1), None);
         assert_eq!(capture.0, vec![(0, 350), (1, 500)]);
+    }
+
+    #[test]
+    fn audit_trade_is_disabled_by_default_and_captures_when_enabled() {
+        struct MockItems {
+            a: (u16, u64),
+            b: (u16, u64),
+        }
+        impl TradeItems for MockItems {
+            fn move_offer(&mut self, src: usize, _dst: usize, _at_reply: usize) -> Option<(u16, u64)> {
+                Some(if src == 0 { self.a } else { self.b })
+            }
+        }
+
+        let traders = [Some(trader(0, 1, 1_000)), Some(trader(1, 2, 2_000))];
+        let mut trade = PairedTrade::new(0);
+        for (seat, offered, gold) in [(0, 250, 1_000), (1, 400, 2_000)] {
+            trade.admit(seat, seat as u32 + 1);
+            trade.seats[seat].state = state::PLAYER_ACCEPTED;
+            trade.seats[seat].copy = Some(TradeCopy { gold_offered: offered, gold, accept_lock_end_tick: 0 });
+        }
+        let mut replies = Vec::new();
+        let mut items = MockItems { a: (2, 0x1111_2222), b: (1, 0x3333_4444) };
+        {
+            let mut out = Out { traders: &traders, replies: &mut replies, items: &mut items };
+            trade.execute(1, 0, 0, &mut out);
+        }
+        assert_eq!(trade.take_completed(), 1);
+        assert!(trade.take_audit_trades().is_empty());
+
+        trade.set_audit_enabled(true);
+        for (seat, offered, gold) in [(0, 150, 1_000), (1, 300, 2_000)] {
+            trade.seats[seat].state = state::PLAYER_ACCEPTED;
+            trade.seats[seat].copy = Some(TradeCopy { gold_offered: offered, gold, accept_lock_end_tick: 0 });
+        }
+        {
+            let mut out = Out { traders: &traders, replies: &mut replies, items: &mut items };
+            trade.execute(1, 0, 0, &mut out);
+        }
+        let captured = trade.take_audit_trades();
+        assert_eq!(captured.len(), 1);
+        assert_eq!(captured[0].seat_a, 0);
+        assert_eq!(captured[0].seat_b, 1);
+        assert_eq!(captured[0].gold_a_to_b, 150);
+        assert_eq!(captured[0].gold_b_to_a, 300);
+        assert_eq!(captured[0].items_a_to_b, 2);
+        assert_eq!(captured[0].items_b_to_a, 1);
+        assert_ne!(captured[0].item_fingerprint, 0);
+        assert!(trade.take_audit_trades().is_empty());
+
+        for (seat, offered, gold) in [(0, 50, 1_000), (1, 0, 2_000)] {
+            trade.seats[seat].state = state::PLAYER_ACCEPTED;
+            trade.seats[seat].copy = Some(TradeCopy { gold_offered: offered, gold, accept_lock_end_tick: 0 });
+        }
+        {
+            let mut out = Out { traders: &traders, replies: &mut replies, items: &mut NoItems };
+            trade.execute(1, 0, 0, &mut out);
+        }
+        let gold_only = trade.take_audit_trades();
+        assert_eq!(gold_only.len(), 1);
+        assert_eq!(gold_only[0].items_a_to_b, 0);
+        assert_eq!(gold_only[0].items_b_to_a, 0);
+        assert_eq!(gold_only[0].item_fingerprint, 0);
     }
 }

@@ -8,7 +8,6 @@ use std::{
     env, fs,
     io::{BufRead, BufReader, Read, Write},
     net::{SocketAddr, TcpListener, TcpStream},
-    os::unix::fs::symlink,
     panic::{AssertUnwindSafe, catch_unwind},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
@@ -490,6 +489,16 @@ fn probe_package(root: &Path) -> PathBuf {
     package
 }
 
+#[cfg(unix)]
+fn link_package(package: &Path, link: &Path) {
+    std::os::unix::fs::symlink(package.canonicalize().unwrap(), link).unwrap();
+}
+
+#[cfg(not(unix))]
+fn link_package(package: &Path, link: &Path) {
+    panic!("link {} to {}: the vertical slice needs a unix host", link.display(), package.display());
+}
+
 struct Report(Vec<(&'static str, Result<(), String>)>);
 
 impl Report {
@@ -514,8 +523,8 @@ fn the_extended_package_plays_end_to_end_headless() {
 
     let mods = root.path().join("mods");
     fs::create_dir_all(&mods).unwrap();
-    symlink(package.canonicalize().unwrap(), mods.join("package")).unwrap();
-    symlink(probe_package(root.path()), mods.join("string-probe")).unwrap();
+    link_package(&package, &mods.join("package"));
+    link_package(&probe_package(root.path()), &mods.join("string-probe"));
     let (mut host, mut address) = Host::spawn(&[&game, &mods]);
     let _server_mods = init_server_mods(Some(&mods), false, None).unwrap();
     let mut source = DataRoot::native_d2r(&game).with_data_profile(DataProfile::D2r34Extended).unwrap().open(true).unwrap();
@@ -570,7 +579,7 @@ fn the_extended_package_plays_end_to_end_headless() {
         drop(host);
         let trimmed = root.path().join("trimmed-mods");
         fs::create_dir_all(&trimmed).unwrap();
-        symlink(states_trimmed_package(&package, root.path()), trimmed.join("package")).unwrap();
+        link_package(&states_trimmed_package(&package, root.path()), &trimmed.join("package"));
         (host, address) = Host::spawn(&[&game, &trimmed]);
         wire = Wire::connect(address);
         joined = Some(wire.join("Slice", skill.class, &upload));

@@ -1,15 +1,21 @@
 //! Deterministic tests of the link core on a virtual fence clock against a scripted hub.
 
+use std::net::{IpAddr, Ipv6Addr, SocketAddr, SocketAddrV6};
 use std::sync::Arc;
+use std::time::Duration;
 
 use d2_link::control::{
     ControlFrame, GameOpen, Heartbeat, HeartbeatAck, HeartbeatSeat, HeartbeatVerdict,
-    HeartbeatVerdictKind, Hello, LocalSeatState, Refused, SaveOutcome, SaveReceipt,
+    HeartbeatVerdictKind, Hello, LocalSeatState, PunchHint, Refused, SaveOutcome, SaveReceipt,
     SaveRejectReason, SeatClaimVerdict, SeatOffer, SeatTakeVerdict, Welcome, WelcomeVerdict,
     WelcomeVerdictKind,
 };
 use d2_link::streams::SaveReason;
-use d2_link::{SaveGroup, SeatRecord, VirtualFenceClock, ZERO_GROUP_ID};
+use d2_link::{
+    AUDIT_GENESIS_HASH, AuditChainVerifier, AuditEvent, AuditEventKind, JournalRecord,
+    MAX_AUDIT_CHARACTER_LEN, MAX_AUDIT_DETAIL_LEN, SaveGroup, SeatRecord, VirtualFenceClock,
+    ZERO_GROUP_ID,
+};
 use d2_realm::GsEndpoint;
 use d2_tickets::{
     KeyState, PublicKeyEntry, SigningKeyPair, TICKET_TTL_MS, TicketBody, TicketError,
@@ -18,13 +24,15 @@ use d2_tickets::{
 use sha2::{Digest, Sha256};
 
 use super::fsm::{
-    CODE_LREV, CODE_LSUP, Effect, ExitReason, GameAbortReason, IdSource, LinkConfig, LinkCore,
-    LinkSignal, LinkState, SeatLostReason, SeatOutcome,
+    CODE_LPRO, CODE_LREV, CODE_LSUP, Effect, ExitReason, GameAbortReason, IdSource, LinkConfig,
+    LinkCore, LinkSignal, LinkState, MAX_JOURNAL_QUEUE, SeatLostReason, SeatOutcome,
+    format_refusal_code, is_public_reflexive_addr,
 };
 use super::groups::{GameError, SeatImage};
 use super::tickets::{
     ClaimStatus, StageBError, TakeStatus, TargetGame, TicketReject, abort_reason,
 };
+use super::transport::{MAX_CONCURRENT_PUNCHES, PunchLimiter};
 
 const WALL0: u64 = 1_700_000_000_000;
 const CERT: [u8; 32] = [0x22; 32];
@@ -111,6 +119,40 @@ impl Fx {
             .filter_map(|e| {
                 if let Effect::SendGroup { group, .. } = e {
                     Some(Arc::clone(group))
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+    fn journals(&self) -> Vec<(u64, u64, Arc<[u8]>)> {
+        self.0
+            .iter()
+            .filter_map(|e| {
+                if let Effect::SendJournal {
+                    conn_id,
+                    seq,
+                    bytes,
+                } = e
+                {
+                    Some((*conn_id, *seq, Arc::clone(bytes)))
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+    fn punches(&self) -> Vec<(SocketAddr, [u8; 32], Duration)> {
+        self.0
+            .iter()
+            .filter_map(|e| {
+                if let Effect::Punch {
+                    peer,
+                    ticket_nonce_hash,
+                    initial_delay,
+                } = e
+                {
+                    Some((*peer, *ticket_nonce_hash, *initial_delay))
                 } else {
                     None
                 }
@@ -262,6 +304,7 @@ impl Rig {
             margin_ms: 5_000,
             keys: vec![key_entry(1, KeyState::Active)],
             verdicts,
+            observed_addr: None,
         })
     }
 
@@ -301,6 +344,7 @@ impl Rig {
                     verdict: verdict(s),
                 })
                 .collect(),
+            observed_addr: None,
         })
     }
 
@@ -907,6 +951,7 @@ fn a_missing_heartbeat_verdict_counts_as_revoked_and_aborts_the_whole_game() {
             lease_id: 1,
             verdict: HeartbeatVerdictKind::Renewed,
         }],
+        observed_addr: None,
     });
     let fx = rig.recv(conn, ack);
     assert_eq!(
@@ -2371,4 +2416,615 @@ fn p1_7_abort_game_local_tells_the_hub_discards_saves_and_reports_whether_the_ga
     assert_eq!(discarded(&fx), vec![g1]);
     assert!(!rig.core.abort_game_local(GAME, "again".into()));
     assert!(!rig.core.has_unresolved_saves());
+}
+
+// ---- D8 observed_addr + dynamic GsEndpoint refresh ----
+
+#[test]
+fn public_reflexive_addr_filtering_rejects_non_public_and_accepts_global() {
+    let v4 = |a, b, c, d, port| SocketAddr::from((std::net::Ipv4Addr::new(a, b, c, d), port));
+    for addr in [
+        v4(0, 0, 0, 0, 4000),
+        v4(0, 1, 2, 3, 4000),
+        v4(127, 0, 0, 1, 4000),
+        v4(10, 0, 0, 1, 4000),
+        v4(172, 16, 0, 1, 4000),
+        v4(172, 31, 255, 254, 4000),
+        v4(192, 168, 1, 1, 4000),
+        v4(169, 254, 10, 20, 4000),
+        v4(100, 64, 0, 1, 4000),
+        v4(100, 127, 255, 254, 4000),
+        v4(192, 0, 0, 1, 4000),
+        v4(198, 18, 0, 1, 4000),
+        v4(198, 19, 255, 254, 4000),
+        v4(224, 0, 0, 1, 4000),
+        v4(240, 0, 0, 1, 4000),
+        v4(255, 255, 255, 255, 4000),
+        v4(203, 0, 113, 5, 0),
+        "[::]:4000".parse().unwrap(),
+        "[::1]:4000".parse().unwrap(),
+        "[fe80::1]:4000".parse().unwrap(),
+        "[fc00::1]:4000".parse().unwrap(),
+        "[fd12:3456::1]:4000".parse().unwrap(),
+        "[ff02::1]:4000".parse().unwrap(),
+        "[2001:db8::1]:4000".parse().unwrap(),
+        "[::ffff:203.0.113.5]:4000".parse().unwrap(),
+        "[2001:4860:4860::8888]:0".parse().unwrap(),
+    ] {
+        assert!(!is_public_reflexive_addr(addr), "{addr} must be rejected");
+    }
+
+    for addr in [
+        v4(1, 1, 1, 1, 4000),
+        v4(8, 8, 8, 8, 6112),
+        v4(100, 63, 255, 255, 4000),
+        v4(100, 128, 0, 1, 4000),
+        v4(172, 15, 255, 255, 4000),
+        v4(172, 32, 0, 1, 4000),
+        v4(198, 51, 100, 7, 4000),
+        v4(203, 0, 113, 5, 4000),
+        "[2001:4860:4860::8888]:4000".parse().unwrap(),
+        "[2606:4700:4700::1111]:4000".parse().unwrap(),
+    ] {
+        assert!(is_public_reflexive_addr(addr), "{addr} must be accepted");
+    }
+}
+
+#[test]
+fn welcome_and_heartbeat_observed_addr_refresh_endpoint_and_survive_static_base_updates() {
+    let mut rig = Rig::new();
+    let static_base = rig.core.cfg.endpoint.clone();
+    assert_eq!(static_base.candidates, vec!["127.0.0.1:4000".parse::<SocketAddr>().unwrap()]);
+
+    let (conn, hello) = rig.dial();
+    let wan1: SocketAddr = "203.0.113.10:4000".parse().unwrap();
+    let mut welcome = rig.welcome_frame(&hello, 1, vec![]);
+    if let ControlFrame::Welcome(w) = &mut welcome {
+        w.observed_addr = Some(wan1);
+    }
+    let fx = rig.recv(conn, welcome);
+    let first_hb = fx.heartbeats()[0];
+    assert_eq!(
+        first_hb.endpoint.candidates,
+        vec![wan1],
+        "loopback fallback dropped and public observed_addr published on first heartbeat"
+    );
+
+    // Static startup endpoint passed by publish_heartbeat must not clobber dynamic observed_addr.
+    rig.core.update_base_endpoint(static_base.clone());
+    assert_eq!(rig.core.cfg.endpoint.candidates, vec![wan1]);
+
+    // Private/loopback observed_addr in HeartbeatAck is ignored.
+    let mut ack = rig.ack_frame(first_hb, |_| HeartbeatVerdictKind::Renewed);
+    if let ControlFrame::HeartbeatAck(a) = &mut ack {
+        a.observed_addr = Some(SocketAddr::from((std::net::Ipv4Addr::new(192, 168, 1, 50), 4000)));
+    }
+    rig.recv(conn, ack);
+    assert_eq!(rig.core.cfg.endpoint.candidates, vec![wan1]);
+
+    // WAN IP change replaces the previous reflexive addr cleanly.
+    let fx = rig.advance(2_000);
+    let hb2 = fx.heartbeats()[0];
+    let wan2: SocketAddr = "198.51.100.22:4500".parse().unwrap();
+    let mut ack2 = rig.ack_frame(hb2, |_| HeartbeatVerdictKind::Renewed);
+    if let ControlFrame::HeartbeatAck(a) = &mut ack2 {
+        a.observed_addr = Some(wan2);
+    }
+    rig.recv(conn, ack2);
+    assert_eq!(rig.core.cfg.endpoint.candidates, vec![wan2]);
+
+    // Next heartbeat carries the updated WAN IP.
+    let fx = rig.advance(2_000);
+    assert_eq!(fx.heartbeats()[0].endpoint.candidates, vec![wan2]);
+
+    // IPv6 observed_addr with non-zero flowinfo/scope_id is canonicalized to zero flowinfo/scope_id.
+    let v6_ip: Ipv6Addr = "2001:4860:4860::8888".parse().unwrap();
+    let dirty_v6 = SocketAddr::V6(SocketAddrV6::new(v6_ip, 4000, 7, 3));
+    let clean_v6 = SocketAddr::new(IpAddr::V6(v6_ip), 4000);
+    let mut ack3 = rig.ack_frame(fx.heartbeats()[0], |_| HeartbeatVerdictKind::Renewed);
+    if let ControlFrame::HeartbeatAck(a) = &mut ack3 {
+        a.observed_addr = Some(dirty_v6);
+    }
+    rig.recv(conn, ack3);
+    assert_eq!(rig.core.cfg.endpoint.candidates, vec![clean_v6]);
+    assert!(d2_realm::encode_gs_endpoint(&rig.core.cfg.endpoint).is_ok());
+
+    // Four IPv6 base candidates + public IPv4 observed_addr replaces the 4th entry for dual-stack.
+    let four_v6 = GsEndpoint {
+        player_hosted: false,
+        candidates: vec![
+            "[2001:4860:4860::1]:4000".parse().unwrap(),
+            "[2001:4860:4860::2]:4000".parse().unwrap(),
+            "[2001:4860:4860::3]:4000".parse().unwrap(),
+            "[2001:4860:4860::4]:4000".parse().unwrap(),
+        ],
+        node_cert_sha256: CERT,
+    };
+    rig.core.update_base_endpoint(four_v6);
+    let fx = rig.advance(2_000);
+    let mut ack4 = rig.ack_frame(fx.heartbeats()[0], |_| HeartbeatVerdictKind::Renewed);
+    if let ControlFrame::HeartbeatAck(a) = &mut ack4 {
+        a.observed_addr = Some(wan1);
+    }
+    rig.recv(conn, ack4);
+    assert_eq!(
+        rig.core.cfg.endpoint.candidates,
+        vec![
+            "[2001:4860:4860::1]:4000".parse::<SocketAddr>().unwrap(),
+            "[2001:4860:4860::2]:4000".parse::<SocketAddr>().unwrap(),
+            "[2001:4860:4860::3]:4000".parse::<SocketAddr>().unwrap(),
+            wan1,
+        ]
+    );
+}
+
+// ---- D7 PunchHint ----
+
+#[test]
+fn punch_hint_validates_seat_clamps_delay_and_ignores_stale_without_dropping_link() {
+    let mut rig = Rig::new();
+    let conn = rig.link_up();
+    rig.open(GAME, 1);
+    let _ticket = rig.offer(conn, GAME, 1, 1, false);
+    let peer: SocketAddr = "203.0.113.99:51234".parse().unwrap();
+    let nonce_hash = [0xAB; 32];
+    let hub_now = WALL0 + rig.now();
+
+    // Exact delay inside 0..=2000ms.
+    let fx = rig.recv(
+        conn,
+        ControlFrame::PunchHint(PunchHint {
+            lease_id: 1,
+            lease_epoch: 1,
+            game_uid: GAME,
+            ticket_nonce_hash: nonce_hash,
+            punch_peer: peer,
+            punch_start_hub_ms: hub_now + 750,
+        }),
+    );
+    assert_eq!(fx.punches(), vec![(peer, nonce_hash, Duration::from_millis(750))]);
+    assert_eq!(fx.closes(), 0);
+
+    // Delay > 2000ms is clamped to 2000ms.
+    let fx = rig.recv(
+        conn,
+        ControlFrame::PunchHint(PunchHint {
+            lease_id: 1,
+            lease_epoch: 1,
+            game_uid: GAME,
+            ticket_nonce_hash: nonce_hash,
+            punch_peer: peer,
+            punch_start_hub_ms: hub_now + 9_999,
+        }),
+    );
+    assert_eq!(fx.punches(), vec![(peer, nonce_hash, Duration::from_millis(2_000))]);
+
+    // Past punch_start_hub_ms saturates to 0ms.
+    let fx = rig.recv(
+        conn,
+        ControlFrame::PunchHint(PunchHint {
+            lease_id: 1,
+            lease_epoch: 1,
+            game_uid: GAME,
+            ticket_nonce_hash: nonce_hash,
+            punch_peer: peer,
+            punch_start_hub_ms: hub_now - 500,
+        }),
+    );
+    assert_eq!(fx.punches(), vec![(peer, nonce_hash, Duration::ZERO)]);
+
+    // Stale / mismatched lease_id, lease_epoch, game_uid or bad peer are ignored without closing the link.
+    for bad in [
+        PunchHint {
+            lease_id: 99,
+            lease_epoch: 1,
+            game_uid: GAME,
+            ticket_nonce_hash: nonce_hash,
+            punch_peer: peer,
+            punch_start_hub_ms: hub_now,
+        },
+        PunchHint {
+            lease_id: 1,
+            lease_epoch: 2,
+            game_uid: GAME,
+            ticket_nonce_hash: nonce_hash,
+            punch_peer: peer,
+            punch_start_hub_ms: hub_now,
+        },
+        PunchHint {
+            lease_id: 1,
+            lease_epoch: 1,
+            game_uid: OTHER_GAME,
+            ticket_nonce_hash: nonce_hash,
+            punch_peer: peer,
+            punch_start_hub_ms: hub_now,
+        },
+        PunchHint {
+            lease_id: 1,
+            lease_epoch: 1,
+            game_uid: GAME,
+            ticket_nonce_hash: nonce_hash,
+            punch_peer: "203.0.113.99:0".parse().unwrap(),
+            punch_start_hub_ms: hub_now,
+        },
+        PunchHint {
+            lease_id: 1,
+            lease_epoch: 1,
+            game_uid: GAME,
+            ticket_nonce_hash: nonce_hash,
+            punch_peer: "0.0.0.0:5000".parse().unwrap(),
+            punch_start_hub_ms: hub_now,
+        },
+        PunchHint {
+            lease_id: 1,
+            lease_epoch: 1,
+            game_uid: GAME,
+            ticket_nonce_hash: nonce_hash,
+            punch_peer: SocketAddr::from((std::net::Ipv4Addr::new(224, 0, 0, 1), 5000)),
+            punch_start_hub_ms: hub_now,
+        },
+    ] {
+        let fx = rig.recv(conn, ControlFrame::PunchHint(bad));
+        assert!(fx.punches().is_empty(), "invalid hint must not punch: {bad:?}");
+        assert_eq!(fx.closes(), 0, "invalid hint must not drop the link");
+    }
+    assert_eq!(rig.core.state(), LinkState::Linked);
+
+    // Also works for an already attached seat.
+    rig.join(conn, GAME, 2, false);
+    let fx = rig.recv(
+        conn,
+        ControlFrame::PunchHint(PunchHint {
+            lease_id: 2,
+            lease_epoch: 1,
+            game_uid: GAME,
+            ticket_nonce_hash: nonce_hash,
+            punch_peer: peer,
+            punch_start_hub_ms: hub_now + 250,
+        }),
+    );
+    assert_eq!(fx.punches(), vec![(peer, nonce_hash, Duration::from_millis(250))]);
+}
+
+#[test]
+fn punch_limiter_enforces_cap_and_releases_on_drop_and_panic() {
+    let limiter = PunchLimiter::new(MAX_CONCURRENT_PUNCHES);
+    let mut slots = Vec::new();
+    for _ in 0..MAX_CONCURRENT_PUNCHES {
+        slots.push(limiter.try_acquire().expect("slot below cap"));
+    }
+    assert_eq!(limiter.active_count(), MAX_CONCURRENT_PUNCHES);
+    assert!(limiter.try_acquire().is_none(), "excess hint must be dropped at cap");
+
+    slots.pop();
+    assert_eq!(limiter.active_count(), MAX_CONCURRENT_PUNCHES - 1);
+    let panic_slot = limiter.try_acquire().expect("reclaimed slot");
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        let _guard = panic_slot;
+        panic!("simulated punch worker unwind");
+    }));
+    assert_eq!(limiter.active_count(), MAX_CONCURRENT_PUNCHES - 1);
+    drop(slots);
+    assert_eq!(limiter.active_count(), 0);
+}
+
+// ---- D10 D2JR audit chain & seat account_ref ----
+
+#[test]
+fn audit_chain_sanitizes_fields_avoids_seq_gaps_on_queue_full_and_retries_across_reconnect() {
+    let mut rig = Rig::new();
+    let conn = rig.link_up();
+    let mut verifier = AuditChainVerifier::new();
+
+    // Event 0: control chars stripped, UTF-8 char-boundary truncated, detail clamped, hub_unix_ms filled.
+    let mut ev0 = AuditEvent::new(AuditEventKind::ItemDrop, 0, GAME);
+    ev0.lease_id = 1;
+    ev0.account_ref = [0x11; 16];
+    ev0.character = format!("He\0ro\n\t{}", "é".repeat(20));
+    ev0.detail = vec![0xCD; MAX_AUDIT_DETAIL_LEN + 128];
+    assert!(rig.core.emit_audit(ev0));
+    let journals = rig.fx().journals();
+    assert_eq!(journals.len(), 1);
+    let (sent_conn, seq0, bytes0) = &journals[0];
+    assert_eq!((*sent_conn, *seq0), (conn, 0));
+
+    let verified0 = verifier.verify_wire(bytes0).unwrap();
+    assert_eq!(verified0.seq, 0);
+    assert_eq!(verified0.prev_hash, AUDIT_GENESIS_HASH);
+    assert_eq!(verified0.event.hub_unix_ms, WALL0 + rig.now());
+    assert!(!verified0.event.character.chars().any(char::is_control));
+    assert!(verified0.event.character.len() <= MAX_AUDIT_CHARACTER_LEN);
+    assert!(verified0.event.character.starts_with("Hero"));
+    assert_eq!(verified0.event.detail.len(), MAX_AUDIT_DETAIL_LEN);
+
+    // Simulate transient send failure + disconnect: seq 0 must stay at front and resend on reconnect.
+    rig.core.on_journal_sent(conn, 0, false);
+    assert!(rig.fx().journals().is_empty());
+    assert!(rig.core.has_pending_journal());
+
+    // Emit seq 1 while seq 0 is still queued; nothing new sent while disconnected.
+    rig.core.on_conn_closed(conn, None);
+    rig.fx();
+    assert!(rig.core.emit_audit(AuditEvent::new(AuditEventKind::BossKill, 0, GAME)));
+    assert!(rig.fx().journals().is_empty());
+
+    rig.clock.advance_ms(300);
+    let (conn2, hello) = rig.dial();
+    let fx = rig.welcome(conn2, &hello);
+    let resent = fx.journals();
+    assert_eq!(resent.len(), 1);
+    assert_eq!((resent[0].0, resent[0].1), (conn2, 0));
+    assert_eq!(resent[0].2.as_ref(), bytes0.as_ref());
+
+    // Confirm seq 0 -> immediately pumps seq 1.
+    rig.core.on_journal_sent(conn2, 0, true);
+    let next = rig.fx().journals();
+    assert_eq!(next.len(), 1);
+    assert_eq!((next[0].0, next[0].1), (conn2, 1));
+    let verified1 = verifier.verify_wire(&next[0].2).unwrap();
+    assert_eq!(verified1.seq, 1);
+    assert_eq!(verified1.prev_hash, verified0.record_digest);
+    rig.core.on_journal_sent(conn2, 1, true);
+    assert!(!rig.core.has_pending_journal());
+
+    // Disconnect and fill the queue to MAX_JOURNAL_QUEUE; excess drops BEFORE push so no seq gaps occur.
+    rig.core.on_conn_closed(conn2, None);
+    rig.fx();
+    for i in 0..MAX_JOURNAL_QUEUE {
+        let mut ev = AuditEvent::new(AuditEventKind::GoldDelta, 0, GAME);
+        ev.amount_delta = i as i64;
+        assert!(rig.core.emit_audit(ev), "event {i} should enqueue");
+    }
+    assert!(
+        !rig.core.emit_audit(AuditEvent::new(AuditEventKind::XpGain, 0, GAME)),
+        "overflow event must be dropped before pushing to chain"
+    );
+
+    rig.clock.advance_ms(300);
+    let (conn3, hello3) = rig.dial();
+    let mut fx = rig.welcome(conn3, &hello3);
+    for expected_seq in 2..(2 + MAX_JOURNAL_QUEUE as u64) {
+        let batch = fx.journals();
+        assert_eq!(batch.len(), 1);
+        assert_eq!(batch[0].1, expected_seq);
+        verifier.verify_wire(&batch[0].2).unwrap();
+        rig.core.on_journal_sent(conn3, expected_seq, true);
+        fx = rig.fx();
+    }
+    assert!(!rig.core.has_pending_journal());
+
+    // Next event after overflow has the exact contiguous sequence number and valid prev_hash.
+    assert!(rig.core.emit_audit(AuditEvent::new(AuditEventKind::SeatLeave, 0, GAME)));
+    let after = rig.fx().journals();
+    assert_eq!(after.len(), 1);
+    assert_eq!(after[0].1, 2 + MAX_JOURNAL_QUEUE as u64);
+    let rec = JournalRecord::decode(&after[0].2).unwrap();
+    assert_eq!(rec.seq, 2 + MAX_JOURNAL_QUEUE as u64);
+    verifier.verify_wire(&after[0].2).unwrap();
+}
+
+#[test]
+fn claim_grant_and_seat_account_ref_retain_account_ref_until_release() {
+    let mut rig = Rig::new();
+    let conn = rig.link_up();
+    rig.open(GAME, 1);
+    let ticket = rig.offer(conn, GAME, 7, 1, false);
+    let expected_ref = [7u8; 16];
+    assert_eq!(rig.core.seat_account_ref(7), Some(expected_ref));
+
+    let handle = rig.core.claim_ticket(&ticket, Rig::target(GAME)).unwrap();
+    rig.fx();
+    rig.recv(
+        conn,
+        ControlFrame::SeatClaimAck {
+            lease_id: 7,
+            lease_epoch: 1,
+            attempt_id: handle.attempt_id,
+            verdict: SeatClaimVerdict::Admitting,
+        },
+    );
+    let ClaimStatus::Admitting(grant) = rig.core.claim_status(&handle) else {
+        panic!("expected admitting grant");
+    };
+    assert_eq!(grant.account_ref, expected_ref);
+
+    rig.core
+        .verify_stage_b(7, 1, MANIFEST, USER_HASH, 4, 4)
+        .unwrap();
+    rig.take(7);
+    rig.take_ack(conn, 7, handle.attempt_id, SeatTakeVerdict::Active);
+    rig.core.attach_seat(GAME, 7, 1).unwrap();
+    assert_eq!(
+        rig.core.seat_account_ref(7),
+        Some(expected_ref),
+        "account_ref survives attach_seat"
+    );
+
+    let g = rig
+        .core
+        .depart_seat(GAME, 7, SaveReason::Leave, Rig::images(&[7], 1))
+        .unwrap();
+    rig.fx();
+    rig.receipt(conn, g, SaveOutcome::Committed);
+    assert_eq!(rig.core.seat_account_ref(7), None, "cleaned up after release");
+}
+
+// ---- Hello refusal diagnostics & rate-limiting ----
+
+#[test]
+fn hello_refusal_diagnostics_format_sanitize_rate_limit_and_preserve_exit_codes() {
+    assert_eq!(format_refusal_code(CODE_LSUP), "LSUP (0x4c535550)");
+    assert_eq!(format_refusal_code(CODE_LREV), "LREV (0x4c524556)");
+    assert_eq!(format_refusal_code(CODE_LPRO), "LPRO (0x4c50524f)");
+    assert_eq!(format_refusal_code(u32::from_be_bytes(*b"LREF")), "LREF (0x4c524546)");
+    assert_eq!(format_refusal_code(u32::from_be_bytes(*b"NAUT")), "NAUT (0x4e415554)");
+    assert_eq!(format_refusal_code(0x0001_0203), "0x00010203");
+
+    let mut rig = Rig::new();
+    let code_lref = u32::from_be_bytes(*b"LREF");
+    let code_naut = u32::from_be_bytes(*b"NAUT");
+
+    // First refusal logs with sanitized reason and never prints hello_nonce.
+    let (conn1, hello1) = rig.dial();
+    rig.recv(
+        conn1,
+        ControlFrame::Refused(Refused {
+            hello_nonce: hello1.hello_nonce,
+            attempt_no: hello1.attempt_no,
+            code: code_lref,
+            reason: format!("hub\n\t\0 busy {}", "x".repeat(300)),
+        }),
+    );
+    assert_eq!(rig.core.refusal_logs.len(), 1);
+    assert!(rig.core.refusal_logs[0].contains("LREF (0x4c524546)"));
+    assert!(!rig.core.refusal_logs[0].contains('\n'));
+    assert!(!rig.core.refusal_logs[0].contains('\0'));
+    assert!(rig.core.refusal_logs[0].len() < 320);
+    assert!(rig.core.exit_reason().is_none());
+
+    // Identical refusal within 30s is rate-limited.
+    rig.clock.advance_ms(5_000);
+    let (conn2, hello2) = rig.dial();
+    rig.recv(
+        conn2,
+        ControlFrame::Refused(Refused {
+            hello_nonce: hello2.hello_nonce,
+            attempt_no: hello2.attempt_no,
+            code: code_lref,
+            reason: format!("hub\n\t\0 busy {}", "x".repeat(300)),
+        }),
+    );
+    assert_eq!(rig.core.refusal_logs.len(), 1, "identical refusal within 30s suppressed");
+
+    // Identical refusal after 30s logs again.
+    rig.clock.advance_ms(25_000);
+    let (conn3, hello3) = rig.dial();
+    rig.recv(
+        conn3,
+        ControlFrame::Refused(Refused {
+            hello_nonce: hello3.hello_nonce,
+            attempt_no: hello3.attempt_no,
+            code: code_lref,
+            reason: format!("hub\n\t\0 busy {}", "x".repeat(300)),
+        }),
+    );
+    assert_eq!(rig.core.refusal_logs.len(), 2, "identical refusal after 30s logged");
+
+    // Different (code, reason) logs immediately.
+    rig.clock.advance_ms(5_000);
+    let (conn4, hello4) = rig.dial();
+    rig.recv(
+        conn4,
+        ControlFrame::Refused(Refused {
+            hello_nonce: hello4.hello_nonce,
+            attempt_no: hello4.attempt_no,
+            code: code_naut,
+            reason: "cert denied".into(),
+        }),
+    );
+    assert_eq!(rig.core.refusal_logs.len(), 3);
+    assert!(rig.core.refusal_logs[2].contains("NAUT (0x4e415554)"));
+
+    // Terminal LSUP logs and preserves exit code 75.
+    rig.clock.advance_ms(5_000);
+    let (conn5, hello5) = rig.dial();
+    rig.recv(
+        conn5,
+        ControlFrame::Refused(Refused {
+            hello_nonce: hello5.hello_nonce,
+            attempt_no: hello5.attempt_no,
+            code: CODE_LSUP,
+            reason: "replaced".into(),
+        }),
+    );
+    assert_eq!(rig.core.refusal_logs.len(), 4);
+    assert!(rig.core.refusal_logs[3].contains("LSUP (0x4c535550)"));
+    assert_eq!(rig.core.exit_reason(), Some(&ExitReason::Superseded));
+    assert_eq!(ExitReason::Superseded.code(), 75);
+}
+
+#[test]
+fn transient_journal_send_failure_schedules_wake_and_retries_on_tick() {
+    let mut rig = Rig::new();
+    let conn = rig.link_up();
+    let mut ev = d2_link::AuditEvent::new(d2_link::AuditEventKind::SeatJoin, 0, GAME);
+    ev.lease_id = 11;
+    ev.character = "RetryHero".into();
+    assert!(rig.core.emit_audit(ev));
+
+    let fx = rig.fx();
+    let sent: Vec<u64> = fx
+        .0
+        .iter()
+        .filter_map(|e| match e {
+            Effect::SendJournal { seq, .. } => Some(*seq),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(sent, [0]);
+
+    // Transient failure while still welcomed must schedule a wake and NOT stall until reconnect.
+    rig.core.on_journal_sent(conn, 0, false);
+    assert!(rig.core.has_pending_journal());
+    let now = rig.core.now_ms();
+    let wake = rig.core.next_wake_ms().expect("retry wake scheduled");
+    assert!(wake <= now + 500);
+
+    // Before retry deadline, tick does not resend.
+    let early = rig.advance(250);
+    assert!(
+        !early
+            .0
+            .iter()
+            .any(|e| matches!(e, Effect::SendJournal { .. }))
+    );
+
+    // At retry deadline, tick retries seq 0 in-order.
+    let retry = rig.advance(250);
+    let resent: Vec<u64> = retry
+        .0
+        .iter()
+        .filter_map(|e| match e {
+            Effect::SendJournal { seq, .. } => Some(*seq),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(resent, [0]);
+
+    rig.core.on_journal_sent(conn, 0, true);
+    assert!(!rig.core.has_pending_journal());
+}
+
+#[test]
+fn observed_public_ipv4_replaces_non_public_ipv4_when_base_endpoint_is_full() {
+    let mut rig = Rig::new();
+    let conn = rig.link_up();
+    let private_v4 = SocketAddr::from((std::net::Ipv4Addr::new(10, 0, 0, 5), 4000));
+    let v6_1: SocketAddr = "[2606:4700::1]:4000".parse().unwrap();
+    let v6_2: SocketAddr = "[2606:4700::2]:4000".parse().unwrap();
+    let v6_3: SocketAddr = "[2606:4700::3]:4000".parse().unwrap();
+    let public_v4: SocketAddr = "203.0.113.34:4000".parse().unwrap();
+
+    rig.core.update_base_endpoint(d2_realm::GsEndpoint {
+        player_hosted: false,
+        candidates: vec![private_v4, v6_1, v6_2, v6_3],
+        node_cert_sha256: [0x11; 32],
+    });
+    let hb_fx = rig.advance(2_000);
+    let hb_seq = hb_fx.heartbeats()[0].hb_seq;
+    rig.recv(
+        conn,
+        ControlFrame::HeartbeatAck(d2_link::HeartbeatAck {
+            hb_seq,
+            hub_unix_ms: 1_700_000_005_000,
+            granted_ttl_ms: 30_000,
+            verdicts: Vec::new(),
+            observed_addr: Some(public_v4),
+        }),
+    );
+    let next_hb = rig.advance(2_000);
+    assert_eq!(
+        next_hb.heartbeats()[0].endpoint.candidates,
+        vec![public_v4, v6_1, v6_2, v6_3]
+    );
 }

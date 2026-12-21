@@ -276,6 +276,23 @@ pub(crate) fn saved_expansion_items(sections: &ItemSectionRecords) -> (Vec<Saved
     (hireling, sections.golem.as_ref().map(ItemRecordTree::tree))
 }
 
+pub use crate::character::paired_trade::AuditTrade;
+pub use crate::item::ground::AuditItemDrop;
+pub use crate::monster::live::AuditBossKill;
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct AuditDrain {
+    pub item_drops: Vec<AuditItemDrop>,
+    pub trades: Vec<AuditTrade>,
+    pub boss_kills: Vec<AuditBossKill>,
+}
+
+impl AuditDrain {
+    pub fn is_empty(&self) -> bool {
+        self.item_drops.is_empty() && self.trades.is_empty() && self.boss_kills.is_empty()
+    }
+}
+
 /// Live state to write into one character's save.
 #[derive(Clone, Debug, Default)]
 pub struct LiveSave {
@@ -320,6 +337,26 @@ pub struct LiveSave {
     /// Save the position and items of the most valuable corpse. `Some(None)` writes an empty list
     /// and `None` preserves the loaded block.
     pub(crate) corpse: Option<Option<(u32, u32, Vec<u8>)>>,
+}
+
+impl LiveSave {
+    pub fn audit_vitals(&self) -> (u8, u32, i64) {
+        let mut level: u8 = 0;
+        let mut experience: u32 = 0;
+        let mut carried_gold: Option<i32> = None;
+        let mut gold_bank: i32 = 0;
+        for &(id, value) in &self.stats {
+            match id {
+                STAT_LEVEL => level = value.clamp(0, i32::from(u8::MAX)) as u8,
+                STAT_EXPERIENCE => experience = value as u32,
+                STAT_GOLD => carried_gold = Some(value),
+                STAT_GOLDBANK => gold_bank = value,
+                _ => {}
+            }
+        }
+        let carried = carried_gold.or_else(|| self.carried.as_ref().map(|(_, gold)| *gold)).unwrap_or(0);
+        (level, experience, i64::from(carried) + i64::from(gold_bank))
+    }
 }
 
 /// Player path, movement mode and pending interactions.
@@ -2415,6 +2452,33 @@ impl LiveWorld {
             peer_injected_packets: BTreeMap::new(),
             dev_chat_enabled: None,
         })
+    }
+
+    pub fn enable_audit_events(&mut self) {
+        self.area.st.audit_enabled = true;
+        if let Some(loot) = self.area.st.loot.as_mut() {
+            loot.audit_enabled = true;
+        }
+        self.trade.set_audit_enabled(true);
+    }
+
+    pub fn take_audit_events(&mut self) -> AuditDrain {
+        if !self.area.st.audit_enabled {
+            return AuditDrain::default();
+        }
+        let item_drops = self
+            .area
+            .st
+            .loot
+            .as_mut()
+            .map_or_else(Vec::new, Loot::take_audit_drops);
+        let trades = self.trade.take_audit_trades();
+        let boss_kills = self.area.st.take_audit_boss_kills();
+        AuditDrain { item_drops, trades, boss_kills }
+    }
+
+    pub fn peer_of_client(&self, client: usize) -> Option<Peer> {
+        self.slots.get(client).and_then(Option::as_ref).map(|slot| slot.peer)
     }
 
     pub const fn runtime_profile(&self) -> RuntimeProfile {
@@ -5060,3 +5124,53 @@ mod resistance_scroll_tests;
 #[cfg(test)]
 #[path = "live_world_dev_chat_tests.rs"]
 mod dev_chat_tests;
+
+#[cfg(test)]
+mod audit_tests {
+    use super::*;
+
+    #[test]
+    fn live_save_audit_vitals_reads_stats_clamps_and_falls_back_to_classic_carried_gold() {
+        assert_eq!(LiveSave::default().audit_vitals(), (0, 0, 0));
+
+        let native = LiveSave {
+            stats: vec![
+                (STAT_LEVEL, 300),
+                (STAT_EXPERIENCE, 123_456),
+                (STAT_GOLD, 2_000_000_000),
+                (STAT_GOLDBANK, 1_500_000_000),
+            ],
+            carried: Some((Vec::new(), 42)),
+            ..LiveSave::default()
+        };
+        assert_eq!(native.audit_vitals(), (u8::MAX, 123_456, 3_500_000_000));
+
+        let high_xp: u32 = 3_520_485_254;
+        let classic = LiveSave {
+            stats: vec![
+                (STAT_LEVEL, 99),
+                (STAT_EXPERIENCE, high_xp as i32),
+                (STAT_GOLDBANK, 250_000),
+            ],
+            carried: Some((Vec::new(), 75_000)),
+            ..LiveSave::default()
+        };
+        assert_eq!(classic.audit_vitals(), (99, high_xp, 325_000));
+    }
+
+    #[test]
+    fn audit_drain_is_empty_checks_all_collections() {
+        let mut drain = AuditDrain::default();
+        assert!(drain.is_empty());
+
+        drain.boss_kills.push(AuditBossKill {
+            killer_client: Some(0),
+            victim_class_id: 156,
+            victim_level: 12,
+            boss_no: -1,
+            is_prime_evil: false,
+            is_superunique: false,
+        });
+        assert!(!drain.is_empty());
+    }
+}

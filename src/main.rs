@@ -118,7 +118,7 @@ Usage:
       [--exit-on-input-end] [--live-world | --admission-probe] [--game-seed SEED]
       [--periodic-save-frames N] [--dev-menu-accounts LIST]...
       [--quic-only --quic-identity BASE [--quic-threads N] [--quic-cc cubic|bbr] [--realm-proof]
-       [--advertise ADDR|IP]... (at most 4) [--link-bundle PATH]]
+       [--advertise ADDR|IP]... (at most 4) [--link-bundle PATH [--exit-on-drain]]]
   d2-server serve-tcpip -ip ADDR[:PORT] [--d2r] [--shared-stash] [--data-dir PATH] [--data legacy|d2r] [--mod-dir PATH]
       [--realm-proof-cert PATH --realm-proof-key PATH [--realm-proof-bans PATH] [--realm-proof-ttl SECONDS]
        [--realm-proof-login-limit N]]
@@ -342,7 +342,8 @@ port from its own game endpoint, takes games and seats from the hub instead of -
 whole games through the hub. It needs --quic-only, --quic-identity BASE, --realm-proof and --d2r, and implies
 --write-saves. d2-server node-identity --quic-identity BASE --print-fp prints the node certificate's SHA-256 for the
 hub's enrollment and creates the identity if absent. When the hub supersedes this node, does not welcome it or refuses
-its version, the process exits with status 75, 76 or 78 after every game has stopped.
+its version, the process exits with status 75, 76 or 78 after every game has stopped. Add --exit-on-drain with
+--link-bundle to exit cleanly with status 0 once the hub sends Drain and active games drop to 0.
 Use --dev-menu-accounts LIST (repeatable, comma-separated; also D2_SERVER_DEV_MENU_ACCOUNTS, which is unioned in) to
 allow the developer menu for gateway-vouched account names on a --store realm. Names are trimmed, lowercased and must
 match [a-z0-9_-]{1,31}; the default is empty, so no seat gets the menu. A --link-bundle node refuses both: it takes
@@ -1976,6 +1977,7 @@ fn parse_realm_options(
     let mut periodic_save_frames = None;
     let mut exit_after = None;
     let mut exit_on_input_end = false;
+    let mut exit_on_drain = false;
     let mut live_world = false;
     let mut admission_probe = false;
     let mut game_seed = None;
@@ -2035,6 +2037,13 @@ fn parse_realm_options(
         }
         if arg == "--exit-on-input-end" {
             exit_on_input_end = true;
+            continue;
+        }
+        if arg == "--exit-on-drain" {
+            if exit_on_drain {
+                return Err("serve-realm accepts --exit-on-drain only once".into());
+            }
+            exit_on_drain = true;
             continue;
         }
         let value = args.next().ok_or_else(|| format!("missing value for {arg:?}"))?;
@@ -2152,6 +2161,8 @@ fn parse_realm_options(
         }
         // A link node saves whole games through the hub and has no other save path.
         write_saves = true;
+    } else if exit_on_drain {
+        return Err("--exit-on-drain requires --link-bundle".into());
     }
     if shared_stash && !native {
         return Err("--shared-stash requires --d2r".into());
@@ -2234,6 +2245,7 @@ fn parse_realm_options(
         labels: include_str!("realm/registration-labels.txt").into(),
         exit_after,
         exit_on_input_end,
+        exit_on_drain,
         live_world,
         game_seed,
         periodic_save_frames: periodic_save_frames.unwrap_or(if link_bundle.is_some() {

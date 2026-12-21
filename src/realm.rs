@@ -220,6 +220,8 @@ pub struct Config {
     pub exit_after: Option<Duration>,
     /// Stop orderly once standard input reaches its end (the supervisor closed it).
     pub exit_on_input_end: bool,
+    /// Exit cleanly once the hub requests drain and all active games have ended.
+    pub exit_on_drain: bool,
     pub seats: usize,
     pub game_slots: usize,
     pub compression: Compression,
@@ -1080,7 +1082,8 @@ pub fn serve_until_with_options(
         return Ok(None);
     }
 
-    let Bound { listener, heartbeat_addr, endpoint, quic } = Bound::bind(config.listen, &config.transport)?;
+    let Bound { listener, heartbeat_addr, endpoint, quic } =
+        Bound::bind(config.listen, &config.transport, config.link_bundle.is_some())?;
     let heartbeat = GsRecord {
         ip: heartbeat_addr.ip().octets(),
         game_port: heartbeat_addr.port(),
@@ -1171,6 +1174,7 @@ pub fn serve_until_with_options(
             stop_at,
             id_pool,
             config.soj_threshold,
+            config.exit_on_drain,
         );
         // The hub link shares the game endpoint: it drains its final saves and says goodbye before the endpoint closes.
         #[cfg(feature = "quic")]
@@ -1262,7 +1266,7 @@ use {
     d2_transport::udp::{canonical_addr, validate_endpoint_ip},
     std::{
         io::Write,
-        net::Ipv4Addr,
+        net::{Ipv4Addr, Ipv6Addr, SocketAddrV6},
         path::Path,
     },
 };
@@ -1294,10 +1298,10 @@ impl QuicHandle {
 }
 
 impl Bound {
-    fn bind(listen: SocketAddr, transport: &Transport) -> io::Result<Self> {
+    fn bind(listen: SocketAddr, transport: &Transport, link_mode: bool) -> io::Result<Self> {
         match transport {
             Transport::Tcp { advertised } => Self::bind_tcp(listen, *advertised),
-            Transport::QuicOnly(quic) => Self::bind_quic(listen, quic),
+            Transport::QuicOnly(quic) => Self::bind_quic(listen, quic, link_mode),
         }
     }
 
@@ -1324,20 +1328,26 @@ impl Bound {
     }
 
     #[cfg(not(feature = "quic"))]
-    fn bind_quic(_: SocketAddr, _: &QuicConfig) -> io::Result<Self> {
+    fn bind_quic(_: SocketAddr, _: &QuicConfig, _: bool) -> io::Result<Self> {
         Err(quic_unavailable())
     }
 
     /// Binds the dual-stack UDP listener of `d2-gs/1` and `d2-ping/1` and prints its address and node fingerprint.
     #[cfg(feature = "quic")]
-    fn bind_quic(listen: SocketAddr, quic: &QuicConfig) -> io::Result<Self> {
+    fn bind_quic(listen: SocketAddr, quic: &QuicConfig, link_mode: bool) -> io::Result<Self> {
         use d2_transport::quic::QuicEndpoint;
 
         let identity = quic_identity(&quic.identity)?;
         let fingerprint = identity.fingerprint();
         let (endpoint, listener) = QuicEndpoint::server(quic_server_config(listen, identity, quic))?;
         let bound = listener.local_addr()?;
-        let candidates = endpoint_candidates(&quic.advertise, bound)?;
+        let discovered_ipv6 =
+            if link_mode && matches!(bound, SocketAddr::V6(v6) if v6.ip().is_unspecified()) {
+                d2_transport::quic::discover_global_ipv6_addrs()
+            } else {
+                Vec::new()
+            };
+        let candidates = endpoint_candidates_with_ipv6(&quic.advertise, bound, &discovered_ipv6)?;
         let record = encode_gs_endpoint(&GsEndpoint {
             player_hosted: false,
             candidates: candidates.clone(),
@@ -1397,17 +1407,57 @@ fn quic_server_config(
 }
 
 /// The canonical dial addresses a QUIC host publishes: its `--advertise` allow-list, else where it listens.
-#[cfg(feature = "quic")]
+#[cfg(all(feature = "quic", test))]
 fn endpoint_candidates(advertise: &[Advertise], bound: SocketAddr) -> io::Result<Vec<SocketAddr>> {
-    let mut candidates = Vec::with_capacity(advertise.len().max(1));
+    endpoint_candidates_with_ipv6(advertise, bound, &[])
+}
+
+#[cfg(feature = "quic")]
+fn endpoint_candidates_with_ipv6(
+    advertise: &[Advertise],
+    bound: SocketAddr,
+    auto_ipv6: &[Ipv6Addr],
+) -> io::Result<Vec<SocketAddr>> {
+    let dual_stack_wildcard = matches!(bound, SocketAddr::V6(v6) if v6.ip().is_unspecified());
+    let mut discovered: Vec<Ipv6Addr> = if dual_stack_wildcard {
+        auto_ipv6
+            .iter()
+            .copied()
+            .filter(|ip| {
+                d2_transport::quic::is_global_unicast_ipv6(*ip)
+                    && validate_endpoint_ip(IpAddr::V6(*ip)).is_ok()
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    discovered.sort_unstable();
+    discovered.dedup();
+
+    let mut candidates = Vec::with_capacity(advertise.len().max(1).min(GS_ENDPOINT_MAX_CANDIDATES));
     if advertise.is_empty() {
-        let ip = if bound.ip().is_unspecified() {
-            IpAddr::V4(Ipv4Addr::LOCALHOST)
+        if bound.port() == 0 {
+            return Err(invalid_input("a QUIC realm address must name a host and a port"));
+        }
+        if bound.ip().is_unspecified() {
+            if discovered.is_empty() {
+                candidates.push(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), bound.port()));
+            } else {
+                for ip in discovered.into_iter().take(GS_ENDPOINT_MAX_CANDIDATES) {
+                    candidates.push(SocketAddr::V6(SocketAddrV6::new(ip, bound.port(), 0, 0)));
+                }
+            }
         } else {
-            bound.ip()
-        };
-        candidates.push(SocketAddr::new(ip, bound.port()));
+            let candidate = canonical_addr(bound);
+            validate_endpoint_ip(candidate.ip())?;
+            if candidate.ip().is_unspecified() || candidate.port() == 0 {
+                return Err(invalid_input("a QUIC realm address must name a host and a port"));
+            }
+            candidates.push(candidate);
+        }
+        return Ok(candidates);
     }
+
     for advertised in advertise {
         candidates.push(match *advertised {
             Advertise::Endpoint(address) => address,
@@ -1427,6 +1477,17 @@ fn endpoint_candidates(advertise: &[Advertise], bound: SocketAddr) -> io::Result
     for (index, candidate) in candidates.iter().enumerate() {
         if candidates[..index].contains(candidate) {
             return Err(invalid_input("a QUIC realm address is advertised twice"));
+        }
+    }
+    if dual_stack_wildcard && bound.port() != 0 {
+        for ip in discovered {
+            if candidates.len() >= GS_ENDPOINT_MAX_CANDIDATES {
+                break;
+            }
+            let addr = SocketAddr::V6(SocketAddrV6::new(ip, bound.port(), 0, 0));
+            if !candidates.contains(&addr) {
+                candidates.push(addr);
+            }
         }
     }
     Ok(candidates)
@@ -3226,6 +3287,16 @@ impl MultiPeerApplication for RealmApplication<'_> {
         }
         if native {
             let original = world.save_state(peer);
+            #[cfg(feature = "quic")]
+            {
+                let (level, xp, gold) = original.audit_vitals();
+                let stash_gold = self
+                    .character(peer)
+                    .ok()
+                    .and_then(|character| character.application.stash())
+                    .map_or(0, |stash| link_mode::shared_stash_total_gold(&stash.value));
+                self.link_seed_audit_baseline(peer, level, xp, gold, stash_gold);
+            }
             if let Err(error) = self.character_mut(peer)?.application.establish_baseline(original) {
                 self.live_remove(peer, multi_peer::LiveDeparture::Dropped);
                 return Err(error);
@@ -3335,6 +3406,10 @@ impl MultiPeerApplication for RealmApplication<'_> {
         #[cfg(feature = "quic")]
         if self.link.is_some() {
             use d2_link::streams::SaveReason;
+            let audit = world.take_audit_events();
+            if !audit.is_empty() {
+                self.link_emit_world_audit(audit);
+            }
             if !deaths.is_empty() {
                 self.link_event_capture(SaveReason::Death)?;
             }
@@ -6592,6 +6667,7 @@ mod quic_binding_tests {
             labels: String::new(),
             exit_after: None,
             exit_on_input_end: false,
+            exit_on_drain: false,
             seats: 1,
             game_slots: 1,
             compression: Compression::Raw,
@@ -6681,7 +6757,7 @@ mod quic_binding_tests {
         let mut quic = quic_config(Vec::new());
         quic.identity = directory.path().join("node");
         let transport = Transport::QuicOnly(quic);
-        let bound = Bound::bind(address("127.0.0.1:0"), &transport).unwrap();
+        let bound = Bound::bind(address("127.0.0.1:0"), &transport, false).unwrap();
         assert!(bound.listener.is_quic() && bound.listener.as_tcp().is_none());
         let port = bound.listener.local_addr().unwrap().port();
         assert_ne!(port, 0);
@@ -6699,6 +6775,117 @@ mod quic_binding_tests {
         assert!(client.ping(record.candidates[0], &wrong, Duration::from_secs(5)).is_err());
         bound.quic.close();
     }
+
+    #[test]
+    fn endpoint_candidates_with_ipv6_handles_wildcard_bound_and_explicit_advertise() {
+        let v6_a: Ipv6Addr = "2606:4700::1".parse().unwrap();
+        let v6_b: Ipv6Addr = "2606:4700::2".parse().unwrap();
+        let v6_c: Ipv6Addr = "2606:4700::3".parse().unwrap();
+        let v6_d: Ipv6Addr = "2606:4700::4".parse().unwrap();
+        let v6_e: Ipv6Addr = "2606:4700::5".parse().unwrap();
+        let link_local: Ipv6Addr = "fe80::1".parse().unwrap();
+        let v4_mapped: Ipv6Addr = "::ffff:203.0.113.9".parse().unwrap();
+        let multicast: Ipv6Addr = "ff02::1".parse().unwrap();
+
+        let ula: Ipv6Addr = "fd00::1".parse().unwrap();
+        let doc_v6: Ipv6Addr = "2001:db8::1".parse().unwrap();
+        let wildcard_v6 = endpoint_candidates_with_ipv6(
+            &[],
+            address("[::]:4000"),
+            &[v6_b, v6_a, v6_b, Ipv6Addr::LOCALHOST, Ipv6Addr::UNSPECIFIED, link_local, v4_mapped, multicast, ula, doc_v6],
+        )
+        .unwrap();
+        assert_eq!(wildcard_v6, [address("[2606:4700::1]:4000"), address("[2606:4700::2]:4000")]);
+        encode_gs_endpoint(&GsEndpoint { player_hosted: false, candidates: wildcard_v6, node_cert_sha256: [1; 32] })
+            .unwrap();
+
+        let wildcard_cap = endpoint_candidates_with_ipv6(
+            &[],
+            address("[::]:4000"),
+            &[v6_e, v6_d, v6_c, v6_b, v6_a],
+        )
+        .unwrap();
+        assert_eq!(
+            wildcard_cap,
+            [
+                address("[2606:4700::1]:4000"),
+                address("[2606:4700::2]:4000"),
+                address("[2606:4700::3]:4000"),
+                address("[2606:4700::4]:4000"),
+            ]
+        );
+
+        // IPv4-only wildcard bind must NOT advertise unreachable IPv6 addresses.
+        assert_eq!(
+            endpoint_candidates_with_ipv6(&[], address("0.0.0.0:4000"), &[v6_a, v6_b]).unwrap(),
+            [address("127.0.0.1:4000")]
+        );
+
+        assert_eq!(
+            endpoint_candidates_with_ipv6(&[], address("[::]:4000"), &[link_local, Ipv6Addr::LOCALHOST, ula, doc_v6]).unwrap(),
+            [address("127.0.0.1:4000")]
+        );
+
+        // Specific IPv4 or IPv6 binds must NOT append other host IPv6 addresses the socket does not listen on.
+        assert_eq!(
+            endpoint_candidates_with_ipv6(&[], address("203.0.113.5:4000"), &[v6_b, v6_a]).unwrap(),
+            [address("203.0.113.5:4000")]
+        );
+        assert_eq!(
+            endpoint_candidates_with_ipv6(&[], address("[2606:4700::1]:4000"), &[v6_b, v6_c]).unwrap(),
+            [address("[2606:4700::1]:4000")]
+        );
+        assert_eq!(
+            endpoint_candidates_with_ipv6(
+                &[Advertise::Endpoint(address("203.0.113.10:4100"))],
+                address("0.0.0.0:4000"),
+                &[v6_a, v6_b],
+            )
+            .unwrap(),
+            [address("203.0.113.10:4100")]
+        );
+
+        let advertise = [
+            Advertise::Endpoint(address("203.0.113.10:4100")),
+            Advertise::Host(IpAddr::V6(v6_b)),
+        ];
+        let merged = endpoint_candidates_with_ipv6(&advertise, address("[::]:4000"), &[v6_c, v6_b, v6_a, v6_d]).unwrap();
+        assert_eq!(
+            merged,
+            [
+                address("203.0.113.10:4100"),
+                address("[2606:4700::2]:4000"),
+                address("[2606:4700::1]:4000"),
+                address("[2606:4700::3]:4000"),
+            ]
+        );
+        for addr in &merged {
+            if let SocketAddr::V6(v6) = addr {
+                assert_eq!((v6.flowinfo(), v6.scope_id()), (0, 0));
+                assert!(v6.ip().to_ipv4_mapped().is_none());
+            }
+        }
+        encode_gs_endpoint(&GsEndpoint { player_hosted: false, candidates: merged, node_cert_sha256: [2; 32] }).unwrap();
+
+        let dup_explicit = [Advertise::Host(IpAddr::V6(v6_a)), Advertise::Endpoint(address("[2606:4700::1]:4000"))];
+        assert_eq!(
+            endpoint_candidates_with_ipv6(&dup_explicit, address("[::]:4000"), &[v6_b]).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+    }
+
+    #[test]
+    fn bound_bind_skips_ipv6_autodiscovery_on_loopback_even_in_link_mode() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut quic = quic_config(Vec::new());
+        quic.identity = directory.path().join("node");
+        let transport = Transport::QuicOnly(quic);
+        let bound = Bound::bind(address("127.0.0.1:0"), &transport, true).unwrap();
+        let port = bound.listener.local_addr().unwrap().port();
+        let record = decode_gs_endpoint(bound.endpoint.as_deref().unwrap()).unwrap();
+        assert_eq!(record.candidates, [SocketAddr::from((Ipv4Addr::LOCALHOST, port))]);
+        bound.quic.close();
+    }
 }
 
 #[cfg(test)]
@@ -6711,7 +6898,7 @@ mod bound_listener_tests {
 
     #[test]
     fn a_tcp_host_registers_no_endpoint() {
-        let bound = Bound::bind(address("127.0.0.1:0"), &Transport::Tcp { advertised: None }).unwrap();
+        let bound = Bound::bind(address("127.0.0.1:0"), &Transport::Tcp { advertised: None }, false).unwrap();
         assert!(!bound.listener.is_quic() && bound.listener.as_tcp().is_some());
         assert!(bound.endpoint.is_none());
         assert_eq!(bound.heartbeat_addr.port(), bound.listener.local_addr().unwrap().port());

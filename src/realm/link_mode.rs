@@ -8,7 +8,7 @@ use std::{
 
 use d2_bnet::mcp_client::char_flags;
 use d2_link::{
-    LinkBundle,
+    AuditEvent, AuditEventKind, LinkBundle, MAX_AUDIT_CHARACTER_LEN,
     control::{CreateGameRequest, GameOpen},
     streams::{SaleBlock, SaveReason},
 };
@@ -22,6 +22,7 @@ use super::link_backend::{
 };
 use super::*;
 use crate::{
+    character::live_world::{AuditDrain, AuditItemDrop},
     multi_peer::{ClaimedSeat, LeaseRef, TakenLease, TicketAdmissionGate, TicketReject},
     realm_proof::{QuicAdmission, VerifiedLogin},
     shared_stash::StashImage,
@@ -33,6 +34,8 @@ use super::backend::SojCursor;
 const CLAIM_TIMEOUT: Duration = Duration::from_millis(d2_link::TAKE_ACK_DEADLINE_MS as u64);
 /// How long a clean shutdown waits for queued save groups to commit.
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a clean shutdown waits for final D2JR audit records to flush before Goodbye.
+const JOURNAL_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 /// How often the shutdown drain looks at the link's signals while saves are outstanding.
 const DRAIN_SLICE: Duration = Duration::from_millis(100);
 /// How long the goodbye gets to reach the hub before the endpoint closes.
@@ -430,6 +433,7 @@ impl LinkHost {
             self.pump_signals();
             Shutdown::Incomplete(stuck)
         };
+        let _ = self.backend.wait_journal_drained(JOURNAL_DRAIN_TIMEOUT);
         self.backend.goodbye(0);
         // The hub's ack ends the connection, which the driver reports as a lost link.
         let flush_by = Instant::now() + GOODBYE_FLUSH;
@@ -725,6 +729,7 @@ pub(super) struct GameLink {
 pub(super) enum Receipt {
     Stash(StashImage),
     Sale(SaleHandle),
+    Audit { backend: LinkBackend, events: Vec<AuditEvent> },
 }
 
 /// The seller's receipt channel; the contribution keeps its sale slot until the receipt resolves.
@@ -745,6 +750,11 @@ impl Receipt {
             Self::Stash(image) => image.confirm(),
             Self::Sale(handle) => {
                 let _ = handle.receipt.try_send(());
+            }
+            Self::Audit { backend, events } => {
+                for event in events {
+                    backend.emit_audit(event);
+                }
             }
         }
     }
@@ -1037,12 +1047,124 @@ impl TicketAdmissionGate for LinkTicketGate {
 pub(super) struct LinkSeat {
     lease_id: u64,
     lease_epoch: u64,
+    account_ref: [u8; 16],
+    character: String,
     /// The last image handed to the hub (or offered by it): the next capture is dirty when it differs.
     last_char: Vec<u8>,
     checksum: u32,
     last_stash: Option<Vec<u8>>,
     /// The world has admitted the player, so its state can be sealed.
     live: bool,
+    join_audited: bool,
+    leave_audited: bool,
+    last_level: u8,
+    last_xp: u32,
+    last_gold: i64,
+    last_stash_gold: i64,
+}
+
+impl LinkSeat {
+    fn audit_event(&self, game_uid: u64, kind: AuditEventKind) -> AuditEvent {
+        let mut event = AuditEvent::new(kind, 0, game_uid);
+        event.lease_id = self.lease_id;
+        event.account_ref = self.account_ref;
+        event.character = self.character.clone();
+        event
+    }
+}
+
+pub(super) fn shared_stash_total_gold(stash: &d2_save::stash::Stash) -> i64 {
+    let pages: i64 = stash.pages.iter().map(|tab| i64::from(tab.gold)).sum();
+    pages.saturating_add(i64::from(stash.materials.gold))
+}
+
+fn sanitize_audit_token(raw: &str, max_bytes: usize) -> String {
+    let mut out = String::with_capacity(raw.len().min(max_bytes));
+    for ch in raw.chars() {
+        if ch.is_control() || matches!(ch, ';' | '=') {
+            continue;
+        }
+        if out.len() + ch.len_utf8() > max_bytes {
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn item_drop_fingerprint(drop: &AuditItemDrop) -> u64 {
+    const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+    const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+    let mut hash = FNV_OFFSET_BASIS;
+    for bytes in [
+        drop.item_guid.to_le_bytes(),
+        drop.code.to_le_bytes(),
+        drop.init_seed.to_le_bytes(),
+        drop.mod_seed.to_le_bytes(),
+        drop.quality.to_le_bytes(),
+        drop.file_index.to_le_bytes(),
+    ] {
+        for byte in bytes {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(FNV_PRIME);
+        }
+    }
+    hash
+}
+
+fn world_audit_events<'a>(
+    game_uid: u64,
+    drain: AuditDrain,
+    resolve_seat: impl Fn(usize) -> Option<&'a LinkSeat>,
+) -> Vec<AuditEvent> {
+    let mut events = Vec::with_capacity(
+        drain.item_drops.len() + drain.trades.len() + drain.boss_kills.len(),
+    );
+    for drop in drain.item_drops {
+        let mut event = match drop.client.and_then(&resolve_seat) {
+            Some(seat) => seat.audit_event(game_uid, AuditEventKind::ItemDrop),
+            None => AuditEvent::new(AuditEventKind::ItemDrop, 0, game_uid),
+        };
+        event.item_fingerprint = item_drop_fingerprint(&drop);
+        event.amount_delta = i64::from(drop.gold_amount);
+        event.detail = format!("code={:08x};q={};ilvl={}", drop.code, drop.quality, drop.item_level).into_bytes();
+        events.push(event);
+    }
+    for trade in drain.trades {
+        let mut event = match resolve_seat(trade.seat_a) {
+            Some(seat) => seat.audit_event(game_uid, AuditEventKind::ItemTrade),
+            None => AuditEvent::new(AuditEventKind::ItemTrade, 0, game_uid),
+        };
+        let peer_b = resolve_seat(trade.seat_b)
+            .map(|seat| sanitize_audit_token(&seat.character, MAX_AUDIT_CHARACTER_LEN))
+            .unwrap_or_default();
+        event.item_fingerprint = trade.item_fingerprint;
+        event.amount_delta = i64::from(trade.gold_a_to_b) - i64::from(trade.gold_b_to_a);
+        event.detail = format!(
+            "peer={peer_b};ab={};ba={};gab={};gba={}",
+            trade.items_a_to_b, trade.items_b_to_a, trade.gold_a_to_b, trade.gold_b_to_a
+        )
+        .into_bytes();
+        events.push(event);
+    }
+    for kill in drain.boss_kills {
+        let mut event = match kill.killer_client.and_then(&resolve_seat) {
+            Some(seat) => seat.audit_event(game_uid, AuditEventKind::BossKill),
+            None => AuditEvent::new(AuditEventKind::BossKill, 0, game_uid),
+        };
+        event.item_fingerprint = kill.victim_class_id as u64;
+        event.amount_delta = i64::from(kill.victim_level);
+        event.detail = format!(
+            "cls={};boss={};pe={};su={}",
+            kill.victim_class_id,
+            kill.boss_no,
+            u8::from(kill.is_prime_evil),
+            u8::from(kill.is_superunique)
+        )
+        .into_bytes();
+        events.push(event);
+    }
+    events
 }
 
 /// One whole-game capture on its way into the hub's save queue.
@@ -1295,14 +1417,61 @@ impl LinkBarrier {
     /// The link queued the group: its images are the next baseline and its handles wait for the hub's receipt.
     fn accepted(&mut self, group_id: [u8; 16], capture: &mut Capture) {
         let mut receipts = Vec::new();
+        let mut audit_events = Vec::new();
         for s in std::mem::take(&mut capture.sealed) {
             if let Some(seat) = self.seats.iter_mut().flatten().find(|seat| seat.lease_id == s.lease_id) {
+                let prev_stash_len = seat.last_stash.as_ref().map_or(0, Vec::len);
                 seat.last_char = s.char_image.clone();
                 seat.checksum = s.checksum;
                 seat.last_stash = s.stash.clone();
+                if let Some((level, xp, total_gold)) = s.audit_vitals {
+                    if xp > seat.last_xp || level > seat.last_level {
+                        let mut event = seat.audit_event(self.game_uid, AuditEventKind::XpGain);
+                        event.amount_delta = i64::from(xp.saturating_sub(seat.last_xp));
+                        event.detail = format!("lvl:{}->{}", seat.last_level, level).into_bytes();
+                        audit_events.push(event);
+                        seat.last_level = level;
+                        seat.last_xp = xp;
+                    } else if xp < seat.last_xp {
+                        seat.last_xp = xp;
+                    }
+                    let gold_delta = total_gold.saturating_sub(seat.last_gold);
+                    if gold_delta != 0 {
+                        let mut event = seat.audit_event(self.game_uid, AuditEventKind::GoldDelta);
+                        event.amount_delta = gold_delta;
+                        audit_events.push(event);
+                        seat.last_gold = total_gold;
+                    }
+                }
+                if s.stash_dirty {
+                    let stash_len = s.stash.as_ref().map_or(0, Vec::len);
+                    let gold_delta = match s.audit_stash_gold {
+                        Some(new_stash_gold) => {
+                            let delta = new_stash_gold.saturating_sub(seat.last_stash_gold);
+                            seat.last_stash_gold = new_stash_gold;
+                            delta
+                        }
+                        None => 0,
+                    };
+                    let mut event = seat.audit_event(self.game_uid, AuditEventKind::StashDelta);
+                    event.amount_delta = if gold_delta != 0 {
+                        gold_delta
+                    } else {
+                        (stash_len as i64).saturating_sub(prev_stash_len as i64)
+                    };
+                    event.detail = format!("bytes:{stash_len}").into_bytes();
+                    audit_events.push(event);
+                }
+                if capture.depart == Some(seat.lease_id) && !seat.leave_audited {
+                    seat.leave_audited = true;
+                    audit_events.push(seat.audit_event(self.game_uid, AuditEventKind::SeatLeave));
+                }
             }
             receipts.extend(s.stash_handle.map(Receipt::Stash));
             receipts.extend(s.sale.map(|(_, handle)| Receipt::Sale(handle)));
+        }
+        if !audit_events.is_empty() {
+            receipts.push(Receipt::Audit { backend: self.link.clone(), events: audit_events });
         }
         self.shared.register_receipts(group_id, receipts);
     }
@@ -1319,6 +1488,9 @@ pub(super) struct Sealed {
     /// The Stone of Jordan sale this seat's group carries, confirmed once the hub committed it.
     sale: Option<(SaleBlock, SaleHandle)>,
     dirty: bool,
+    stash_dirty: bool,
+    audit_vitals: Option<(u8, u32, i64)>,
+    audit_stash_gold: Option<i64>,
 }
 
 impl Sealed {
@@ -1331,6 +1503,9 @@ impl Sealed {
             stash_handle: None,
             sale: None,
             dirty: false,
+            stash_dirty: false,
+            audit_vitals: None,
+            audit_stash_gold: None,
         }
     }
 
@@ -1465,6 +1640,8 @@ impl RealmApplication<'_> {
         bank.initial_frame_window.finish();
         drop(bank);
         let dev_menu = seat_dev_menu(Some(seat.dev_menu), &self.dev_menu_accounts, &seat.account);
+        let character_name = seat.character.clone();
+        let account_ref = game.link.seat_account_ref(seat.lease_id).unwrap_or([0; 16]);
         let attached = lease.take().map(TakenLease::into_attached).expect("checked above");
         let checksum = match &claim.application {
             Admission::Classic(_) => crate::character::RealmSaveImage::loaded_checksum(&record.char_image),
@@ -1473,10 +1650,18 @@ impl RealmApplication<'_> {
         let seat_state = LinkSeat {
             lease_id: attached.lease_id,
             lease_epoch,
+            account_ref,
+            character: character_name,
             last_char: record.char_image,
             checksum,
             last_stash: record.stash.map(|(_, _, bytes)| bytes),
             live: false,
+            join_audited: false,
+            leave_audited: false,
+            last_level: 0,
+            last_xp: 0,
+            last_gold: 0,
+            last_stash_gold: 0,
         };
         let verified_entitlements = Some(login.entitlements);
         let claimed = match self.install_claim(index, connection, claim, verified_entitlements, now, account_slot, unit_id, dev_menu) {
@@ -1507,9 +1692,51 @@ impl RealmApplication<'_> {
     /// The world admitted the seat's player: later captures seal its live state.
     pub(super) fn link_seat_live(&mut self, peer: Peer, live: bool) {
         if let Ok(index) = seat_index(peer.identity)
+            && let Some(game) = self.link.as_mut()
+        {
+            let barrier = &mut game.barrier;
+            let game_uid = barrier.game_uid;
+            if let Some(seat) = barrier.seats[index].as_mut() {
+                seat.live = live;
+                if live && !seat.join_audited {
+                    seat.join_audited = true;
+                    let event = seat.audit_event(game_uid, AuditEventKind::SeatJoin);
+                    barrier.link.emit_audit(event);
+                }
+            }
+        }
+    }
+
+    pub(super) fn link_seed_audit_baseline(
+        &mut self,
+        peer: Peer,
+        level: u8,
+        xp: u32,
+        gold: i64,
+        stash_gold: i64,
+    ) {
+        if let Ok(index) = seat_index(peer.identity)
             && let Some(Some(seat)) = self.link.as_mut().map(|game| &mut game.seats[index])
         {
-            seat.live = live;
+            seat.last_level = level;
+            seat.last_xp = xp;
+            seat.last_gold = gold;
+            seat.last_stash_gold = stash_gold;
+        }
+    }
+
+    pub(super) fn link_emit_world_audit(&self, drain: AuditDrain) {
+        let Some(game) = self.link.as_ref() else {
+            return;
+        };
+        let world = self.live.as_ref().and_then(|live| live.world.as_ref());
+        let events = world_audit_events(game.game_uid, drain, |client| {
+            let peer = world?.peer_of_client(client)?;
+            let index = seat_index(peer.identity).ok()?;
+            game.seats[index].as_ref()
+        });
+        for event in events {
+            game.link.emit_audit(event);
         }
     }
 
@@ -1584,6 +1811,14 @@ impl RealmApplication<'_> {
             _ => return Err(io::Error::other("a link seat lost its account stash")),
         };
         let stash_dirty = stash.as_deref() != seat.last_stash.as_deref();
+        let audit_vitals = match &image {
+            RealmSaveImage::Native { snapshot, .. } => Some(snapshot.audit_vitals()),
+            RealmSaveImage::Classic(_) => None,
+        };
+        let audit_stash_gold = character
+            .application
+            .stash()
+            .map(|shared| shared_stash_total_gold(&shared.value));
         Ok(Sealed {
             lease_id: seat.lease_id,
             char_image,
@@ -1592,6 +1827,9 @@ impl RealmApplication<'_> {
             stash_handle,
             sale: None,
             dirty: char_dirty || stash_dirty,
+            stash_dirty,
+            audit_vitals,
+            audit_stash_gold,
         })
     }
 
@@ -1836,6 +2074,18 @@ pub(super) mod tests {
     }
 
     fn offer_with_dev_menu(f: &mut Fixture, lease: u64, character: &str, game_uid: u64, edition: u8, dev_menu: bool) -> Vec<u8> {
+        offer_with_options(f, lease, character, game_uid, edition, dev_menu, None)
+    }
+
+    fn offer_with_options(
+        f: &mut Fixture,
+        lease: u64,
+        character: &str,
+        game_uid: u64,
+        edition: u8,
+        dev_menu: bool,
+        stash: Option<Vec<u8>>,
+    ) -> Vec<u8> {
         let hub_now = unix_ms();
         let nonce = [lease as u8; 16];
         let identity_ref = identity_ref_from_user_hash(&USER_HASH);
@@ -1873,7 +2123,7 @@ pub(super) mod tests {
             character: character.into(),
             edition,
             mode_flags: 0,
-            requires_stash: false,
+            requires_stash: stash.is_some(),
             ticket_nonce_hash: nonce_hash(&nonce),
         }));
         let image = vec![lease as u8; 32];
@@ -1884,7 +2134,7 @@ pub(super) mod tests {
             char_rev: 10,
             char_sha256: sha(&image),
             char_image: image,
-            stash: None,
+            stash: stash.map(|bytes| (1, sha(&bytes), bytes)),
         };
         f.conn.send_uni(&record.encode().unwrap());
         assert!(matches!(f.conn.next(), ControlFrame::SeatOfferAck { ok: true, .. }));
@@ -2059,11 +2309,29 @@ pub(super) mod tests {
             stash_handle: None,
             sale: None,
             dirty,
+            stash_dirty: false,
+            audit_vitals: None,
+            audit_stash_gold: None,
         }
     }
 
     fn seat_state(lease_id: u64, image: &[u8]) -> LinkSeat {
-        LinkSeat { lease_id, lease_epoch: 1, last_char: image.to_vec(), checksum: 0, last_stash: None, live: true }
+        LinkSeat {
+            lease_id,
+            lease_epoch: 1,
+            account_ref: [lease_id as u8; 16],
+            character: format!("Hero{lease_id}"),
+            last_char: image.to_vec(),
+            checksum: 0,
+            last_stash: None,
+            live: true,
+            join_audited: false,
+            leave_audited: false,
+            last_level: 1,
+            last_xp: 0,
+            last_gold: 0,
+            last_stash_gold: 0,
+        }
     }
 
     fn two_seat_barrier(f: &mut Fixture) -> LinkBarrier {
@@ -2076,9 +2344,21 @@ pub(super) mod tests {
     }
 
     fn next_group(f: &mut Fixture) -> SaveGroup {
-        let mut stream = f.conn.conn.accept_uni_timeout(WAIT).unwrap();
-        let bytes = stream.read_to_end(d2_link::MAX_SAVE_GROUP_LEN, WAIT).unwrap();
-        SaveGroup::decode(&bytes, |_| Ok(false)).unwrap()
+        next_group_with_stash(f, |_| Ok(false))
+    }
+
+    fn next_group_with_stash(
+        f: &mut Fixture,
+        has_stash: impl Fn(u64) -> d2_link::LinkResult<bool>,
+    ) -> SaveGroup {
+        loop {
+            let mut stream = f.conn.conn.accept_uni_timeout(WAIT).unwrap();
+            let bytes = stream.read_to_end(d2_link::MAX_SAVE_GROUP_LEN, WAIT).unwrap();
+            if bytes.starts_with(b"D2JR") {
+                continue;
+            }
+            return SaveGroup::decode(&bytes, &has_stash).unwrap();
+        }
     }
 
     #[test]
@@ -2217,12 +2497,13 @@ pub(super) mod tests {
     /// Applies the link's signals to `host` until `wanted` matched one of them.
     fn wait_for_signal(node: &LinkBackend, host: &mut LinkHost, wanted: impl Fn(&LinkSignal) -> bool) {
         for _ in 0..50 {
+            let mut hit = false;
             for signal in node.wait_signals(Duration::from_millis(200)) {
-                let hit = wanted(&signal);
+                hit |= wanted(&signal);
                 host.apply(signal);
-                if hit {
-                    return;
-                }
+            }
+            if hit {
+                return;
             }
         }
         panic!("the awaited link signal never arrived");
@@ -2892,7 +3173,9 @@ pub(super) mod tests {
         let two = next_group(&mut f);
         commit_group(&mut f, &mut host, two.group_id);
         assert_eq!(last_stash.outcome(), (true, false), "the final departure group confirmed its handle");
-        wait_for_signal(&f.node, &mut host, |signal| matches!(signal, LinkSignal::GameClosed { game_uid: GAME }));
+        if host.open.contains(&GAME) {
+            wait_for_signal(&f.node, &mut host, |signal| matches!(signal, LinkSignal::GameClosed { game_uid: GAME }));
+        }
         assert!(host.receipt_books.is_empty());
         assert!(!host.open.contains(&GAME));
     }
@@ -3017,6 +3300,7 @@ pub(super) mod tests {
             labels: String::new(),
             exit_after: None,
             exit_on_input_end: false,
+            exit_on_drain: false,
             seats: 1,
             game_slots: 1,
             compression: Compression::Raw,
@@ -3179,6 +3463,25 @@ pub(super) mod tests {
             }
         }
 
+        pub(in crate::realm) fn start_idle() -> (Self, LinkHost) {
+            let identity = Identity::generate_self_signed(&["node.test".to_owned()]).unwrap();
+            let hub = hub_for(&identity);
+            let node = start_node(&hub, &identity);
+            let (mut conn, hello) = HubConn::accept(&hub);
+            conn.welcome(&hello, 1);
+            assert!(matches!(conn.next_raw(), ControlFrame::GamesSnapshot { games } if games.is_empty()));
+            conn.ack_first_heartbeat();
+            wait_unfenced(&node);
+            let games = HostedGames::default();
+            let gate = LinkTicketGate::new(node.clone(), Arc::clone(&games));
+            let host = LinkHost::new(node.clone(), Arc::clone(&games));
+            (Self { inner: Fixture { _hub: hub, conn, node, identity, gate, games } }, host)
+        }
+
+        pub(in crate::realm) fn send_drain(&mut self) {
+            self.inner.conn.send(&ControlFrame::Drain { reason: 0, message: "maintenance".into() });
+        }
+
         pub(in crate::realm) fn supersede(&self) {
             self.inner.conn.conn.close(LINK_SUPERSEDED_ERROR_CODE, b"superseded");
         }
@@ -3228,5 +3531,258 @@ pub(super) mod tests {
         assert!(matches!(f.conn.next(), ControlFrame::Goodbye { reason: 0 }));
         f.conn.send(&ControlFrame::GoodbyeAck);
         assert_eq!(shutting_down.join().unwrap(), (Shutdown::Drained, None));
+    }
+
+    fn next_audit_entry(f: &mut Fixture, verifier: &mut d2_link::AuditChainVerifier) -> d2_link::VerifiedAuditEntry {
+        loop {
+            let mut stream = f.conn.conn.accept_uni_timeout(WAIT).unwrap();
+            let bytes = stream.read_to_end(d2_link::MAX_JOURNAL_LEN, WAIT).unwrap();
+            if bytes.starts_with(b"D2JR") {
+                return verifier.verify_wire(&bytes).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn seat_join_emits_once_and_verifies_on_hub() {
+        let mut f = linked();
+        let tables = crate::realm::tests::serial_admission_tables();
+        let bank = Mutex::new(SeatBank::new(2));
+        let promotion = PromotionGate::default();
+        let stop = StopHandle::default();
+        let window = Arc::new(InitialFrameWindow::default());
+        let (lifecycle, _events) = sync_channel(4);
+        let shared = Arc::new(LinkGameShared::default());
+        let mut link_game = LinkGame::new(
+            f.node.clone(),
+            GAME,
+            &tables,
+            Game {
+                name: "audit".into(),
+                expansion: true,
+                hardcore: false,
+                difficulty: 0,
+                ladder: false,
+                edition: 2,
+            },
+            false,
+            shared,
+        );
+        link_game.seats[0] = Some(seat_state(1, &[1; 32]));
+        let mut app = RealmApplication {
+            bank: &bank,
+            promotion: &promotion,
+            game_id: 1,
+            game_edition: 2,
+            catalogue: None,
+            account_caps: Arc::default(),
+            dev_menu_accounts: Arc::default(),
+            attached: [const { None }; MAX_REALM_SEATS],
+            next_unit_id: Arc::new(AtomicU32::new(1)),
+            lifecycle,
+            stop: &stop,
+            window: &window,
+            frames: AnnouncedRealmFrames::every(LINK_PERIODIC_SAVE_FRAMES),
+            live: None,
+            soj: None,
+            link: Some(link_game),
+        };
+        let peer = Peer { identity: SEAT_IDENTITIES[0], connection: ConnectionId(1) };
+
+        app.link_seat_live(peer, true);
+        app.link_seat_live(peer, true);
+        assert!(f.node.wait_journal_drained(WAIT));
+
+        let mut verifier = d2_link::AuditChainVerifier::new();
+        let entry = next_audit_entry(&mut f, &mut verifier);
+        assert_eq!(entry.seq, 0);
+        assert_eq!(entry.event.kind, AuditEventKind::SeatJoin);
+        assert_eq!(entry.event.game_uid, GAME);
+        assert_eq!(entry.event.lease_id, 1);
+        assert_eq!(entry.event.account_ref, [1; 16]);
+        assert_eq!(entry.event.character, "Hero1");
+        assert!(f.conn.conn.accept_uni_timeout(Duration::from_millis(80)).is_err());
+    }
+
+    fn two_seat_barrier_with_stash(f: &mut Fixture, initial_stash: Vec<u8>) -> LinkBarrier {
+        let ticket = offer_with_options(f, 1, "Hero", GAME, 1, false, Some(initial_stash.clone()));
+        attach_ticket(f, 1, "Hero", ticket);
+        attach(f, 2, "Mate");
+        let mut barrier = LinkBarrier::new(f.node.clone(), GAME, Arc::default());
+        let mut s1 = seat_state(1, &[1; 32]);
+        s1.last_stash = Some(initial_stash);
+        barrier.seats[0] = Some(s1);
+        barrier.seats[1] = Some(seat_state(2, &[2; 32]));
+        barrier
+    }
+
+    #[test]
+    fn committed_save_emits_xp_gold_stash_and_seat_leave_and_flushes_before_goodbye() {
+        let mut f = linked();
+        let mut barrier = two_seat_barrier_with_stash(&mut f, vec![0u8; 16]);
+        let mut host = LinkHost::new(f.node.clone(), Arc::clone(&f.games));
+        host.track(GAME, Arc::clone(&barrier.shared));
+        let seat1 = barrier.seats[0].as_mut().unwrap();
+        seat1.last_level = 5;
+        seat1.last_xp = 1_000;
+        seat1.last_gold = 500;
+        seat1.last_stash_gold = 10_000;
+
+        let mut s1 = sealed(1, &[0xBB; 32], true);
+        s1.stash = Some(vec![1u8; 24]);
+        s1.stash_dirty = true;
+        s1.audit_vitals = Some((6, 2_500, 1_250));
+        s1.audit_stash_gold = Some(12_000);
+        assert_eq!(
+            barrier.submit(SaveReason::Leave, vec![s1, sealed(2, &[2; 32], false)], Some(1), false),
+            Submit::Done
+        );
+
+        let group = next_group_with_stash(&mut f, |lease| Ok(lease == 1));
+        assert!(f.conn.conn.accept_uni_timeout(Duration::from_millis(80)).is_err());
+
+        let shutting_down = thread::spawn(move || shutdown(Some(&mut host), || {}));
+        f.conn.send(&ControlFrame::SaveReceipt(SaveReceipt {
+            group_id: group.group_id,
+            outcome: SaveOutcome::Committed,
+            reject_reason: SaveRejectReason::None,
+            revisions: Vec::new(),
+        }));
+        assert!(matches!(f.conn.next(), ControlFrame::Goodbye { reason: 0 }));
+
+        let mut verifier = d2_link::AuditChainVerifier::new();
+        let mut events = Vec::new();
+        for expected_seq in 0..4u64 {
+            let entry = next_audit_entry(&mut f, &mut verifier);
+            assert_eq!(entry.seq, expected_seq);
+            events.push(entry.event);
+        }
+        assert_eq!(
+            events.iter().map(|ev| ev.kind).collect::<Vec<_>>(),
+            [
+                AuditEventKind::XpGain,
+                AuditEventKind::GoldDelta,
+                AuditEventKind::StashDelta,
+                AuditEventKind::SeatLeave,
+            ]
+        );
+        assert_eq!(events[0].amount_delta, 1_500);
+        assert_eq!(events[0].detail, b"lvl:5->6");
+        assert_eq!(events[1].amount_delta, 750);
+        assert_eq!(events[2].amount_delta, 2_000);
+        assert_eq!(events[2].detail, b"bytes:24");
+        assert_eq!((events[3].lease_id, events[3].character.as_str()), (1, "Hero1"));
+
+        f.conn.send(&ControlFrame::GoodbyeAck);
+        assert_eq!(shutting_down.join().unwrap(), (Shutdown::Drained, None));
+    }
+
+    #[test]
+    fn discarded_save_emits_no_audit_events() {
+        let mut f = linked();
+        let mut barrier = two_seat_barrier_with_stash(&mut f, vec![0u8; 16]);
+        let mut host = LinkHost::new(f.node.clone(), Arc::clone(&f.games));
+        host.track(GAME, Arc::clone(&barrier.shared));
+
+        let mut s1 = sealed(1, &[0xCC; 32], true);
+        s1.stash = Some(vec![2u8; 32]);
+        s1.stash_dirty = true;
+        s1.audit_vitals = Some((9, 9_999, 4_000));
+        s1.audit_stash_gold = Some(5_000);
+        assert_eq!(
+            barrier.submit(SaveReason::Leave, vec![s1, sealed(2, &[2; 32], false)], Some(1), false),
+            Submit::Done
+        );
+        let group = next_group_with_stash(&mut f, |lease| Ok(lease == 1));
+        f.conn.send(&ControlFrame::SaveReceipt(SaveReceipt {
+            group_id: group.group_id,
+            outcome: SaveOutcome::Stale,
+            reject_reason: SaveRejectReason::None,
+            revisions: Vec::new(),
+        }));
+        wait_for_signal(&f.node, &mut host, |signal| matches!(signal, LinkSignal::SaveDiscarded { .. }));
+        assert!(f.node.wait_journal_drained(WAIT));
+        assert!(f.conn.conn.accept_uni_timeout(Duration::from_millis(80)).is_err());
+    }
+
+    #[test]
+    fn world_audit_events_cover_item_drop_trade_and_boss_kill() {
+        use crate::character::live_world::{AuditBossKill, AuditTrade};
+
+        let mut seat_a = seat_state(11, &[]);
+        seat_a.character = "Alpha".into();
+        let mut seat_b = seat_state(22, &[]);
+        seat_b.character = "Beta;evil=\x01".into();
+
+        let drop = AuditItemDrop {
+            client: Some(0),
+            item_guid: 77,
+            code: 0x7269_6e20,
+            class_id: 522,
+            quality: 7,
+            file_index: 122,
+            item_level: 85,
+            init_seed: 0x1122_3344,
+            mod_seed: 0x5566_7788,
+            gold_amount: 0,
+        };
+        let unattributed_drop = AuditItemDrop { client: None, gold_amount: 420, ..drop };
+        let drain = AuditDrain {
+            item_drops: vec![drop, unattributed_drop],
+            trades: vec![AuditTrade {
+                seat_a: 0,
+                seat_b: 1,
+                gold_a_to_b: 2_000,
+                gold_b_to_a: 500,
+                items_a_to_b: 2,
+                items_b_to_a: 1,
+                item_fingerprint: 0xdead_beef_cafe_babe,
+            }],
+            boss_kills: vec![AuditBossKill {
+                killer_client: Some(1),
+                victim_class_id: 243,
+                victim_level: 87,
+                boss_no: 23,
+                is_prime_evil: true,
+                is_superunique: false,
+            }],
+        };
+
+        let events = world_audit_events(GAME, drain, |client| match client {
+            0 => Some(&seat_a),
+            1 => Some(&seat_b),
+            _ => None,
+        });
+        assert_eq!(events.len(), 4);
+
+        assert_eq!(events[0].kind, AuditEventKind::ItemDrop);
+        assert_eq!((events[0].lease_id, events[0].account_ref, events[0].character.as_str()), (11, [11; 16], "Alpha"));
+        assert_eq!(events[0].item_fingerprint, item_drop_fingerprint(&drop));
+        assert_ne!(events[0].item_fingerprint, 0);
+        assert_eq!(events[0].amount_delta, 0);
+        assert_eq!(events[0].detail, b"code=72696e20;q=7;ilvl=85");
+
+        assert_eq!(events[1].kind, AuditEventKind::ItemDrop);
+        assert_eq!((events[1].lease_id, events[1].account_ref, events[1].character.as_str()), (0, [0; 16], ""));
+        assert_eq!(events[1].amount_delta, 420);
+
+        assert_eq!(events[2].kind, AuditEventKind::ItemTrade);
+        assert_eq!((events[2].lease_id, events[2].character.as_str()), (11, "Alpha"));
+        assert_eq!(events[2].item_fingerprint, 0xdead_beef_cafe_babe);
+        assert_eq!(events[2].amount_delta, 1_500);
+        assert_eq!(events[2].detail, b"peer=Betaevil;ab=2;ba=1;gab=2000;gba=500");
+
+        assert_eq!(events[3].kind, AuditEventKind::BossKill);
+        assert_eq!((events[3].lease_id, events[3].account_ref), (22, [22; 16]));
+        assert_eq!(events[3].item_fingerprint, 243);
+        assert_eq!(events[3].amount_delta, 87);
+        assert_eq!(events[3].detail, b"cls=243;boss=23;pe=1;su=0");
+
+        for event in &events {
+            let mut copy = event.clone();
+            copy.character = copy.character.chars().filter(|c| !c.is_control()).collect();
+            let encoded = copy.encode_payload().unwrap();
+            assert_eq!(AuditEvent::decode_payload(&encoded).unwrap(), copy);
+        }
     }
 }

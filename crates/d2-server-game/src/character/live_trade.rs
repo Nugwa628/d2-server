@@ -609,10 +609,10 @@ impl TradeItems for CarriedTrade<'_> {
         })
     }
 
-    fn move_offer(&mut self, src: usize, dst: usize, at_reply: usize) -> bool {
-        let Some(loot) = self.loot.as_deref_mut() else { return true };
+    fn move_offer(&mut self, src: usize, dst: usize, at_reply: usize) -> Option<(u16, u64)> {
+        let Some(loot) = self.loot.as_deref_mut() else { return Some((0, 0)) };
         self.changed = true;
-        let moved = loot.move_trade_offer(src, dst, self.guids[src], self.guids[dst]);
+        let moved = loot.move_trade_offer_summary(src, dst, self.guids[src], self.guids[dst]);
         for client in [src, dst] {
             for packet in std::mem::take(&mut loot.inventory(client).direct) {
                 self.direct.push((at_reply, client, packet));

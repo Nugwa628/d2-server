@@ -85,6 +85,7 @@ pub(crate) struct ClaimGrant {
     pub lease_epoch: u64,
     pub attempt_id: [u8; 16],
     pub game_uid: u64,
+    pub account_ref: [u8; 16],
     pub account: String,
     pub character: String,
     pub edition: u8,
@@ -182,6 +183,7 @@ pub(super) struct TicketState {
     compromised: BTreeSet<u8>,
     replay: ReplayCache,
     seats: BTreeMap<(u64, u64), PendingSeat>,
+    attached_account_refs: BTreeMap<u64, [u8; 16]>,
     orphan_records: BTreeMap<(u64, u64), SeatRecord>,
     aborted_attempts: VecDeque<[u8; 16]>,
     node_id: [u8; 16],
@@ -197,6 +199,7 @@ impl TicketState {
             compromised: BTreeSet::new(),
             replay: ReplayCache::default(),
             seats: BTreeMap::new(),
+            attached_account_refs: BTreeMap::new(),
             orphan_records: BTreeMap::new(),
             aborted_attempts: VecDeque::new(),
             node_id: encode_node_id(&cfg.node_id)?,
@@ -327,6 +330,8 @@ impl TicketState {
         }
         let seat = self.seats.remove(&key)?;
         let record = seat.record?;
+        self.attached_account_refs
+            .insert(lease_id, seat.offer.account_ref);
         Some(ReadySeat {
             requires_stash: seat.offer.requires_stash,
             chain: Chain {
@@ -335,6 +340,26 @@ impl TicketState {
                 stash: record.stash.as_ref().map(|(rev, sha, _)| (*rev, *sha)),
             },
         })
+    }
+
+    pub(super) fn has_active_seat(&self, lease_id: u64, lease_epoch: u64, game_uid: u64) -> bool {
+        self.seats
+            .get(&(lease_id, lease_epoch))
+            .is_some_and(|seat| {
+                seat.offer.game_uid == game_uid && !matches!(seat.stage, Stage::Aborting { .. })
+            })
+    }
+
+    pub(super) fn account_ref(&self, lease_id: u64) -> Option<[u8; 16]> {
+        self.seats
+            .range((lease_id, 0)..=(lease_id, u64::MAX))
+            .next_back()
+            .map(|(_, seat)| seat.offer.account_ref)
+            .or_else(|| self.attached_account_refs.get(&lease_id).copied())
+    }
+
+    pub(super) fn forget_attached_account_ref(&mut self, lease_id: u64) {
+        self.attached_account_refs.remove(&lease_id);
     }
 
     fn remember_aborted(&mut self, attempt_id: [u8; 16]) {
@@ -582,6 +607,7 @@ impl<C: FenceClock> LinkCore<C> {
                             lease_epoch: key.1,
                             attempt_id,
                             game_uid: seat.offer.game_uid,
+                            account_ref: seat.offer.account_ref,
                             account: seat.offer.account.clone(),
                             character: seat.offer.character.clone(),
                             edition: facts.edition,
@@ -910,6 +936,7 @@ impl<C: FenceClock> LinkCore<C> {
     /// Fence: forget every offer and admission.
     pub(super) fn drop_all_seats(&mut self, why: SeatLostReason) {
         let seats = std::mem::take(&mut self.tickets.seats);
+        self.tickets.attached_account_refs.clear();
         self.tickets.orphan_records.clear();
         for ((lease_id, lease_epoch), seat) in seats {
             if matches!(seat.stage, Stage::Offered) {
@@ -934,5 +961,9 @@ impl<C: FenceClock> LinkCore<C> {
 
     pub(crate) fn lease_of_account(&self, account: &str) -> Option<(u64, u64)> {
         self.tickets.lease_of_account(account)
+    }
+
+    pub(crate) fn seat_account_ref(&self, lease_id: u64) -> Option<[u8; 16]> {
+        self.tickets.account_ref(lease_id)
     }
 }

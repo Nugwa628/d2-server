@@ -27,6 +27,28 @@ const EVENT_INVENTORY_FULL: u8 = 0x0E;
 /// Event 10 for a cube that still has contents.
 const EVENT_CUBE_NOT_EMPTY: u8 = 10;
 
+fn fnv1a_u32(mut hash: u64, value: u32) -> u64 {
+    const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+    for byte in value.to_le_bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(FNV_PRIME);
+    }
+    hash
+}
+
+fn mix_trade_item_fingerprint(mut hash: u64, item: &Item) -> u64 {
+    const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+    if hash == 0 {
+        hash = FNV_OFFSET_BASIS;
+    }
+    hash = fnv1a_u32(hash, item.guid);
+    hash = fnv1a_u32(hash, item.code);
+    hash = fnv1a_u32(hash, item.init_seed);
+    hash = fnv1a_u32(hash, item.mod_seed);
+    hash = fnv1a_u32(hash, item.quality as u32);
+    fnv1a_u32(hash, item.file_index as u32)
+}
+
 /// Trade conditions supplied by the world before each item operation.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) struct TradeGate {
@@ -422,21 +444,27 @@ impl Loot {
     /// placement runs out of space. Reset outgoing book and scroll skills before removing both
     /// trade grids with direct 0x9D action 5 messages.
     pub(crate) fn move_trade_offer(&mut self, src: usize, dst: usize, player_guid: u32, receiver_guid: u32) -> bool {
+        self.move_trade_offer_summary(src, dst, player_guid, receiver_guid).is_some()
+    }
+
+    pub(crate) fn move_trade_offer_summary(&mut self, src: usize, dst: usize, player_guid: u32, receiver_guid: u32) -> Option<(u16, u64)> {
         let d2r_data = self.inventory(src).uses_d2r_data();
         if d2r_data != self.inventory(dst).uses_d2r_data() {
-            return false;
+            return None;
         }
         let data = std::sync::Arc::clone(&self.data);
         let tables = &data.tables;
         let offer: Vec<Item> = self.inventory(src).items.iter().filter(|i| i.mode == mode::CONTAINER && i.page == PAGE_TRADE_OWN).cloned().collect();
+        let mut moved_count = 0u16;
+        let mut fingerprint = 0u64;
         for original in offer {
             let mut clone = self.clone_item(&original);
             self.inventory(dst).send_stackable_usage_packets();
-            let Some((w, h)) = self.grid(dst, PAGE_INVENTORY) else { return false };
-            let Some(row) = tables.item(clone.class_id) else { return false };
+            let (w, h) = self.grid(dst, PAGE_INVENTORY)?;
+            let row = tables.item(clone.class_id)?;
             let inventory = self.inventory(dst);
             let cells = page_cells(tables, inventory, PAGE_INVENTORY, w, h);
-            let Some((x, y)) = find_grid_position(&cells, w, h, usize::from(row.inv_width()), usize::from(row.inv_height())) else { return false };
+            let (x, y) = find_grid_position(&cells, w, h, usize::from(row.inv_width()), usize::from(row.inv_height()))?;
             clone.pos = (x as i32, y as i32);
             clone.mode = mode::CONTAINER;
             clone.page = PAGE_INVENTORY;
@@ -460,6 +488,10 @@ impl Loot {
             }
             // Arm durability and quantity replenishment on the received clone and any socketed fillers.
             self.refresh_item_and_fillers_replenish(&placed, self.current_frame);
+            if self.audit_enabled {
+                moved_count = moved_count.saturating_add(1);
+                fingerprint = mix_trade_item_fingerprint(fingerprint, &placed);
+            }
         }
         let mut removed_guids = Vec::new();
         {
@@ -488,7 +520,7 @@ impl Loot {
         for guid in removed_guids {
             self.replenish_timers.remove(&guid);
         }
-        true
+        Some((moved_count, fingerprint))
     }
 
     /// Add gold up to 10,000 per level and return the amounts dropped in nearby overflow piles.
@@ -768,5 +800,49 @@ mod tests {
         assert_ne!(new_guid, old_guid);
         assert!(!loot.replenish_timers.contains_key(&old_guid));
         assert_eq!(loot.replenish_timers.get(&new_guid), Some(&501));
+    }
+
+    #[test]
+    fn move_trade_offer_summary_fingerprints_only_when_audit_enabled() {
+        use crate::item::inventory_grid::{InventoryGrids, Layout};
+        use crate::item::item_save_replenish_tests::make_item;
+        use crate::item::tables::{ITEMS_STRIDE, ItemRow};
+
+        let mut row = vec![0; ITEMS_STRIDE];
+        row[0x80..0x84].copy_from_slice(b"gem ");
+        row[0x10F] = 1;
+        row[0x110] = 1;
+        let mut tables = ItemTables::synthetic(vec![ItemRow(row)], vec![], vec![]);
+        let count = 32u32;
+        let mut inv_bin = vec![0u8; 4 + count as usize * 0xf0];
+        inv_bin[..4].copy_from_slice(&count.to_le_bytes());
+        for i in 0..count as usize {
+            let off = 4 + i * 0xf0;
+            inv_bin[off + 0x10] = 10;
+            inv_bin[off + 0x11] = 4;
+        }
+        tables.inventory_grids = InventoryGrids::from_bin(&inv_bin, Layout::Legacy).unwrap();
+        let data = std::sync::Arc::new(LootData::new(tables.clone()));
+
+        let run = |audit_enabled: bool| {
+            let mut loot = Loot::new(std::sync::Arc::clone(&data), 77);
+            loot.audit_enabled = audit_enabled;
+            for (client, guid) in [(0, 10), (1, 20)] {
+                let inv = loot.inventory(client);
+                inv.class_id = Some(0);
+                inv.expansion = true;
+                inv.player_guid = guid;
+            }
+            let item = make_item(&tables, 1, b"gem ", mode::CONTAINER, PAGE_TRADE_OWN, 0);
+            loot.inventory(0).items.push(item);
+            loot.move_trade_offer_summary(0, 1, 10, 20).expect("trade move succeeds")
+        };
+
+        assert_eq!(run(false), (0, 0));
+        let (count_a, fp_a) = run(true);
+        let (count_b, fp_b) = run(true);
+        assert_eq!(count_a, 1);
+        assert_ne!(fp_a, 0);
+        assert_eq!((count_a, fp_a), (count_b, fp_b));
     }
 }

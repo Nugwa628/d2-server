@@ -41,6 +41,10 @@ fn without(flag: &str, value: bool) -> Vec<&'static str> {
 #[test]
 fn link_bundle_and_node_identity_are_refused_without_the_quic_feature() {
     assert_eq!(refused(&["--link-bundle", "hub.bundle"]), "--link-bundle needs a build with the quic feature");
+    assert_eq!(
+        refused(&["--link-bundle", "hub.bundle", "--exit-on-drain"]),
+        "--link-bundle needs a build with the quic feature"
+    );
     let error = node_identity(args(&["--quic-identity", "node", "--print-fp"])).unwrap_err();
     assert_eq!(error.to_string(), "node-identity needs a build with the quic feature");
 }
@@ -99,6 +103,32 @@ fn the_periodic_save_cadence_defaults_overrides_and_rejects_zero_and_repeats() {
 #[test]
 fn a_single_host_realm_still_needs_its_store() {
     assert_eq!(refused(&[]), "serve-realm requires --store ADDR");
+}
+
+#[test]
+fn exit_on_drain_defaults_false_and_requires_link_bundle() {
+    let single = parse_realm_config(realm_args(&["--store", "127.0.0.1:1"])).unwrap();
+    assert!(!single.exit_on_drain);
+    assert_eq!(refused(&["--exit-on-drain"]), "--exit-on-drain requires --link-bundle");
+    assert_eq!(
+        refused(&["--store", "127.0.0.1:1", "--exit-on-drain"]),
+        "--exit-on-drain requires --link-bundle"
+    );
+    assert_eq!(
+        refused(&["--store", "127.0.0.1:1", "--exit-on-drain", "--exit-on-drain"]),
+        "serve-realm accepts --exit-on-drain only once"
+    );
+}
+
+#[cfg(feature = "quic")]
+#[test]
+fn exit_on_drain_enables_clean_shutdown_with_link_bundle_and_rejects_repeats() {
+    let default_link = parse_realm_config(realm_args(&LINK)).unwrap();
+    assert!(!default_link.exit_on_drain);
+    let enabled = parse_realm_config(realm_args(&[&LINK[..], &["--exit-on-drain"]].concat())).unwrap();
+    assert!(enabled.exit_on_drain);
+    let twice = [&LINK[..], &["--exit-on-drain", "--exit-on-drain"]].concat();
+    assert_eq!(refused(&twice), "serve-realm accepts --exit-on-drain only once");
 }
 
 #[cfg(feature = "quic")]

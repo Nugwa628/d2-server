@@ -201,6 +201,21 @@ impl Games {
     pub(crate) fn has_unresolved(&self) -> bool {
         self.by_uid.values().any(|game| !game.queue.is_empty())
     }
+
+    pub(crate) fn has_attached_seat(
+        &self,
+        game_uid: u64,
+        lease_id: u64,
+        lease_epoch: u64,
+    ) -> bool {
+        self.by_uid.get(&game_uid).is_some_and(|game| {
+            game.seats.iter().any(|seat| {
+                seat.lease_id == lease_id
+                    && seat.lease_epoch == lease_epoch
+                    && matches!(seat.phase, SeatPhase::Attached)
+            })
+        })
+    }
 }
 
 impl Seat {

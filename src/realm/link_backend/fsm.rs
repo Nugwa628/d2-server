@@ -1,20 +1,23 @@
 //! The sans-IO `d2-node/1` link state machine: every timer, frame and decision, driven by a `FenceClock`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
+use std::time::Duration;
 
 use d2_link::control::GameVerdictKind;
 use d2_link::control::{
     ControlFrame, Heartbeat, HeartbeatAck, HeartbeatSeat, HeartbeatVerdictKind, HeldLease, Hello,
-    LocalSeatState, Refused, RpcBody, Welcome, WelcomeVerdictKind,
+    LocalSeatState, PunchHint, Refused, RpcBody, Welcome, WelcomeVerdictKind,
 };
 use d2_link::{
-    EXIT_CODE_FRESH_HELLO_EXPIRED, EXIT_CODE_SUPERSEDED, FRESH_HELLO_LIFETIME_MS, FenceClock,
-    FenceTracker, HEARTBEAT_INTERVAL_MS, HubOffsetEwma, LINK_PROTOCOL_VERSION,
-    LOCAL_DEGRADED_AFTER_MS, LOCAL_RECEIPT_TIMEOUT_MS, REMOTE_DEGRADED_AFTER_MS,
+    AUDIT_PAYLOAD_VERSION, AuditChainBuilder, AuditEvent, EXIT_CODE_FRESH_HELLO_EXPIRED,
+    EXIT_CODE_SUPERSEDED, FRESH_HELLO_LIFETIME_MS, FenceClock, FenceTracker, HEARTBEAT_INTERVAL_MS,
+    HubOffsetEwma, LINK_PROTOCOL_VERSION, LOCAL_DEGRADED_AFTER_MS, LOCAL_RECEIPT_TIMEOUT_MS,
+    MAX_AUDIT_CHARACTER_LEN, MAX_AUDIT_DETAIL_LEN, REMOTE_DEGRADED_AFTER_MS,
     REMOTE_RECEIPT_TIMEOUT_MS, SeatRecord,
 };
-use d2_realm::GsEndpoint;
+use d2_realm::{GS_ENDPOINT_MAX_CANDIDATES, GsEndpoint};
 
 use super::groups::Games;
 use super::tickets::TicketState;
@@ -34,6 +37,66 @@ const BACKOFF_CAP_MS: u64 = 4_000;
 const MAX_INFLIGHT_HEARTBEATS: usize = 32;
 const MAX_QUEUED_REQUESTS: usize = 256;
 const MAX_OUTCOMES: usize = 128;
+pub(super) const MAX_JOURNAL_QUEUE: usize = 4096;
+const MAX_PUNCH_DELAY_MS: u64 = 2_000;
+const LOG_RATE_LIMIT_MS: u64 = 30_000;
+const MAX_REFUSAL_REASON_LOG_LEN: usize = 200;
+
+pub(super) fn is_public_reflexive_addr(addr: SocketAddr) -> bool {
+    if addr.port() == 0 {
+        return false;
+    }
+    match addr {
+        SocketAddr::V4(v4) => {
+            let [a, b, c, _] = v4.ip().octets();
+            !(a == 0
+                || a == 10
+                || a == 127
+                || (a == 100 && (64..=127).contains(&b))
+                || (a == 169 && b == 254)
+                || (a == 172 && (16..=31).contains(&b))
+                || (a == 192 && b == 0 && c == 0)
+                || (a == 192 && b == 168)
+                || (a == 198 && (b == 18 || b == 19))
+                || a >= 224)
+        }
+        SocketAddr::V6(v6) => {
+            let ip = *v6.ip();
+            ip.to_ipv4_mapped().is_none() && d2_transport::quic::is_global_unicast_ipv6(ip)
+        }
+    }
+}
+
+fn canonical_socket_addr(addr: SocketAddr) -> SocketAddr {
+    match addr {
+        SocketAddr::V4(v4) => SocketAddr::V4(v4),
+        SocketAddr::V6(v6) => SocketAddr::new(IpAddr::V6(*v6.ip()), v6.port()),
+    }
+}
+
+fn sanitize_bounded_text(raw: &str, max_bytes: usize) -> String {
+    let mut out = String::with_capacity(raw.len().min(max_bytes));
+    for ch in raw.chars() {
+        if ch.is_control() {
+            continue;
+        }
+        if out.len() + ch.len_utf8() > max_bytes {
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+pub(super) fn format_refusal_code(code: u32) -> String {
+    let bytes = code.to_be_bytes();
+    if bytes.iter().all(|b| (0x20..=0x7E).contains(b)) {
+        let tag = std::str::from_utf8(&bytes).unwrap_or("????");
+        format!("{tag} (0x{code:08x})")
+    } else {
+        format!("0x{code:08x}")
+    }
+}
 
 /// Milliseconds since the Unix epoch of the local wall clock; used only for hub-offset estimation.
 pub(crate) type WallClock = Arc<dyn Fn() -> u64 + Send + Sync>;
@@ -142,6 +205,16 @@ pub(crate) enum Effect {
     SendGroup {
         conn_id: u64,
         group: Arc<d2_link::SaveGroup>,
+    },
+    SendJournal {
+        conn_id: u64,
+        seq: u64,
+        bytes: Arc<[u8]>,
+    },
+    Punch {
+        peer: SocketAddr,
+        ticket_nonce_hash: [u8; 32],
+        initial_delay: Duration,
     },
     Close {
         conn_id: u64,
@@ -291,6 +364,8 @@ pub(crate) struct LinkCore<C: FenceClock> {
     pub(super) wall: WallClock,
     pub(super) ids: Box<dyn IdSource>,
     pub(super) cfg: LinkConfig,
+    base_endpoint: GsEndpoint,
+    observed_addr: Option<SocketAddr>,
     pub(super) started_ms: u64,
     pub(super) conn: Option<Conn>,
     next_conn_id: u64,
@@ -319,6 +394,14 @@ pub(crate) struct LinkCore<C: FenceClock> {
     pub(super) outcomes: BTreeMap<(u64, u64), SeatOutcome>,
     pub(super) effects: Vec<Effect>,
     goodbye_sent: bool,
+    audit_chain: AuditChainBuilder,
+    journal_queue: VecDeque<(u64, Arc<[u8]>)>,
+    journal_inflight: Option<(u64, u64)>,
+    journal_retry_at_ms: Option<u64>,
+    last_journal_drop_log_ms: Option<u64>,
+    last_refusal_log: Option<(u32, String, u64)>,
+    #[cfg(test)]
+    pub(super) refusal_logs: Vec<String>,
 }
 
 impl<C: FenceClock> LinkCore<C> {
@@ -330,11 +413,14 @@ impl<C: FenceClock> LinkCore<C> {
     ) -> Result<Self, d2_tickets::TicketError> {
         let started_ms = clock.now_ms();
         let tickets = TicketState::new(&cfg)?;
+        let base_endpoint = cfg.endpoint.clone();
         Ok(Self {
             backoff: Backoff::new(&cfg.boot_id),
             clock,
             wall,
             ids,
+            base_endpoint,
+            observed_addr: None,
             started_ms,
             conn: None,
             next_conn_id: 1,
@@ -362,6 +448,14 @@ impl<C: FenceClock> LinkCore<C> {
             outcomes: BTreeMap::new(),
             effects: Vec::new(),
             goodbye_sent: false,
+            audit_chain: AuditChainBuilder::new(),
+            journal_queue: VecDeque::new(),
+            journal_inflight: None,
+            journal_retry_at_ms: None,
+            last_journal_drop_log_ms: None,
+            last_refusal_log: None,
+            #[cfg(test)]
+            refusal_logs: Vec::new(),
             cfg,
         })
     }
@@ -413,12 +507,88 @@ impl<C: FenceClock> LinkCore<C> {
         self.cfg.endpoint = endpoint;
     }
 
+    pub(crate) fn update_base_endpoint(&mut self, endpoint: GsEndpoint) {
+        if self.base_endpoint != endpoint {
+            self.base_endpoint = endpoint;
+            self.refresh_endpoint();
+        }
+    }
+
+    fn apply_observed_addr(&mut self, observed: Option<SocketAddr>) {
+        let Some(obs) = observed.filter(|&addr| is_public_reflexive_addr(addr)) else {
+            return;
+        };
+        let canonical = canonical_socket_addr(obs);
+        if self.observed_addr == Some(canonical) {
+            return;
+        }
+        self.observed_addr = Some(canonical);
+        self.refresh_endpoint();
+    }
+
+    fn refresh_endpoint(&mut self) {
+        let rebuilt = self.rebuild_endpoint();
+        if rebuilt != self.cfg.endpoint {
+            self.set_endpoint(rebuilt);
+        }
+    }
+
+    fn rebuild_endpoint(&self) -> GsEndpoint {
+        let Some(obs) = self.observed_addr else {
+            return self.base_endpoint.clone();
+        };
+        let mut candidates = Vec::with_capacity(GS_ENDPOINT_MAX_CANDIDATES);
+        for &cand in &self.base_endpoint.candidates {
+            let cand = canonical_socket_addr(cand);
+            if cand.ip().is_loopback() || candidates.contains(&cand) {
+                continue;
+            }
+            if candidates.len() < GS_ENDPOINT_MAX_CANDIDATES {
+                candidates.push(cand);
+            }
+        }
+        if !candidates.contains(&obs) {
+            if candidates.len() < GS_ENDPOINT_MAX_CANDIDATES {
+                candidates.push(obs);
+            } else if obs.is_ipv4() {
+                if let Some(slot) = candidates
+                    .iter_mut()
+                    .find(|c| c.is_ipv4() && !is_public_reflexive_addr(**c))
+                {
+                    *slot = obs;
+                } else if candidates.iter().all(SocketAddr::is_ipv6) {
+                    if let Some(last) = candidates.last_mut() {
+                        *last = obs;
+                    }
+                }
+            }
+        }
+        GsEndpoint {
+            player_hosted: self.base_endpoint.player_hosted,
+            candidates,
+            node_cert_sha256: self.base_endpoint.node_cert_sha256,
+        }
+    }
+
     pub(super) fn has_effects(&self) -> bool {
         !self.effects.is_empty()
     }
 
     pub(crate) fn take_effects(&mut self) -> Vec<Effect> {
         std::mem::take(&mut self.effects)
+    }
+
+    pub(crate) fn take_signal_effects(&mut self) -> Vec<LinkSignal> {
+        let mut signals = Vec::new();
+        let mut remaining = Vec::with_capacity(self.effects.len());
+        for effect in std::mem::take(&mut self.effects) {
+            match effect {
+                Effect::Signal(signal) => signals.push(signal),
+                other => remaining.push(other),
+            }
+        }
+        self.effects = remaining;
+        signals
     }
 
     /// The earliest clock time at which `tick` has something to do, for the driver's sleep.
@@ -452,6 +622,12 @@ impl<C: FenceClock> LinkCore<C> {
         }
         wake.extend(self.games.next_wake_ms(self.receipt_timeout_ms()));
         wake.extend(self.tickets.next_wake_ms());
+        if self.welcomed_conn().is_some()
+            && self.journal_inflight.is_none()
+            && !self.journal_queue.is_empty()
+        {
+            wake.extend(self.journal_retry_at_ms);
+        }
         wake.into_iter().min()
     }
 
@@ -472,6 +648,17 @@ impl<C: FenceClock> LinkCore<C> {
     }
 
     pub(super) fn emit(&mut self, signal: LinkSignal) {
+        match &signal {
+            LinkSignal::SeatReleased { lease_id, .. } => {
+                self.tickets.forget_attached_account_ref(*lease_id);
+            }
+            LinkSignal::GameAborted { leases, .. } => {
+                for &(lease_id, _) in leases {
+                    self.tickets.forget_attached_account_ref(lease_id);
+                }
+            }
+            _ => {}
+        }
         self.effects.push(Effect::Signal(signal));
     }
 
@@ -562,6 +749,7 @@ impl<C: FenceClock> LinkCore<C> {
             if now.saturating_sub(self.last_ack_ms) >= u64::from(self.degraded_after_ms()) {
                 self.degraded = true;
             }
+            self.pump_journal();
         }
         self.tick_games(now);
     }
@@ -651,6 +839,9 @@ impl<C: FenceClock> LinkCore<C> {
 
     /// The connection ended; `code` is the peer's application close code, if it sent one.
     pub(crate) fn on_conn_closed(&mut self, conn_id: u64, code: Option<u32>) {
+        if self.journal_inflight.is_some_and(|(id, _)| id == conn_id) {
+            self.journal_inflight = None;
+        }
         let Some(conn) = self.conn.as_ref().filter(|c| c.id == conn_id) else {
             return;
         };
@@ -682,6 +873,8 @@ impl<C: FenceClock> LinkCore<C> {
         let now = self.clock.now_ms();
         let was_welcomed = self.welcomed_conn().is_some();
         self.conn = None;
+        self.journal_inflight = None;
+        self.journal_retry_at_ms = None;
         self.hb_inflight.clear();
         self.degraded = false;
         self.games.mark_unsent();
@@ -741,10 +934,39 @@ impl<C: FenceClock> LinkCore<C> {
         }
     }
 
+    fn record_refusal_diagnostic(&mut self, code: u32, reason: &str, now: u64) -> Option<String> {
+        let sanitized = sanitize_bounded_text(reason, MAX_REFUSAL_REASON_LOG_LEN);
+        let should_log = match &self.last_refusal_log {
+            Some((prev_code, prev_reason, prev_ms))
+                if *prev_code == code && *prev_reason == sanitized =>
+            {
+                now.saturating_sub(*prev_ms) >= LOG_RATE_LIMIT_MS
+            }
+            _ => true,
+        };
+        if !should_log {
+            return None;
+        }
+        let line = format!(
+            "realm link hello refused (node={}): code={} reason=\"{}\"",
+            self.cfg.node_id,
+            format_refusal_code(code),
+            sanitized,
+        );
+        self.last_refusal_log = Some((code, sanitized, now));
+        #[cfg(test)]
+        self.refusal_logs.push(line.clone());
+        Some(line)
+    }
+
     fn on_refused(&mut self, refused: Refused) {
         let Some(conn) = &self.conn else { return };
         if (refused.hello_nonce, refused.attempt_no) != (conn.nonce, conn.attempt_no) {
             return;
+        }
+        let now = self.clock.now_ms();
+        if let Some(line) = self.record_refusal_diagnostic(refused.code, &refused.reason, now) {
+            eprintln!("{line}");
         }
         match refused.code {
             CODE_LSUP | CODE_LREV => self.exit_with(ExitReason::Superseded),
@@ -793,11 +1015,14 @@ impl<C: FenceClock> LinkCore<C> {
         if let Some(active_key_id) = self.tickets.active_key() {
             self.send(ControlFrame::KeysAck { active_key_id });
         }
+        self.apply_observed_addr(welcome.observed_addr);
         self.apply_welcome_verdicts(&presented, &welcome);
         self.send_games_snapshot();
         self.flush_pending_game_messages();
         self.send_heartbeat(now);
         self.pump_all_games();
+        self.journal_retry_at_ms = None;
+        self.pump_journal();
     }
 
     fn apply_welcome_verdicts(&mut self, presented: &[HeldLease], welcome: &Welcome) {
@@ -892,8 +1117,123 @@ impl<C: FenceClock> LinkCore<C> {
             ControlFrame::Drain { reason, message } => {
                 self.emit(LinkSignal::Drain { reason, message })
             }
+            ControlFrame::PunchHint(hint) => self.on_punch_hint(hint),
             _ => self.drop_connection("unexpected frame", CODE_LPRO),
         }
+    }
+
+    fn on_punch_hint(&mut self, hint: PunchHint) {
+        let ip = hint.punch_peer.ip();
+        if hint.punch_peer.port() == 0
+            || ip.is_unspecified()
+            || ip.is_multicast()
+            || matches!(ip, IpAddr::V4(v4) if v4.is_broadcast())
+        {
+            return;
+        }
+        let has_seat = self
+            .tickets
+            .has_active_seat(hint.lease_id, hint.lease_epoch, hint.game_uid)
+            || self
+                .games
+                .has_attached_seat(hint.game_uid, hint.lease_id, hint.lease_epoch);
+        if !has_seat {
+            return;
+        }
+        let wait_ms = self.hub_now_ms().map_or(0, |hub_now| {
+            hint.punch_start_hub_ms
+                .saturating_sub(hub_now)
+                .min(MAX_PUNCH_DELAY_MS)
+        });
+        self.effects.push(Effect::Punch {
+            peer: hint.punch_peer,
+            ticket_nonce_hash: hint.ticket_nonce_hash,
+            initial_delay: Duration::from_millis(wait_ms),
+        });
+    }
+
+    // ---- D10 audit journal ----
+
+    pub(crate) fn emit_audit(&mut self, mut event: AuditEvent) -> bool {
+        if self.journal_queue.len() >= MAX_JOURNAL_QUEUE {
+            let now = self.clock.now_ms();
+            let should_warn = self
+                .last_journal_drop_log_ms
+                .is_none_or(|prev| now.saturating_sub(prev) >= LOG_RATE_LIMIT_MS);
+            if should_warn {
+                self.last_journal_drop_log_ms = Some(now);
+                eprintln!(
+                    "realm link audit queue full ({MAX_JOURNAL_QUEUE}); dropping audit event"
+                );
+            }
+            return false;
+        }
+        if event.version == 0 {
+            event.version = AUDIT_PAYLOAD_VERSION;
+        }
+        if event.hub_unix_ms == 0 {
+            event.hub_unix_ms = self.hub_now_ms().unwrap_or_else(|| self.wall_now());
+        }
+        event.character = sanitize_bounded_text(&event.character, MAX_AUDIT_CHARACTER_LEN);
+        if event.detail.len() > MAX_AUDIT_DETAIL_LEN {
+            event.detail.truncate(MAX_AUDIT_DETAIL_LEN);
+        }
+        let Ok((record, wire_bytes, _digest)) = self.audit_chain.push(&event) else {
+            return false;
+        };
+        self.journal_queue.push_back((record.seq, Arc::from(wire_bytes)));
+        self.pump_journal();
+        true
+    }
+
+    pub(super) fn pump_journal(&mut self) {
+        if self.journal_inflight.is_some() {
+            return;
+        }
+        let Some(conn_id) = self.welcomed_conn() else {
+            return;
+        };
+        let Some((seq, bytes)) = self.journal_queue.front() else {
+            self.journal_retry_at_ms = None;
+            return;
+        };
+        if self
+            .journal_retry_at_ms
+            .is_some_and(|at| self.clock.now_ms() < at)
+        {
+            return;
+        }
+        self.journal_retry_at_ms = None;
+        self.journal_inflight = Some((conn_id, *seq));
+        self.effects.push(Effect::SendJournal {
+            conn_id,
+            seq: *seq,
+            bytes: Arc::clone(bytes),
+        });
+    }
+
+    pub(crate) fn on_journal_sent(&mut self, conn_id: u64, seq: u64, ok: bool) {
+        if self.journal_inflight != Some((conn_id, seq)) {
+            return;
+        }
+        self.journal_inflight = None;
+        if ok {
+            self.journal_retry_at_ms = None;
+            if self
+                .journal_queue
+                .front()
+                .is_some_and(|(front_seq, _)| *front_seq == seq)
+            {
+                self.journal_queue.pop_front();
+            }
+            self.pump_journal();
+        } else if !self.journal_queue.is_empty() {
+            self.journal_retry_at_ms = Some(self.clock.now_ms().saturating_add(500));
+        }
+    }
+
+    pub(crate) fn has_pending_journal(&self) -> bool {
+        !self.journal_queue.is_empty()
     }
 
     // ---- heartbeat ----
@@ -946,6 +1286,7 @@ impl<C: FenceClock> LinkCore<C> {
             .record_heartbeat_ack(sent.fence_ms, ack.granted_ttl_ms, self.margin_ms);
         self.last_ack_ms = now;
         self.degraded = false;
+        self.apply_observed_addr(ack.observed_addr);
         if self.fenced && !self.tracker.is_fenced(now) {
             self.fenced = false;
         }

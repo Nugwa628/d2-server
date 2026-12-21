@@ -64,6 +64,7 @@ struct LivePool<'scope, 'env> {
     soj: Option<soj::Relay>,
     /// The next game's world, built ahead for the preloaded settings.
     spare: Option<Receiver<io::Result<LiveWorld>>>,
+    exit_on_drain: bool,
 }
 
 impl LiveGameShared {
@@ -89,6 +90,7 @@ pub(super) fn serve(
     stop_at: StopAt<'_>,
     ids: GameIdPool,
     soj_threshold: Option<NonZeroU32>,
+    exit_on_drain: bool,
 ) -> io::Result<()> {
     let (data_root, runtime_profile, forced_seed) = control
         .live_world
@@ -118,6 +120,7 @@ pub(super) fn serve(
             forced_seed,
             soj: soj_threshold.map(soj::Relay::new),
             spare: None,
+            exit_on_drain,
         };
         let router = thread::Builder::new()
             .name("d2r-realm-router".into())
@@ -219,6 +222,9 @@ impl<'scope, 'env> LivePool<'scope, 'env> {
                 return Ok(true);
             }
             self.create_link_game(control, request_id, parsed)?;
+        }
+        if self.drain_complete(control) {
+            return Ok(true);
         }
         Ok(false)
     }
@@ -507,7 +513,7 @@ impl<'scope, 'env> LivePool<'scope, 'env> {
             ladder: create.ladder,
             edition: create.edition,
         };
-        let mut live = LiveRealm::new(self.build_world(settings)?);
+        let mut live = LiveRealm::new(self.build_world(settings, linked)?);
         if let Some(founder) = &create.zone_creator {
             live.zones = RealmZones::Pending(founder.clone());
         }
@@ -594,6 +600,7 @@ impl<'scope, 'env> LivePool<'scope, 'env> {
     fn build_world(
         &mut self,
         settings: LiveGameSettings,
+        linked: bool,
     ) -> io::Result<Receiver<io::Result<LiveWorld>>> {
         let spare = ((settings.expansion, settings.difficulty, settings.edition)
             == (PRELOADED_EXPANSION, PRELOADED_DIFFICULTY, PRELOADED_EDITION))
@@ -633,6 +640,9 @@ impl<'scope, 'env> LivePool<'scope, 'env> {
                         world.enable_confirmed_realm_sales();
                     } else {
                         world.set_diablo_clone_trigger(false);
+                    }
+                    if linked {
+                        world.enable_audit_events();
                     }
                     world
                 });
@@ -709,11 +719,26 @@ impl<'scope, 'env> LivePool<'scope, 'env> {
         }
         let was_full = control.heartbeat.full;
         self.update_heartbeat(control);
-        let finished = self.ids.is_exhausted() && control.heartbeat.live == 0;
+        let finished =
+            (self.ids.is_exhausted() && control.heartbeat.live == 0) || self.drain_complete(control);
         if (changed || control.heartbeat.full != was_full) && !finished {
             control.publish()?;
         }
         Ok(finished)
+    }
+
+    fn drain_complete(&self, control: &Control) -> bool {
+        #[cfg(feature = "quic")]
+        {
+            self.exit_on_drain
+                && control.link.as_ref().is_some_and(|host| host.draining)
+                && self.games.iter().all(Option::is_none)
+        }
+        #[cfg(not(feature = "quic"))]
+        {
+            let _ = (self.exit_on_drain, control);
+            false
+        }
     }
 
     fn allocate_game_id(&mut self, control: &Control) -> Option<u16> {
@@ -865,6 +890,7 @@ mod tests {
                 forced_seed: 1,
                 soj: None,
                 spare: None,
+                exit_on_drain: false,
             };
 
             assert_eq!(create_and_reply(&mut pool, &mut control, &state, &tables, 1, "First"), (SUCCESS, 65_533));
@@ -920,6 +946,7 @@ mod tests {
                 forced_seed: 1,
                 soj: None,
                 spare: None,
+                exit_on_drain: false,
             };
 
             assert_eq!(create_and_reply(&mut pool, &mut control, &state, &tables, 1, "OnlyId"), (SUCCESS, 65_534));
@@ -954,6 +981,7 @@ mod tests {
                 forced_seed: 1,
                 soj: None,
                 spare: None,
+                exit_on_drain: false,
             };
 
             assert_eq!(create_and_reply(&mut pool, &mut control, &state, &tables, 1, "Single"), (SUCCESS, 40_001));
@@ -1006,6 +1034,7 @@ mod tests {
                 forced_seed: 1,
                 soj: None,
                 spare: None,
+                exit_on_drain: false,
             };
 
             pool.create_link_game(&mut control, 11, Ok(make_request(101, "Second")))
@@ -1055,6 +1084,7 @@ mod tests {
                 forced_seed: 1,
                 soj: None,
                 spare: None,
+                exit_on_drain: false,
             };
 
             assert!(!pool.maintain(&mut control).unwrap());
@@ -1102,6 +1132,7 @@ mod tests {
                 forced_seed: 1,
                 soj: None,
                 spare: None,
+                exit_on_drain: false,
             };
 
             assert_eq!(create_and_reply(&mut pool, &mut control, &state, &tables, 1, "Active"), (SUCCESS, 40_001));
@@ -1158,6 +1189,7 @@ mod tests {
                 forced_seed: 1,
                 soj: None,
                 spare: None,
+                exit_on_drain: false,
             };
 
             pool.create_link_game(&mut control, 31, Ok(make_request(301, "Live"))).unwrap();
@@ -1216,6 +1248,7 @@ mod tests {
                 forced_seed: 1,
                 soj: None,
                 spare: None,
+                exit_on_drain: false,
             };
             let polled = pool.poll(&mut superseded_control, &tables, superseded_stop_at, || false);
             let finished = pool.finish(&mut superseded_control);
@@ -1223,5 +1256,205 @@ mod tests {
         });
         let (drained, exit) = link_mode::shutdown(superseded_control.link.as_mut(), || {});
         assert_eq!(link_mode::settle(served, drained, exit).unwrap().map(|e| e.code), Some(75));
+    }
+
+    #[cfg(feature = "quic")]
+    #[test]
+    fn exit_on_drain_exits_immediately_when_idle_and_waits_for_active_game() {
+        use d2_bnet::mcp_client::char_flags;
+        use d2_link::control::CreateGameRequest;
+
+        let make_request = |game_uid: u64, name: &str| CreateGameRequest {
+            game_uid,
+            name: name.into(),
+            difficulty: 0,
+            game_flags: u32::from(char_flags::EXPANSION) | 2u32 << 16,
+            creator_level: 1,
+            level_difference: 99,
+            max_players: 8,
+            password_present: false,
+        };
+
+        let tables = serial_admission_tables();
+
+        // Case 1: 0 active games -> Drain triggers immediate clean exit.
+        let (mut fixture, host) = link_mode::tests::DrainingLinkFixture::start_idle();
+        let (mut control, _) = pool_test_control(2);
+        control.link = Some(host);
+        let (ids, _) = GameIdPool::new(40_001, GameCount::Unlimited).unwrap();
+        let routes = LogonRoutes::default();
+        let stop_at = StopAt { at: None, input_end: None, stop: None };
+        let served = thread::scope(|scope| {
+            let mut pool = LivePool {
+                scope,
+                tables: &tables,
+                games: (0..2).map(|_| None).collect(),
+                routes: &routes,
+                account_caps: Arc::default(),
+                ids,
+                capacity: 2,
+                compression: Compression::Raw,
+                data_root: crate::data_source::DataRoot::legacy("unused fixture directory"),
+                runtime_profile: RuntimeProfile::legacy_114d(),
+                forced_seed: 1,
+                soj: None,
+                spare: None,
+                exit_on_drain: true,
+            };
+            fixture.send_drain();
+            let polled = pool.poll(&mut control, &tables, stop_at, || false);
+            let finished = pool.finish(&mut control);
+            polled.and(finished)
+        });
+        let mut host = control.link.take().unwrap();
+        let shutting_down = thread::spawn(move || link_mode::shutdown(Some(&mut host), || {}));
+        fixture.expect_goodbye_and_ack();
+        let (drained, exit) = shutting_down.join().unwrap();
+        assert_eq!(link_mode::settle(served, drained, exit).unwrap(), None);
+
+        // Case 2: active game keeps running after Drain, refuses new creates, then exits cleanly once game ends.
+        let (mut fixture, host) = link_mode::tests::DrainingLinkFixture::start_idle();
+        let (mut control, _) = pool_test_control(2);
+        control.link = Some(host);
+        let (ids, _) = GameIdPool::new(40_001, GameCount::Unlimited).unwrap();
+        let routes = LogonRoutes::default();
+        let served = thread::scope(|scope| {
+            let mut pool = LivePool {
+                scope,
+                tables: &tables,
+                games: (0..2).map(|_| None).collect(),
+                routes: &routes,
+                account_caps: Arc::default(),
+                ids,
+                capacity: 2,
+                compression: Compression::Raw,
+                data_root: crate::data_source::DataRoot::legacy("unused fixture directory"),
+                runtime_profile: RuntimeProfile::legacy_114d(),
+                forced_seed: 1,
+                soj: None,
+                spare: None,
+                exit_on_drain: true,
+            };
+            pool.create_link_game(&mut control, 1, Ok(make_request(501, "Active")))
+                .unwrap();
+            let (open, req_id, result, gameid) = fixture.next_open_and_reply();
+            assert_eq!((open.game_uid, req_id, result, gameid), (501, 1, SUCCESS, 40_001));
+
+            fixture.send_drain();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !control.link.as_ref().unwrap().draining && Instant::now() < deadline {
+                assert!(!pool.poll_link(&mut control, stop_at).unwrap());
+                thread::sleep(Duration::from_millis(5));
+            }
+            assert!(control.link.as_ref().unwrap().draining);
+            assert!(!pool.maintain(&mut control).unwrap(), "active game prevents drain exit");
+
+            pool.create_link_game(&mut control, 2, Ok(make_request(502, "Refused")))
+                .unwrap();
+            assert_eq!(fixture.next_reply(), (2, SERVER_FULL, 0));
+
+            expire_game_by_id(&pool, 40_001);
+            assert!(pool.maintain(&mut control).unwrap(), "draining pool exits once last game closes");
+            pool.finish(&mut control)
+        });
+        let mut host = control.link.take().unwrap();
+        let shutting_down = thread::spawn(move || link_mode::shutdown(Some(&mut host), || {}));
+        fixture.expect_goodbye_and_ack();
+        let (drained, exit) = shutting_down.join().unwrap();
+        assert_eq!(link_mode::settle(served, drained, exit).unwrap(), None);
+    }
+
+    #[cfg(feature = "quic")]
+    #[test]
+    fn exit_on_drain_preserves_supersede_exit_75_and_disabled_mode_stays_running() {
+        use d2_bnet::mcp_client::char_flags;
+        use d2_link::control::CreateGameRequest;
+
+        let make_request = |game_uid: u64, name: &str| CreateGameRequest {
+            game_uid,
+            name: name.into(),
+            difficulty: 0,
+            game_flags: u32::from(char_flags::EXPANSION) | 2u32 << 16,
+            creator_level: 1,
+            level_difference: 99,
+            max_players: 8,
+            password_present: false,
+        };
+        let tables = serial_admission_tables();
+
+        // Exit 75 precedence over clean drain exit.
+        let (mut fixture, host) = link_mode::tests::DrainingLinkFixture::start_idle();
+        let (mut control, _) = pool_test_control(2);
+        fixture.send_drain();
+        fixture.supersede();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while host.backend.exit_reason().is_none() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        control.link = Some(host);
+        let (ids, _) = GameIdPool::new(40_001, GameCount::Unlimited).unwrap();
+        let routes = LogonRoutes::default();
+        let stop_at = StopAt { at: None, input_end: None, stop: None };
+        let served = thread::scope(|scope| {
+            let mut pool = LivePool {
+                scope,
+                tables: &tables,
+                games: (0..2).map(|_| None).collect(),
+                routes: &routes,
+                account_caps: Arc::default(),
+                ids,
+                capacity: 2,
+                compression: Compression::Raw,
+                data_root: crate::data_source::DataRoot::legacy("unused fixture directory"),
+                runtime_profile: RuntimeProfile::legacy_114d(),
+                forced_seed: 1,
+                soj: None,
+                spare: None,
+                exit_on_drain: true,
+            };
+            let polled = pool.poll(&mut control, &tables, stop_at, || false);
+            let finished = pool.finish(&mut control);
+            polled.and(finished)
+        });
+        let (drained, exit) = link_mode::shutdown(control.link.as_mut(), || {});
+        assert_eq!(link_mode::settle(served, drained, exit).unwrap().map(|e| e.code), Some(75));
+
+        // exit_on_drain = false stays running on Drain while refusing new creates.
+        let (mut fixture, host) = link_mode::tests::DrainingLinkFixture::start_idle();
+        let (mut control, _) = pool_test_control(2);
+        control.link = Some(host);
+        let (ids, _) = GameIdPool::new(40_001, GameCount::Unlimited).unwrap();
+        let routes = LogonRoutes::default();
+        thread::scope(|scope| {
+            let mut pool = LivePool {
+                scope,
+                tables: &tables,
+                games: (0..2).map(|_| None).collect(),
+                routes: &routes,
+                account_caps: Arc::default(),
+                ids,
+                capacity: 2,
+                compression: Compression::Raw,
+                data_root: crate::data_source::DataRoot::legacy("unused fixture directory"),
+                runtime_profile: RuntimeProfile::legacy_114d(),
+                forced_seed: 1,
+                soj: None,
+                spare: None,
+                exit_on_drain: false,
+            };
+            fixture.send_drain();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !control.link.as_ref().unwrap().draining && Instant::now() < deadline {
+                assert!(!pool.poll_link(&mut control, stop_at).unwrap());
+                thread::sleep(Duration::from_millis(5));
+            }
+            assert!(control.link.as_ref().unwrap().draining);
+            assert!(!pool.maintain(&mut control).unwrap());
+            assert!(!pool.poll_link(&mut control, stop_at).unwrap());
+            pool.create_link_game(&mut control, 9, Ok(make_request(509, "Refused")))
+                .unwrap();
+            assert_eq!(fixture.next_reply(), (9, SERVER_FULL, 0));
+            pool.finish(&mut control).unwrap();
+        });
     }
 }

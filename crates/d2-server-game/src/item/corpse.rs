@@ -192,6 +192,9 @@ impl Loot {
                 pos,
             });
         }
+        if self.audit_enabled {
+            self.record_audit_drop(client, &item);
+        }
         self.put_on_ground(map, GroundItem { refresh: true, dropped_by: client, ..GroundItem::new(item, room) });
         pos
     }

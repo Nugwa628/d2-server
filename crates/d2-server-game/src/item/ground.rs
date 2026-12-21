@@ -221,6 +221,22 @@ pub(crate) struct QuestItemEvent {
     pub(crate) pos: (i32, i32),
 }
 
+const MAX_PENDING_AUDIT_DROPS: usize = 2048;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AuditItemDrop {
+    pub client: Option<usize>,
+    pub item_guid: u32,
+    pub code: u32,
+    pub class_id: i32,
+    pub quality: i32,
+    pub file_index: i32,
+    pub item_level: i32,
+    pub init_seed: u32,
+    pub mod_seed: u32,
+    pub gold_amount: i32,
+}
+
 /// The ground items and the item side of the game stream.
 pub(crate) struct Loot {
     pub(crate) data: Arc<LootData>,
@@ -265,6 +281,9 @@ pub(crate) struct Loot {
     treasure_links: std::collections::BTreeMap<u32, TreasureLink>,
     /// Explicit profile of the game's players; `None` derives each inventory's rules from its `native` flag.
     pub(crate) runtime_profile: Option<crate::RuntimeProfile>,
+    pub(crate) audit_enabled: bool,
+    pub(crate) audit_drop_client: Option<usize>,
+    pub(crate) audit_drops: Vec<AuditItemDrop>,
 }
 
 /// The link stamp orders drops with other area units. An explicit mark places a drop
@@ -375,7 +394,40 @@ impl Loot {
             linked: Vec::new(),
             treasure_links: Default::default(),
             runtime_profile: None,
+            audit_enabled: false,
+            audit_drop_client: None,
+            audit_drops: Vec::new(),
         }
+    }
+
+    pub(crate) fn record_audit_drop(&mut self, client: Option<usize>, item: &Item) {
+        if !self.audit_enabled || self.audit_drops.len() >= MAX_PENDING_AUDIT_DROPS {
+            return;
+        }
+        let gold_amount = if self.data.tables.is_a(item.class_id, item_type::GOLD) {
+            item.stat(generate::stat::GOLD)
+        } else {
+            0
+        };
+        self.audit_drops.push(AuditItemDrop {
+            client,
+            item_guid: item.guid,
+            code: item.code,
+            class_id: item.class_id,
+            quality: item.quality,
+            file_index: item.file_index,
+            item_level: item.item_level,
+            init_seed: item.init_seed,
+            mod_seed: item.mod_seed,
+            gold_amount,
+        });
+    }
+
+    pub(crate) fn take_audit_drops(&mut self) -> Vec<AuditItemDrop> {
+        if !self.audit_enabled {
+            return Vec::new();
+        }
+        std::mem::take(&mut self.audit_drops)
     }
 
     /// Draw both seeds from the loot stream and allocate the item ID from the shared counter when
@@ -416,6 +468,9 @@ impl Loot {
     /// Place freshly generated treasure. Each viewer resolves the live item in its
     /// landing room at dispatch, so a pickup can still remove it before the send.
     pub(crate) fn put_treasure(&mut self, map: &mut CollisionMap, item: Item, room: u32) {
+        if self.audit_enabled {
+            self.record_audit_drop(self.audit_drop_client, &item);
+        }
         for step in &item.unported {
             self.unported.push((item.guid, step));
         }
@@ -652,6 +707,9 @@ impl Loot {
         for step in &item.unported {
             self.unported.push((item.guid, step));
         }
+        if self.audit_enabled {
+            self.record_audit_drop(None, &item);
+        }
         let guid = item.guid;
         self.put_on_ground(map, GroundItem::new(item, Some(room)));
         Some(guid)
@@ -750,6 +808,194 @@ impl DropHost for Host<'_> {
     }
 
     fn set_item_gold(&mut self, item: usize, gold: i32) {
+        let guid = self.loot.items[item].item.guid;
         self.loot.items[item].item.set(generate::stat::GOLD, gold);
+        if self.loot.audit_enabled
+            && let Some(ev) = self.loot.audit_drops.iter_mut().rev().find(|e| e.item_guid == guid)
+        {
+            ev.gold_amount = gold;
+        }
+    }
+}
+
+#[cfg(test)]
+mod audit_tests {
+    use super::*;
+    use crate::item::drop_spot::open_area;
+    use crate::item::generate::flag;
+    use crate::item::tables::{ITEMS_STRIDE, ITEMTYPES_STRIDE, ItemRatio, ItemRow, ItemTypeRow};
+    use crate::preset_resources::act1_town::moor_border::room_population::PlaceholderGold;
+
+    fn synthetic_loot() -> Loot {
+        let types = (0..=item_type::GOLD + 1).map(|_| ItemTypeRow(vec![0; ITEMTYPES_STRIDE])).collect();
+        let make_row = |code: &[u8; 4], kind: i32| {
+            let mut row = vec![0; ITEMS_STRIDE];
+            row[0x80..0x84].copy_from_slice(code);
+            row[0x10F] = 1;
+            row[0x110] = 1;
+            row[0x11E..0x120].copy_from_slice(&(kind as i16).to_le_bytes());
+            ItemRow(row)
+        };
+        let ratios = [0u8, 1]
+            .into_iter()
+            .flat_map(|uber| {
+                [0u8, 1].into_iter().map(move |class_specific| ItemRatio {
+                    unique: [1, 1, 1],
+                    rare: [1, 1, 1],
+                    set: [1, 1, 1],
+                    magic: [1, 1, 1],
+                    hi_quality: [1, 1],
+                    normal: [1, 1],
+                    version: 100,
+                    uber,
+                    class_specific,
+                })
+            })
+            .collect();
+        let tables = ItemTables::synthetic(
+            vec![make_row(b"gld ", item_type::GOLD), make_row(b"gem ", item_type::GOLD + 1)],
+            types,
+            ratios,
+        );
+        Loot::new(Arc::new(LootData::new(tables)), 0x1234)
+    }
+
+    fn sample_item(tables: &ItemTables, guid: u32, code: &[u8; 4], gold: Option<i32>) -> Item {
+        let class_id = tables.class_from_code(u32::from_le_bytes(*code)).unwrap();
+        let mut item = Item {
+            guid,
+            class_id,
+            code: u32::from_le_bytes(*code),
+            item_type: tables.item(class_id).unwrap().item_type(),
+            quality: 4,
+            file_index: 7,
+            item_level: 33,
+            version: 0x65,
+            flags: flag::IDENTIFIED,
+            mode: generate::mode::GROUND,
+            page: generate::PAGE_NONE,
+            previous_page: generate::PAGE_NONE,
+            body_loc: 0,
+            pos: (100, 100),
+            seed: Seed::from_words(11, 22),
+            item_seed: Seed::from_words(33, 44),
+            init_seed: 11,
+            mod_seed: 33,
+            stats: Default::default(),
+            variant: 0,
+            prefixes: [0; 3],
+            suffixes: [0; 3],
+            rare_prefix: 0,
+            rare_suffix: 0,
+            auto_magic: 0,
+            mods: Vec::new(),
+            action_stamp: 0,
+            unported: Vec::new(),
+            socketed: Vec::new(),
+            native: None,
+            named: Default::default(),
+        };
+        if let Some(amount) = gold {
+            item.set(generate::stat::GOLD, amount);
+        }
+        item
+    }
+
+    #[test]
+    fn disabled_loot_emits_no_audit_drops_and_enabled_captures_each_drop_path() {
+        let mut loot = synthetic_loot();
+        let mut map = open_area(1, (80, 80), 40);
+        let tables = loot.data.tables.clone();
+
+        // Disabled by default: nothing captured across all drop paths.
+        loot.put_treasure(&mut map, sample_item(&tables, 1, b"gem ", None), 1);
+        loot.drop_item_at(&mut map, Some(0), sample_item(&tables, 2, b"gem ", None), (1, (101, 100)), 10);
+        assert!(loot.place(&mut map, *b"gld ", (102, 100), 1, true, Some(500)).is_some());
+        assert!(loot.take_audit_drops().is_empty());
+
+        loot.audit_enabled = true;
+        loot.audit_drop_client = Some(3);
+        loot.put_treasure(&mut map, sample_item(&tables, 10, b"gem ", None), 1);
+        loot.audit_drop_client = None;
+
+        loot.drop_item_at(&mut map, Some(2), sample_item(&tables, 11, b"gem ", None), (1, (103, 100)), 20);
+        let gold_guid = loot.place(&mut map, *b"gld ", (104, 100), 1, true, Some(1234)).unwrap();
+
+        // Inactive restore (`put_on_ground`) and room preset gold (`adopt_placeholder_gold`) stay excluded.
+        loot.put_on_ground(&mut map, GroundItem::new(sample_item(&tables, 12, b"gem ", None), Some(1)));
+        let placeholder = PlaceholderGold {
+            guid: 13,
+            object: 1,
+            room: 1,
+            position: [105, 100],
+            item_level: 1,
+            seed: (5, 6),
+            item_seed: (7, 8),
+            gold: 50,
+        };
+        let _ = loot.adopt_placeholder_gold(&placeholder, 1, 1, true, 0);
+
+        let drops = loot.take_audit_drops();
+        assert_eq!(drops.len(), 3);
+        assert_eq!(
+            drops[0],
+            AuditItemDrop {
+                client: Some(3),
+                item_guid: 10,
+                code: u32::from_le_bytes(*b"gem "),
+                class_id: 1,
+                quality: 4,
+                file_index: 7,
+                item_level: 33,
+                init_seed: 11,
+                mod_seed: 33,
+                gold_amount: 0,
+            }
+        );
+        assert_eq!(drops[1].client, Some(2));
+        assert_eq!(drops[1].item_guid, 11);
+        assert_eq!(drops[1].gold_amount, 0);
+        assert_eq!(drops[2].client, None);
+        assert_eq!(drops[2].item_guid, gold_guid);
+        assert_eq!(drops[2].gold_amount, 1234);
+        assert!(loot.take_audit_drops().is_empty());
+    }
+
+    #[test]
+    fn host_set_item_gold_updates_pending_audit_drop_and_cap_is_enforced() {
+        let mut loot = synthetic_loot();
+        loot.audit_enabled = true;
+        let mut map = open_area(1, (80, 80), 40);
+        let tables = loot.data.tables.clone();
+        loot.put_treasure(&mut map, sample_item(&tables, 50, b"gld ", Some(100)), 1);
+        let idx = loot.items.len() - 1;
+        let mut seed = Seed::from_words(1, 2);
+        let victim = Victim {
+            class_id: 1,
+            level: 10,
+            pos: (100, 100),
+            room: Some(1),
+            monstats_flags: [0; 4],
+            treasure: [[0; 4]; 3],
+            tc_quest_id: 0,
+            tc_quest_cp: 0,
+            kind: VictimKind::Normal,
+            playercount: None,
+            object: false,
+        };
+        let game = DropGame { expansion: true, difficulty: 0, player_count: 1, party_in_level: 1, closed_non_ladder: false };
+        {
+            let mut host = Host { loot: &mut loot, map: &mut map, seed: &mut seed, victim: &victim, game: &game };
+            host.set_item_gold(idx, 777);
+        }
+        let drops = loot.take_audit_drops();
+        assert_eq!(drops.len(), 1);
+        assert_eq!(drops[0].gold_amount, 777);
+
+        let template = sample_item(&tables, 99, b"gem ", None);
+        for _ in 0..MAX_PENDING_AUDIT_DROPS + 10 {
+            loot.record_audit_drop(None, &template);
+        }
+        assert_eq!(loot.take_audit_drops().len(), MAX_PENDING_AUDIT_DROPS);
     }
 }
