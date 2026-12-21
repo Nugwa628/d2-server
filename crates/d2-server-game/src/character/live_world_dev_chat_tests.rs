@@ -703,3 +703,21 @@ fn dev_heal_and_god_preserve_dead_state_and_clear_knockback() {
     assert_eq!(damage.phys, 0);
     assert_eq!(world.area.st.units[0].stat(STAT_HITPOINTS), 100 << 8);
 }
+
+#[test]
+fn live_world_dev_host_exposes_verified_seats_of_occupied_slots_only() {
+    use crate::builtins::dev_menu::{DevMenuHost, VerifiedSeat};
+
+    let mut world = synthetic_world();
+    let granted = VerifiedSeat { account: "devone".to_owned(), dev_menu: true };
+    world.game.clients[0].verified_seat = Some(granted.clone());
+    assert_eq!(world.dev_host().verified_seat(HOST_GUID), Some(granted));
+    assert_eq!(world.dev_host().verified_seat(GUEST_GUID), None);
+    assert_eq!(world.dev_host().verified_seat(99), None);
+
+    world.slots[0] = None;
+    assert_eq!(world.dev_host().verified_seat(HOST_GUID), None);
+
+    world.game.clients[1].verified_seat = Some(VerifiedSeat { account: "player1".to_owned(), dev_menu: false });
+    assert_eq!(world.dev_host().verified_seat(GUEST_GUID).map(|seat| (seat.account, seat.dev_menu)), Some(("player1".to_owned(), false)));
+}

@@ -16,6 +16,7 @@ use std::{
 use crate::{
     RuntimeProfile,
     data_source::DataRoot,
+    dev_menu_accounts::DevMenuAccounts,
     host::StopHandle,
     multi_peer::{
         self, AuthorizedPeer, ConnectionId, MAX_REALM_SEATS, MultiPeerApplication, Peer,
@@ -114,6 +115,8 @@ pub struct Config {
     pub periodic_save_frames: NonZeroU32,
     /// `--link-bundle`: the multi-node `d2-node/1` link to the hub replaces the realm store.
     pub link_bundle: Option<PathBuf>,
+    /// `--dev-menu-accounts`: gateway-vouched accounts with the developer menu on a non-link realm; empty grants none.
+    pub dev_menu_accounts: Vec<String>,
 }
 
 /// The periodic save cadence of a link-mode host: a whole-game group about every 60 seconds.
@@ -438,6 +441,8 @@ struct RealmApplication<'a> {
     game_edition: u8,
     catalogue: Option<Arc<Catalogue>>,
     account_caps: Arc<crate::realm_proof::AccountCaps>,
+    /// The operator's non-link allowlist; a link game never consults it.
+    dev_menu_accounts: Arc<DevMenuAccounts>,
     attached: [Option<AttachedCharacter>; MAX_REALM_SEATS],
     /// Player units and their corpses draw GUIDs from the same counter.
     next_unit_id: Arc<AtomicU32>,
@@ -768,6 +773,8 @@ struct AttachedCharacter {
     /// The account of the realm join, which the live-world client carries into the 0x5A join
     /// and departure events.
     account: String,
+    /// Set once at admission from the ticket or the Phase-1 list; dies with the seat's `AttachedCharacter`.
+    dev_menu: bool,
     _account_slot: Option<crate::realm_proof::AccountSlot>,
 }
 
@@ -799,6 +806,8 @@ struct Control {
     live_create: Option<SyncSender<LiveGameSettings>>,
     /// Frames between the periodic saves of every game.
     periodic_save_frames: NonZeroU32,
+    /// The operator's Phase-1 dev-menu allowlist, shared with every game's application.
+    dev_menu_accounts: Arc<DevMenuAccounts>,
     /// The hub link of a multi-node host.
     #[cfg(feature = "quic")]
     link: Option<link_mode::LinkHost>,
@@ -849,6 +858,12 @@ pub fn serve_with_options(
     shared_stash: bool,
     realm_proof: Option<Arc<crate::realm_proof::RealmProofGate>>,
 ) -> io::Result<Option<LinkExit>> {
+    let dev_menu_accounts = Arc::new(
+        DevMenuAccounts::from_canonical(&config.dev_menu_accounts).map_err(|error| invalid_input(&error))?,
+    );
+    if config.link_bundle.is_some() && !dev_menu_accounts.is_empty() {
+        return Err(invalid_input("a linked node takes dev-menu authorization from signed join tickets, not an account list"));
+    }
     if config.link_bundle.is_some() {
         #[cfg(feature = "quic")]
         link_mode::check_start(&config, realm_proof.is_some())?;
@@ -967,6 +982,7 @@ pub fn serve_with_options(
         shared_stash,
         backend,
         periodic_save_frames: config.periodic_save_frames,
+        dev_menu_accounts,
         #[cfg(feature = "quic")]
         link,
         gsid: config.gsid,
@@ -1315,6 +1331,7 @@ fn serve_game(
     let game_id = game.game_id;
     let live_world = control.live_world.clone();
     let periodic_save_frames = control.periodic_save_frames;
+    let dev_menu_accounts = Arc::clone(&control.dev_menu_accounts);
     // The live world's data tables and act generation load on the data worker, and its
     // world builds from them on the game's world builder; the control publishes the game
     // only after both: no join waits on the archives or the world build inside the frame
@@ -1371,6 +1388,7 @@ fn serve_game(
                         game_edition: PRELOADED_EDITION,
                         catalogue,
                         account_caps: Arc::default(),
+                        dev_menu_accounts,
                         attached: [const { None }; MAX_REALM_SEATS],
                         next_unit_id: Arc::new(AtomicU32::new(1)),
                         lifecycle,
@@ -2987,6 +3005,7 @@ impl MultiPeerApplication for RealmApplication<'_> {
             .ok()?;
         let mut client = player.client;
         client.account = character.account.as_bytes().to_vec();
+        client.verified_seat = Some(character.verified_seat());
         Some((client, character.application.load_priming_at()))
     }
 
@@ -3379,12 +3398,21 @@ impl RealmApplication<'_> {
         let Some(account_slot) = self.account_caps.try_acquire(account) else {
             return Ok(RealmClaim::Rejected);
         };
+        let dev_menu = seat_dev_menu(self.link_ticket_guard(), &self.dev_menu_accounts, account);
         let claim = bank
             .attach(index, connection, request, now)
             .expect("realm seat matches under the claim lock");
         drop(bank);
         let verified_entitlements = login.map(|l| l.entitlements);
-        self.install_claim(index, connection, claim, verified_entitlements, now, account_slot, unit_id)
+        self.install_claim(index, connection, claim, verified_entitlements, now, account_slot, unit_id, dev_menu)
+    }
+
+    /// `Some(false)` on a linked game, so a seat claimed through the realm path there can never consult the Phase-1 list.
+    fn link_ticket_guard(&self) -> Option<bool> {
+        #[cfg(feature = "quic")]
+        return self.link.is_some().then_some(false);
+        #[cfg(not(feature = "quic"))]
+        None
     }
 
     /// Announces a seat the bank attached and installs its character.
@@ -3398,6 +3426,7 @@ impl RealmApplication<'_> {
         now: Instant,
         account_slot: crate::realm_proof::AccountSlot,
         unit_id: NonZeroU32,
+        dev_menu: bool,
     ) -> io::Result<RealmClaim> {
         let identity = SEAT_IDENTITIES[index];
         let peer = Peer {
@@ -3422,6 +3451,7 @@ impl RealmApplication<'_> {
             pending_death_save: None,
             cleanup_result: None,
             account,
+            dev_menu,
             _account_slot: Some(account_slot),
         });
         if let Some(catalogue) = &self.catalogue {
@@ -3432,6 +3462,14 @@ impl RealmApplication<'_> {
 }
 
 impl AttachedCharacter {
+    /// What the world may trust about this seat; only admission sets it.
+    fn verified_seat(&self) -> crate::builtins::dev_menu::VerifiedSeat {
+        crate::builtins::dev_menu::VerifiedSeat {
+            account: self.account.trim().to_ascii_lowercase(),
+            dev_menu: self.dev_menu,
+        }
+    }
+
     fn load(&mut self) -> io::Result<ApplicationLoad> {
         let unit_id = self
             .pending_unit_id
@@ -3560,6 +3598,14 @@ fn seat_index(identity: PeerIdentity) -> io::Result<usize> {
         .iter()
         .position(|candidate| *candidate == identity)
         .ok_or_else(|| io::Error::other("unknown realm seat identity"))
+}
+
+/// A link seat's signed ticket alone decides; only a seat without a link uses the operator's Phase-1 list.
+pub(crate) fn seat_dev_menu(link_ticket: Option<bool>, phase1: &DevMenuAccounts, account: &str) -> bool {
+    match link_ticket {
+        Some(bit) => bit,
+        None => phase1.allows(account),
+    }
 }
 
 fn invalid_input(message: &str) -> io::Error {
@@ -4410,6 +4456,7 @@ mod tests {
             live_world: None,
             live_create: None,
             periodic_save_frames: Config::DEFAULT_PERIODIC_SAVE_FRAMES,
+            dev_menu_accounts: Arc::default(),
             #[cfg(feature = "quic")]
             link: None,
         }
@@ -5181,6 +5228,39 @@ mod tests {
             self.application_with_caps(Arc::default())
         }
 
+        fn application_with_dev_menu(&self, accounts: &[&str]) -> RealmApplication<'_> {
+            RealmApplication {
+                dev_menu_accounts: Arc::new(DevMenuAccounts::from_canonical(accounts).unwrap()),
+                ..self.application()
+            }
+        }
+
+        fn admit_account(
+            &self,
+            app: &mut RealmApplication<'_>,
+            character: &str,
+            account: &str,
+            connection: ConnectionId,
+            at: Instant,
+            tables: &Tables,
+        ) -> Peer {
+            let (join, offer, logon) = self.candidate_for_account(character, account, at, tables);
+            assert!(
+                self.bank
+                    .lock()
+                    .unwrap()
+                    .acknowledge_offer(offer, &join, || at, Some(&self.promotion), || Ok(()))
+                    .unwrap()
+            );
+            let RealmClaim::Accepted(authorized) = app
+                .claim_realm_at(connection, &logon, &SEAT_IDENTITIES[..2], None, || at)
+                .unwrap()
+            else {
+                panic!("expected an admission");
+            };
+            Peer { identity: authorized.identity, connection }
+        }
+
         fn application_with_caps(
             &self,
             account_caps: Arc<crate::realm_proof::AccountCaps>,
@@ -5192,6 +5272,7 @@ mod tests {
                 game_edition: PRELOADED_EDITION,
                 catalogue: None,
                 account_caps,
+                dev_menu_accounts: Arc::default(),
                 attached: [const { None }; MAX_REALM_SEATS],
                 next_unit_id: Arc::new(AtomicU32::new(1)),
                 lifecycle: self.lifecycle.clone(),
@@ -5850,6 +5931,96 @@ mod tests {
         drop(second_app);
         assert_eq!(caps.total(), 0, "dropping the game releases remaining account slots");
     }
+
+    #[test]
+    fn seat_dev_menu_lets_a_link_ticket_alone_decide() {
+        let phase1 = DevMenuAccounts::from_canonical(["devone"]).unwrap();
+        let empty = DevMenuAccounts::default();
+        assert!(seat_dev_menu(Some(true), &empty, "devone"));
+        assert!(seat_dev_menu(Some(true), &phase1, "other"));
+        assert!(!seat_dev_menu(Some(false), &phase1, "devone"), "the operator list cannot widen a link seat");
+        assert!(!seat_dev_menu(Some(false), &empty, "devone"));
+        assert!(seat_dev_menu(None, &phase1, "devone"));
+        assert!(seat_dev_menu(None, &phase1, " DevOne "));
+        assert!(!seat_dev_menu(None, &phase1, "other"));
+        assert!(!seat_dev_menu(None, &phase1, ""));
+        assert!(!seat_dev_menu(None, &empty, "devone"), "an empty list fails closed");
+    }
+
+    #[test]
+    fn phase_one_seats_take_dev_menu_only_from_the_vouched_account_list() {
+        let tables = serial_admission_tables();
+        let at = Instant::now();
+        let fixture = SerialAdmissionFixture::new(41_001);
+        let mut app = fixture.application_with_dev_menu(&["devone"]);
+        let listed = fixture.admit_account(&mut app, "Alpha", "DevOne", ConnectionId(1), at, &tables);
+        let unlisted = fixture.admit_account(&mut app, "Beta", "acct-one", ConnectionId(2), at, &tables);
+        let listed_seat = app.character(listed).unwrap();
+        assert!(listed_seat.dev_menu);
+        assert_eq!(
+            listed_seat.verified_seat(),
+            crate::builtins::dev_menu::VerifiedSeat { account: "devone".into(), dev_menu: true }
+        );
+        let unlisted_seat = app.character(unlisted).unwrap();
+        assert!(!unlisted_seat.dev_menu);
+        assert_eq!(
+            unlisted_seat.verified_seat(),
+            crate::builtins::dev_menu::VerifiedSeat { account: "acct-one".into(), dev_menu: false }
+        );
+    }
+
+    #[test]
+    fn phase_one_seats_fail_closed_without_an_allowlist() {
+        let tables = serial_admission_tables();
+        let fixture = SerialAdmissionFixture::new(41_001);
+        let mut app = fixture.application();
+        let peer = fixture.admit_account(&mut app, "Alpha", "devone", ConnectionId(1), Instant::now(), &tables);
+        assert!(!app.character(peer).unwrap().dev_menu);
+    }
+
+    #[cfg(feature = "quic")]
+    #[test]
+    fn a_linked_game_never_consults_the_phase_one_list() {
+        use super::link_backend::live_tests::{GAME, hub_for, start_node};
+
+        let tables = serial_admission_tables();
+        let identity = d2_transport::quic::Identity::generate_self_signed(&["node.test".to_owned()]).unwrap();
+        let hub = hub_for(&identity);
+        let node = start_node(&hub, &identity);
+        let settings = Game { name: "g".into(), expansion: true, hardcore: false, difficulty: 0, ladder: false, edition: 3 };
+        let fixture = SerialAdmissionFixture::new(41_001);
+        let mut app = fixture.application_with_dev_menu(&["devone"]);
+        assert_eq!(app.link_ticket_guard(), None, "a host without a link uses the operator list");
+        app.link = Some(link_mode::LinkGame::new(
+            node,
+            GAME,
+            &tables,
+            settings,
+            false,
+            Arc::new(link_mode::LinkGameShared::default()),
+        ));
+        assert_eq!(app.link_ticket_guard(), Some(false));
+        assert!(!seat_dev_menu(app.link_ticket_guard(), &app.dev_menu_accounts, "devone"));
+        let peer = fixture.admit_account(&mut app, "Alpha", "devone", ConnectionId(1), Instant::now(), &tables);
+        assert!(!app.character(peer).unwrap().dev_menu, "a listed account gains nothing on a linked game");
+    }
+
+    #[test]
+    fn retiring_a_seat_clears_its_dev_menu_for_the_next_player() {
+        let tables = serial_admission_tables();
+        let at = Instant::now();
+        let fixture = SerialAdmissionFixture::new(41_001);
+        let mut app = fixture.application_with_dev_menu(&["devone"]);
+        let privileged = fixture.admit_account(&mut app, "Alpha", "devone", ConnectionId(1), at, &tables);
+        let _other = fixture.admit_account(&mut app, "Beta", "acct-one", ConnectionId(2), at, &tables);
+        let index = seat_index(privileged.identity).unwrap();
+        assert!(app.attached[index].as_ref().unwrap().dev_menu);
+        app.retire(privileged).unwrap();
+        assert!(app.attached[index].is_none(), "the retired seat keeps no account or privilege");
+        assert!(app.character(privileged).is_err());
+        let successor = Peer { connection: ConnectionId(3), ..privileged };
+        assert!(app.character(successor).is_err(), "a later connection on the same seat inherits nothing");
+    }
 }
 
 #[cfg(all(test, feature = "quic"))]
@@ -6020,6 +6191,7 @@ mod quic_binding_tests {
             soj_threshold: None,
             periodic_save_frames: Config::DEFAULT_PERIODIC_SAVE_FRAMES,
             link_bundle: None,
+            dev_menu_accounts: Vec::new(),
         }
     }
 
@@ -6070,6 +6242,26 @@ mod quic_binding_tests {
         let mut neither = quic_only_config(address("127.0.0.1:1"));
         neither.store_addr = None;
         assert_eq!(neither.check_quic_store().unwrap_err().to_string(), "a realm host needs a --store address");
+    }
+
+    #[test]
+    fn serve_with_options_rejects_bad_or_conflicting_dev_menu_accounts_before_startup() {
+        let mut conflicting = quic_only_config(address("127.0.0.1:1"));
+        conflicting.store_addr = None;
+        conflicting.write_saves = true;
+        conflicting.link_bundle = Some(PathBuf::from("hub.bundle"));
+        conflicting.dev_menu_accounts = vec!["devone".to_owned()];
+        let error = serve_with_options(conflicting, false, None).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(
+            error.to_string(),
+            "a linked node takes dev-menu authorization from signed join tickets, not an account list"
+        );
+
+        let mut invalid = quic_only_config(address("127.0.0.1:1"));
+        invalid.dev_menu_accounts = vec!["bad account".to_owned()];
+        let error = serve_with_options(invalid, false, None).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
     }
 
     #[test]

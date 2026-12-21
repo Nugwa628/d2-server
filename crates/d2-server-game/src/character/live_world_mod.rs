@@ -12,7 +12,7 @@ use d2_mod::{BridgeError, ModNetTarget, ModWorldBridge, OutboundModMessage};
 use super::DebugCommand;
 use super::shared_stash::{AccountStash, named_tabs::ItemFilter};
 use super::{LiveWorld, Peer, STATE_IN_GAME, STAT_EXPERIENCE};
-use crate::builtins::dev_menu::{self, DevMenuHost, PlayerProgress, SocketPlan, SpawnSpec};
+use crate::builtins::dev_menu::{self, DevMenuHost, PlayerProgress, SocketPlan, SpawnSpec, VerifiedSeat};
 use crate::monster::live::{BridgeEffects, BridgeHost, SharedStashView, VendorServices, stat};
 use crate::npc::store::RerollPolicy;
 use crate::quest::{Record, qs, real};
@@ -100,6 +100,20 @@ impl DevOp {
     }
 }
 
+impl DevOp {
+    /// The wire opcode of the request that normally queues this op.
+    fn request_op(&self) -> u8 {
+        match self {
+            Self::Spawn { .. } | Self::SpawnKit { .. } => dev_menu::OP_SPAWN,
+            Self::Travel { .. } => dev_menu::OP_TRAVEL,
+            Self::Experience { .. } => dev_menu::OP_SET_LEVEL,
+            Self::SetStat { .. } => dev_menu::OP_SET_STAT,
+            Self::UnlockWaypoints { .. } => dev_menu::OP_UNLOCK_WAYPOINTS,
+            Self::CompleteQuests { .. } => dev_menu::OP_COMPLETE_QUESTS,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct RequestMeta {
     channel: u16,
@@ -111,6 +125,7 @@ struct RequestMeta {
 struct PendingDevOp {
     request: Option<RequestMeta>,
     op: DevOp,
+    account: Option<String>,
 }
 
 struct DevState {
@@ -129,8 +144,9 @@ struct LiveDevHost {
     state: Mutex<DevState>,
 }
 
-struct DeferredDevHost {
+pub(super) struct DeferredDevHost {
     inner: LiveDevHost,
+    seats: BTreeMap<u32, VerifiedSeat>,
     deferred: Mutex<DeferredState>,
 }
 
@@ -138,8 +154,15 @@ impl DeferredDevHost {
     fn new(seat: Option<u32>, players: BTreeMap<u32, PlayerProgress>) -> Self {
         Self {
             inner: LiveDevHost { state: Mutex::new(DevState { seat, players, ops: Vec::new() }) },
+            seats: BTreeMap::new(),
             deferred: Mutex::new(DeferredState { active_request: None, pending: Vec::new() }),
         }
+    }
+
+    /// Snapshot of the verified seats of the players in the world; never read from client packets.
+    fn with_seats(mut self, seats: BTreeMap<u32, VerifiedSeat>) -> Self {
+        self.seats = seats;
+        self
     }
 
     fn record(&self, result: Result<(), BridgeError>) -> Result<(), BridgeError> {
@@ -147,7 +170,8 @@ impl DeferredDevHost {
         let request = deferred.active_request.take();
         result?;
         for op in self.inner.take_ops() {
-            deferred.pending.push(PendingDevOp { request: request.clone(), op });
+            let account = self.seats.get(&op.player()).map(|seat| seat.account.clone());
+            deferred.pending.push(PendingDevOp { request: request.clone(), op, account });
         }
         Ok(())
     }
@@ -224,6 +248,10 @@ impl DevMenuHost for LiveDevHost {
 }
 
 impl DevMenuHost for DeferredDevHost {
+    fn verified_seat(&self, player: u32) -> Option<VerifiedSeat> {
+        self.seats.get(&player).cloned()
+    }
+
     fn host_seat(&self) -> Option<u32> {
         self.inner.host_seat()
     }
@@ -304,8 +332,9 @@ impl LiveWorld {
         self.stash_owner(slot.peer).is_ok_and(|(index, inv, _)| self.stash_access(index, inv).is_some())
     }
 
-    fn dev_host(&self) -> Arc<DeferredDevHost> {
+    pub(super) fn dev_host(&self) -> Arc<DeferredDevHost> {
         let mut players = BTreeMap::new();
+        let mut seats = BTreeMap::new();
         for (index, slot) in self.slots.iter().enumerate() {
             let (Some(slot), Some(client)) = (slot, self.game.clients.get(index)) else { continue };
             let Some(unit) = self.area.st.units.iter().find(|unit| unit.client == Some(index)) else { continue };
@@ -321,8 +350,11 @@ impl LiveWorld {
                     max_level,
                 },
             );
+            if let Some(seat) = client.verified_seat.clone() {
+                seats.insert(client.guid, seat);
+            }
         }
-        Arc::new(DeferredDevHost::new(self.seated_host(), players))
+        Arc::new(DeferredDevHost::new(self.seated_host(), players).with_seats(seats))
     }
 
     /// The session policy and the players with a bound shared stash.
@@ -427,9 +459,17 @@ impl LiveWorld {
     fn apply_pending_dev_op(&mut self, pending: PendingDevOp) {
         let player = pending.op.player();
         let label = pending.request.as_ref().map_or("", |meta| meta.label.as_str());
+        let op_code = pending.request.as_ref().map_or_else(|| pending.op.request_op(), |meta| meta.request_op);
         let result = self.apply_dev_op(pending.op, label);
         if let Err((_, error)) = &result {
             eprintln!("live world: dev menu action failed: {error}");
+        }
+        if !self.session_policy.is_player_owned() {
+            let (status, detail, outcome) = match &result {
+                Ok(message) => (dev_menu::STATUS_OK, message.as_str(), "applied"),
+                Err((status, message)) => (*status, message.as_str(), "failed"),
+            };
+            eprintln!("{}", dev_menu::audit_line(pending.account.as_deref(), player, op_code, outcome, status, detail));
         }
         if let Some(meta) = pending.request {
             let (status, message) = match result {

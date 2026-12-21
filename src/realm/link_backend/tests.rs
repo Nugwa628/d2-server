@@ -397,6 +397,11 @@ impl Rig {
 
     /// Delivers a seat offer and its record; returns the ticket for it.
     fn offer(&mut self, conn: u64, game_uid: u64, lease: u64, key_id: u8, stash: bool) -> Vec<u8> {
+        self.offer_with_dev_menu(conn, game_uid, lease, key_id, stash, false)
+    }
+
+    /// Like `offer`, signing the ticket with the given developer-menu claim.
+    fn offer_with_dev_menu(&mut self, conn: u64, game_uid: u64, lease: u64, key_id: u8, stash: bool, dev_menu: bool) -> Vec<u8> {
         let hub_now = WALL0 + self.now();
         let nonce = [lease as u8; 16];
         let identity_ref = identity_ref_from_user_hash(&USER_HASH);
@@ -420,6 +425,7 @@ impl Rig {
             mod_manifest_sha256: MANIFEST,
             incarnation: INCARNATION,
             identity_ref,
+            dev_menu,
         };
         let ticket = signer(key_id).sign(&body).unwrap().to_vec();
         let offer = SeatOffer {

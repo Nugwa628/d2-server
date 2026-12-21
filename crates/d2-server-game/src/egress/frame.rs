@@ -88,6 +88,8 @@ pub struct Client {
     pub data_profile: DataProfile,
     pub char_name: Vec<u8>,
     pub account: Vec<u8>,
+    /// Verified seat identity and dev-menu grant set by a realm host at admission; `None` for TCP/IP games.
+    pub verified_seat: Option<crate::builtins::dev_menu::VerifiedSeat>,
     pub level: u16,
     pub party_id: u16,
     pub guild_flags: u16,

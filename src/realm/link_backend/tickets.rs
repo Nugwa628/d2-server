@@ -91,6 +91,8 @@ pub(crate) struct ClaimGrant {
     pub requires_stash: bool,
     pub mod_manifest_sha256: [u8; 32],
     pub identity_ref: [u8; 16],
+    /// The Ed25519-verified ticket's developer-menu claim.
+    pub dev_menu: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -112,6 +114,7 @@ struct Facts {
     edition: u8,
     mod_manifest_sha256: [u8; 32],
     identity_ref: [u8; 16],
+    dev_menu: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -442,6 +445,7 @@ impl TicketState {
             edition: body.edition,
             mod_manifest_sha256: body.mod_manifest_sha256,
             identity_ref: body.identity_ref,
+            dev_menu: body.dev_menu,
         });
         seat.stage = Stage::Claiming {
             attempt_id,
@@ -584,6 +588,7 @@ impl<C: FenceClock> LinkCore<C> {
                             requires_stash: seat.offer.requires_stash,
                             mod_manifest_sha256: facts.mod_manifest_sha256,
                             identity_ref: facts.identity_ref,
+                            dev_menu: facts.dev_menu,
                         })
                     }
                     _ => ClaimStatus::Failed(self.seat_outcome(key.0, key.1)),

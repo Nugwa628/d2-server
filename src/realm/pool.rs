@@ -392,6 +392,7 @@ impl MultiPeerApplication for PoolApplication<'_> {
             pending_death_save: None,
             cleanup_result: None,
             account,
+            dev_menu: false,
             _account_slot: Some(account_slot),
         };
         *attached = Some(PoolPeer {

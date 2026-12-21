@@ -16,6 +16,7 @@ use std::{
 
 use d2_server::{
     RuntimeProfile,
+    dev_menu_accounts::DevMenuAccounts,
     data_source::{self, DataKind, DataRoot},
     mods::ServerMods,
     runtime_profile::{ProfileOverrides, extract_profile_flags, read_mod_declarations, resolve_runtime_profile},
@@ -115,7 +116,7 @@ Usage:
       [--public-d2gs-game ID NAME]...
       [--listen ADDR] [--advertise IPV4:PORT] [--huffman] [--write-saves] [--exit-after SECONDS]
       [--exit-on-input-end] [--live-world | --admission-probe] [--game-seed SEED]
-      [--periodic-save-frames N]
+      [--periodic-save-frames N] [--dev-menu-accounts LIST]...
       [--quic-only --quic-identity BASE [--quic-threads N] [--quic-cc cubic|bbr] [--realm-proof]
        [--advertise ADDR|IP]... (at most 4) [--link-bundle PATH]]
   d2-server serve-tcpip -ip ADDR[:PORT] [--d2r] [--shared-stash] [--data-dir PATH] [--data legacy|d2r] [--mod-dir PATH]
@@ -342,6 +343,10 @@ whole games through the hub. It needs --quic-only, --quic-identity BASE, --realm
 --write-saves. d2-server node-identity --quic-identity BASE --print-fp prints the node certificate's SHA-256 for the
 hub's enrollment and creates the identity if absent. When the hub supersedes this node, does not welcome it or refuses
 its version, the process exits with status 75, 76 or 78 after every game has stopped.
+Use --dev-menu-accounts LIST (repeatable, comma-separated; also D2_SERVER_DEV_MENU_ACCOUNTS, which is unioned in) to
+allow the developer menu for gateway-vouched account names on a --store realm. Names are trimmed, lowercased and must
+match [a-z0-9_-]{1,31}; the default is empty, so no seat gets the menu. A --link-bundle node refuses both: it takes
+dev-menu authorization only from the signed join tickets.
 Use --periodic-save-frames N for the frames between the periodic saves of every seat (8192 by default; 1500, about
 60 seconds, with --link-bundle).
 Use --game-count N to cap successful game creations on consecutive IDs starting at --game-id.
@@ -1877,7 +1882,12 @@ fn serve_realm(
     args: impl Iterator<Item = OsString>,
     runtime_profile: RuntimeProfile,
 ) -> Result<Option<realm::LinkExit>, Box<dyn Error>> {
-    let (config, shared_stash, realm_proof_opts) = parse_realm_options(args)?;
+    let (mut config, shared_stash, realm_proof_opts) = parse_realm_options(args)?;
+    union_dev_menu_env(
+        &mut config.dev_menu_accounts,
+        config.link_bundle.is_some(),
+        env::var_os(DEV_MENU_ACCOUNTS_ENV),
+    )?;
     let config = apply_realm_runtime_profile(config, runtime_profile)?;
     let realm_proof = if realm_proof_opts.quic {
         Some(realm_proof_opts.build_quic()?)
@@ -1885,6 +1895,34 @@ fn serve_realm(
         realm_proof_opts.build(false)?
     };
     Ok(realm::serve_with_options(config, shared_stash, realm_proof)?)
+}
+
+const DEV_MENU_ACCOUNTS_ENV: &str = "D2_SERVER_DEV_MENU_ACCOUNTS";
+
+const LINK_DEV_MENU_REFUSAL: &str =
+    "--dev-menu-accounts is only for non-link realms; a linked node takes dev-menu authorization from signed join tickets";
+
+/// Unions the operator's environment list into the flag list; a link node refuses a non-empty list.
+fn union_dev_menu_env(accounts: &mut Vec<String>, link_bundle_set: bool, value: Option<OsString>) -> Result<(), String> {
+    let Some(value) = value else {
+        return Ok(());
+    };
+    let text = value
+        .to_str()
+        .ok_or_else(|| format!("{DEV_MENU_ACCOUNTS_ENV} must be UTF-8"))?;
+    let listed = DevMenuAccounts::parse_list(text).map_err(|error| format!("{DEV_MENU_ACCOUNTS_ENV}: {error}"))?;
+    if listed.is_empty() {
+        return Ok(());
+    }
+    if link_bundle_set {
+        return Err(format!("{DEV_MENU_ACCOUNTS_ENV} is set, but a linked node takes dev-menu authorization from signed join tickets"));
+    }
+    for account in listed {
+        if !accounts.contains(&account) {
+            accounts.push(account);
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1918,6 +1956,8 @@ fn parse_realm_options(
     let mut compression = Compression::Raw;
     let mut write_saves = false;
     let mut link_bundle = None;
+    let mut dev_menu_accounts: Vec<String> = Vec::new();
+    let mut dev_menu_flag = false;
     let mut periodic_save_frames = None;
     let mut exit_after = None;
     let mut exit_on_input_end = false;
@@ -1993,6 +2033,14 @@ fn parse_realm_options(
                 if link_bundle.replace(PathBuf::from(value)).is_some() {
                     return Err("--link-bundle may only be specified once".into());
                 }
+            }
+            Some("--dev-menu-accounts") => {
+                for account in DevMenuAccounts::parse_list(text()?)? {
+                    if !dev_menu_accounts.contains(&account) {
+                        dev_menu_accounts.push(account);
+                    }
+                }
+                dev_menu_flag = true;
             }
             Some("--periodic-save-frames") => {
                 let frames = text()?
@@ -2084,6 +2132,9 @@ fn parse_realm_options(
         if store_addr.is_some() {
             return Err("--link-bundle cannot be combined with --store".into());
         }
+        if dev_menu_flag {
+            return Err(LINK_DEV_MENU_REFUSAL.into());
+        }
         // A link node saves whole games through the hub and has no other save path.
         write_saves = true;
     }
@@ -2172,6 +2223,7 @@ fn parse_realm_options(
             realm::Config::DEFAULT_PERIODIC_SAVE_FRAMES
         }),
         link_bundle,
+        dev_menu_accounts,
     };
     config.check_quic_store()?;
     Ok((config, shared_stash, realm_proof))
@@ -4201,6 +4253,76 @@ mod tests {
                 .collect::<Vec<_>>();
             super::parse_realm_config(args.into_iter()).unwrap();
         }
+    }
+
+    #[test]
+    fn dev_menu_accounts_flags_are_repeatable_normalized_and_validated() {
+        let config = super::parse_realm_config(quic_realm_args(&[])).unwrap();
+        assert!(config.dev_menu_accounts.is_empty(), "the default grants no seat the menu");
+        let config = super::parse_realm_config(quic_realm_args(&[
+            "--dev-menu-accounts",
+            " DevOne ,acct-one",
+            "--dev-menu-accounts",
+            "acct-one,,devtwo",
+        ]))
+        .unwrap();
+        assert_eq!(config.dev_menu_accounts, ["devone", "acct-one", "devtwo"]);
+        let too_long = "a".repeat(32);
+        for bad in ["a b", "é", ";", "ok,bad;", too_long.as_str()] {
+            let error = realm_error(&["--dev-menu-accounts", bad]);
+            assert!(error.contains("invalid dev-menu account"), "{bad:?}: {error}");
+        }
+    }
+
+    #[cfg(feature = "quic")]
+    fn link_realm_args(options: &[&str]) -> std::vec::IntoIter<OsString> {
+        [
+            "--d2r", "--data-dir", "unopened fixture directory", "--gsid", "7", "--game-id", "40001", "--quic-only",
+            "--quic-identity", "node", "--realm-proof", "--link-bundle", "hub.bundle",
+        ]
+        .into_iter()
+        .chain(options.iter().copied())
+        .map(OsString::from)
+        .collect::<Vec<_>>()
+        .into_iter()
+    }
+
+    #[cfg(feature = "quic")]
+    #[test]
+    fn a_link_node_refuses_the_dev_menu_accounts_flag() {
+        let config = super::parse_realm_config(link_realm_args(&[])).unwrap();
+        assert!(config.dev_menu_accounts.is_empty());
+        match super::parse_realm_config(link_realm_args(&["--dev-menu-accounts", "devone"])) {
+            Ok(_) => panic!("--dev-menu-accounts must be refused with --link-bundle"),
+            Err(error) => assert_eq!(error.to_string(), super::LINK_DEV_MENU_REFUSAL),
+        }
+        match super::parse_realm_config(link_realm_args(&["--dev-menu-accounts", ""])) {
+            Ok(_) => panic!("even an empty --dev-menu-accounts must be refused with --link-bundle"),
+            Err(error) => assert_eq!(error.to_string(), super::LINK_DEV_MENU_REFUSAL),
+        }
+    }
+
+    #[test]
+    fn dev_menu_accounts_environment_is_unioned_validated_and_refused_for_link_nodes() {
+        let env = |text: &str| Some(OsString::from(text));
+        let mut accounts = vec!["devone".to_owned()];
+        super::union_dev_menu_env(&mut accounts, false, None).unwrap();
+        super::union_dev_menu_env(&mut accounts, false, env("")).unwrap();
+        assert_eq!(accounts, ["devone"]);
+        super::union_dev_menu_env(&mut accounts, false, env(" DevOne , acct-one,")).unwrap();
+        assert_eq!(accounts, ["devone", "acct-one"]);
+
+        let before = accounts.clone();
+        let error = super::union_dev_menu_env(&mut accounts, false, env("good,bad name")).unwrap_err();
+        assert!(error.contains("D2_SERVER_DEV_MENU_ACCOUNTS") && error.contains("invalid dev-menu account"), "{error}");
+        assert_eq!(accounts, before, "a refused list changes nothing");
+        assert!(super::union_dev_menu_env(&mut accounts, false, Some(OsString::from("é"))).is_err());
+
+        assert!(super::union_dev_menu_env(&mut accounts, true, env("devone")).is_err());
+        assert_eq!(accounts, before);
+        super::union_dev_menu_env(&mut accounts, true, None).unwrap();
+        super::union_dev_menu_env(&mut accounts, true, env(" , ")).unwrap();
+        assert_eq!(accounts, before);
     }
 
     #[test]

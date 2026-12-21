@@ -1,5 +1,6 @@
 //! Off-by-default `dev-menu` builtin: player-owned session developer tools, authorised on the server for every request.
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -37,8 +38,23 @@ pub struct PlayerProgress {
     pub max_level: u8,
 }
 
+/// What the server verified about a seat at admission; never populated from client packets.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct VerifiedSeat {
+    /// The admitted account name, trimmed ASCII-lowercase.
+    pub account: String,
+    /// Whether this seat is authorized to use the developer menu on server-managed games.
+    pub dev_menu: bool,
+}
+
 /// What the server game offers the builtin; every call defaults to refusing, and no host means no host seat.
 pub trait DevMenuHost: Send + Sync {
+    /// Verified identity and dev-menu authorization for `player`, if admitted by a realm host.
+    fn verified_seat(&self, player: u32) -> Option<VerifiedSeat> {
+        let _ = player;
+        None
+    }
+
     /// Unit id of the seat that hosts the game; LAN joiners are never this seat.
     fn host_seat(&self) -> Option<u32> {
         None
@@ -125,6 +141,43 @@ fn scoped_host() -> Option<Arc<dyn DevMenuHost>> {
     SCOPED_HOST.with(|cell| cell.borrow().clone())
 }
 
+/// The audit name of a request opcode.
+pub fn op_name(op: u8) -> Cow<'static, str> {
+    Cow::Borrowed(match op {
+        OP_SPAWN => "spawn",
+        OP_TRAVEL => "travel",
+        OP_SET_LEVEL => "set-level",
+        OP_SET_STAT => "set-stat",
+        OP_UNLOCK_WAYPOINTS => "unlock-waypoints",
+        OP_COMPLETE_QUESTS => "complete-quests",
+        OP_TRAVEL_UBER => "travel-uber",
+        OP_REPLY => "reply",
+        _ => return Cow::Owned(format!("unknown({op:#04x})")),
+    })
+}
+
+fn result_label(status: u8, queued: bool) -> &'static str {
+    match status {
+        STATUS_OK if queued => "queued",
+        STATUS_OK => "ok",
+        STATUS_RATE_LIMITED => "rate-limited",
+        STATUS_MALFORMED | STATUS_UNKNOWN_OPCODE => "malformed",
+        STATUS_REFUSED | STATUS_NOT_HOST => "refused",
+        _ => "failed",
+    }
+}
+
+/// One audit log line; `detail` is debug-escaped so it can never forge another line.
+pub fn audit_line(account: Option<&str>, player: u32, op: u8, result: &str, status: u8, detail: &str) -> String {
+    audit_line_with_op(account, player, Some(op), result, status, detail)
+}
+
+fn audit_line_with_op(account: Option<&str>, player: u32, op: Option<u8>, result: &str, status: u8, detail: &str) -> String {
+    let account = account.map(str::trim).filter(|a| !a.is_empty()).map_or_else(|| "<unverified>".to_owned(), |a| format!("{a:?}"));
+    let op_label = op.map_or(Cow::Borrowed("missing"), op_name);
+    format!("[dev-menu:audit] account={account} player={player} op={op_label} result={result} status={status} detail={detail:?}")
+}
+
 type Outcome = Result<String, (u8, String)>;
 
 fn refuse(status: u8, message: &str) -> Outcome {
@@ -178,20 +231,35 @@ impl DevMenuPlugin {
         std::fs::read_to_string(&path).map_or_else(|_| Catalog::failed("catalog is not readable text"), |text| parse_catalog(&text))
     }
 
-    /// The server's own check: only the seat that hosts a single-player or LAN game; everything else fails closed.
+    fn policy(ctx: &ModContext) -> SessionPolicy {
+        ctx.world_bridge().map_or(SessionPolicy::ServerManaged, |bridge| bridge.session_policy())
+    }
+
+    fn bound_host(&self) -> Option<Arc<dyn DevMenuHost>> {
+        scoped_host().or_else(|| self.host.read().unwrap_or_else(|e| e.into_inner()).clone())
+    }
+
+    /// The server's own check: the host seat of a single-player or LAN game, or a verified seat granted on a server-managed game; else fail closed.
     fn authorize(&self, ctx: &ModContext, sender: u32) -> Result<Arc<dyn DevMenuHost>, (u8, String)> {
-        let policy = ctx.world_bridge().map_or(SessionPolicy::ServerManaged, |bridge| bridge.session_policy());
-        if !policy.is_player_owned() {
-            return Err((STATUS_REFUSED, "the dev menu is off in server-managed games".to_owned()));
+        let policy = Self::policy(ctx);
+        let host = self.bound_host();
+        if policy.is_player_owned() {
+            let Some(host) = host else {
+                return Err((STATUS_UNSUPPORTED, "no game host is bound".to_owned()));
+            };
+            return if host.host_seat() == Some(sender) {
+                Ok(host)
+            } else {
+                Err((STATUS_NOT_HOST, "only the host of the game may use the dev menu".to_owned()))
+            };
         }
-        let host = scoped_host().or_else(|| self.host.read().unwrap_or_else(|e| e.into_inner()).clone());
         let Some(host) = host else {
-            return Err((STATUS_UNSUPPORTED, "no game host is bound".to_owned()));
+            return Err((STATUS_REFUSED, "the dev menu is off in server-managed games".to_owned()));
         };
-        if host.host_seat() == Some(sender) {
+        if host.verified_seat(sender).is_some_and(|seat| seat.dev_menu) {
             Ok(host)
         } else {
-            Err((STATUS_NOT_HOST, "only the host of the game may use the dev menu".to_owned()))
+            Err((STATUS_REFUSED, "this account may not use the dev menu on this server".to_owned()))
         }
     }
 
@@ -360,21 +428,38 @@ impl ModPlugin for DevMenuPlugin {
     }
 
     fn on_net_message(&mut self, ctx: &mut ModContext, sender_id: u32, channel_id: u16, payload: &[u8]) -> ModResult<()> {
-        if !self.store.is_enabled(ctx.plugin_id().as_str(), DEV_MENU_NAME) || payload.is_empty() || payload.len() > MAX_PAYLOAD {
+        if !self.store.is_enabled(ctx.plugin_id().as_str(), DEV_MENU_NAME) {
             return Ok(());
         }
-        let reply = match self.authorize(ctx, sender_id) {
-            Err((status, message)) => Some((status, message)),
-            Ok(_) if self.rate_limited(sender_id) => {
-                Some((STATUS_RATE_LIMITED, "wait before the next dev menu action".to_owned()))
+        let managed = !Self::policy(ctx).is_player_owned();
+        let account = managed.then(|| self.bound_host().and_then(|host| host.verified_seat(sender_id)).map(|seat| seat.account)).flatten();
+        if payload.is_empty() || payload.len() > MAX_PAYLOAD {
+            if managed {
+                let detail = if payload.is_empty() {
+                    "empty dev-menu payload"
+                } else {
+                    "dev-menu payload exceeds maximum length"
+                };
+                ctx.log(
+                    LogLevel::Warn,
+                    &audit_line_with_op(account.as_deref(), sender_id, payload.first().copied(), "malformed", STATUS_MALFORMED, detail),
+                );
             }
+            return Ok(());
+        }
+        let (status, message, queued) = match self.authorize(ctx, sender_id) {
+            Err((status, message)) => (status, message, false),
+            Ok(_) if self.rate_limited(sender_id) => (STATUS_RATE_LIMITED, "wait before the next dev menu action".to_owned(), false),
             Ok(host) => match self.handle(host.as_ref(), sender_id, channel_id, payload) {
-                Ok(_) if host.defers_reply() => None,
-                Ok(message) => Some((STATUS_OK, message)),
-                Err((status, message)) => Some((status, message)),
+                Ok(message) => (STATUS_OK, message, host.defers_reply()),
+                Err((status, message)) => (status, message, false),
             },
         };
-        if let Some((status, message)) = reply {
+        if managed {
+            let level = if status == STATUS_OK { LogLevel::Info } else { LogLevel::Warn };
+            ctx.log(level, &audit_line(account.as_deref(), sender_id, payload[0], result_label(status, queued), status, &message));
+        }
+        if !queued {
             let frame = encode_reply(payload[0], status, &message);
             if let Err(error) = ctx.send_mod_message_on_channel(ModNetTarget::Player(sender_id), channel_id, &frame) {
                 ctx.log(LogLevel::Warn, &format!("dev-menu reply to {sender_id} failed: {error}"));
@@ -495,6 +580,7 @@ mod tests {
         begins: Mutex<Vec<(u16, u8, String)>>,
         defer_reply: bool,
         fail_with: Mutex<Option<BridgeError>>,
+        verified: Mutex<BTreeMap<u32, VerifiedSeat>>,
     }
 
     impl MockHost {
@@ -507,6 +593,10 @@ mod tests {
     }
 
     impl DevMenuHost for MockHost {
+        fn verified_seat(&self, player: u32) -> Option<VerifiedSeat> {
+            self.verified.lock().unwrap().get(&player).cloned()
+        }
+
         fn host_seat(&self) -> Option<u32> {
             self.seat
         }
@@ -593,11 +683,20 @@ mod tests {
         }
     }
 
+    struct CaptureLogger(Arc<Mutex<Vec<(LogLevel, String)>>>);
+
+    impl d2_mod::ModLogger for CaptureLogger {
+        fn log(&self, _: &str, level: LogLevel, message: &str) {
+            self.0.lock().unwrap().push((level, message.to_owned()));
+        }
+    }
+
     struct Rig {
         manager: ModManager,
         hooks: Arc<HookRegistry>,
         host: Arc<MockHost>,
         sent: Arc<Mutex<Vec<OutboundModMessage>>>,
+        logs: Arc<Mutex<Vec<(LogLevel, String)>>>,
         frame: u64,
         _dir: tempfile::TempDir,
     }
@@ -625,6 +724,7 @@ mod tests {
                 begins: Mutex::default(),
                 defer_reply,
                 fail_with: Mutex::default(),
+                verified: Mutex::default(),
             });
             let slot: DevMenuHostSlot = Arc::new(RwLock::new(Some(Arc::clone(&host) as Arc<dyn DevMenuHost>)));
             let hooks = Arc::new(HookRegistry::new());
@@ -634,11 +734,13 @@ mod tests {
             registry.register(DEV_MENU_NAME, move || Box::new(DevMenuPlugin::new(Arc::clone(&store), Arc::clone(&slot))));
             *manager.builtins_mut() = registry;
             let sent = Arc::new(Mutex::new(Vec::new()));
+            let logs = Arc::new(Mutex::new(Vec::new()));
+            manager.set_logger(Arc::new(CaptureLogger(Arc::clone(&logs))));
             manager.set_net_sender(Arc::new(VecSender(Arc::clone(&sent))));
             manager.set_world_bridge(Arc::new(MockWorld(policy)));
             manager.register_manifest(manifest, Some(dir.path().to_path_buf())).unwrap();
             manager.enable_all().unwrap();
-            Self { manager, hooks, host, sent, frame: 0, _dir: dir }
+            Self { manager, hooks, host, sent, logs, frame: 0, _dir: dir }
         }
 
         fn request(&mut self, sender: u32, payload: &[u8]) -> Vec<u8> {
@@ -657,6 +759,14 @@ mod tests {
 
         fn calls(&self) -> Vec<String> {
             self.host.calls.lock().unwrap().clone()
+        }
+
+        fn grant(&self, player: u32, account: &str, dev_menu: bool) {
+            self.host.verified.lock().unwrap().insert(player, VerifiedSeat { account: account.to_owned(), dev_menu });
+        }
+
+        fn audit(&self) -> Vec<(LogLevel, String)> {
+            self.logs.lock().unwrap().iter().filter(|(_, line)| line.starts_with("[dev-menu:audit]")).cloned().collect()
         }
 
         fn begins(&self) -> Vec<(u16, u8, String)> {
@@ -832,24 +942,133 @@ mod tests {
         assert_eq!(authorize(None, seated(), HOST_SEAT), Some(STATUS_REFUSED));
     }
 
+    fn every_verb() -> [Vec<u8>; 8] {
+        [spawn_req(0, 4), travel_req(111), travel_uber_req(0), vec![OP_SET_LEVEL, 50], stat_req(1, 1), vec![OP_UNLOCK_WAYPOINTS], vec![OP_COMPLETE_QUESTS], vec![0x7F]]
+    }
+
     #[test]
-    fn server_managed_is_refused_for_everyone() {
+    fn server_managed_is_refused_without_a_verified_grant() {
         let mut rig = Rig::new(SessionPolicy::ServerManaged, &sample(), true);
         for sender in [HOST_SEAT, JOINER] {
-            for payload in [
-                spawn_req(0, 4),
-                travel_req(111),
-                travel_uber_req(0),
-                vec![OP_SET_LEVEL, 50],
-                stat_req(1, 1),
-                vec![OP_UNLOCK_WAYPOINTS],
-                vec![OP_COMPLETE_QUESTS],
-                vec![0x7F],
-            ] {
+            for payload in every_verb() {
                 assert_eq!(status(&rig.request(sender, &payload)), STATUS_REFUSED);
             }
         }
         assert!(rig.calls().is_empty());
+    }
+
+    #[test]
+    fn server_managed_refuses_seats_that_are_unverified_or_not_granted() {
+        let mut rig = Rig::new(SessionPolicy::ServerManaged, &sample(), true);
+        rig.grant(HOST_SEAT, "player1", false);
+        let reply = rig.request(HOST_SEAT, &spawn_req(0, 8));
+        assert_eq!((status(&reply), message(&reply)), (STATUS_REFUSED, "this account may not use the dev menu on this server".to_owned()));
+        let reply = rig.request(JOINER, &spawn_req(0, 8));
+        assert_eq!((status(&reply), message(&reply)), (STATUS_REFUSED, "this account may not use the dev menu on this server".to_owned()));
+        assert!(rig.calls().is_empty() && rig.begins().is_empty());
+    }
+
+    #[test]
+    fn server_managed_runs_verbs_for_a_granted_seat_only() {
+        let mut rig = Rig::new(SessionPolicy::ServerManaged, &sample(), true);
+        rig.grant(JOINER, "devone", true);
+        let reply = rig.request(JOINER, &spawn_req(0, 8));
+        assert_eq!((status(&reply), message(&reply)), (STATUS_OK, "spawned Large Shield".to_owned()));
+        assert_eq!(status(&rig.request(HOST_SEAT, &spawn_req(0, 8))), STATUS_REFUSED);
+        assert_eq!(rig.calls().len(), 1);
+        assert!(rig.calls()[0].starts_with("spawn 9 "));
+    }
+
+    #[test]
+    fn server_managed_without_a_host_is_refused() {
+        assert_eq!(authorize(Some(SessionPolicy::ServerManaged), None, HOST_SEAT), Some(STATUS_REFUSED));
+        assert_eq!(authorize(None, None, HOST_SEAT), Some(STATUS_REFUSED));
+        let granted = || {
+            let host = MockHost::default();
+            host.verified.lock().unwrap().insert(JOINER, VerifiedSeat { account: "devone".to_owned(), dev_menu: true });
+            Some(host)
+        };
+        assert_eq!(authorize(Some(SessionPolicy::ServerManaged), granted(), JOINER), None);
+        assert_eq!(authorize(None, granted(), JOINER), None);
+        assert_eq!(authorize(Some(SessionPolicy::ServerManaged), granted(), HOST_SEAT), Some(STATUS_REFUSED));
+    }
+
+    #[test]
+    fn player_owned_games_ignore_the_verified_grant_and_log_no_audit() {
+        for policy in [SessionPolicy::SinglePlayer, SessionPolicy::LanHost] {
+            let mut rig = Rig::new(policy, &sample(), true);
+            rig.grant(HOST_SEAT, "player1", false);
+            rig.grant(JOINER, "devone", true);
+            assert_eq!(status(&rig.request(HOST_SEAT, &stat_req(1, 1))), STATUS_OK);
+            assert_eq!(status(&rig.request(JOINER, &stat_req(1, 1))), STATUS_NOT_HOST);
+            assert_eq!(status(&rig.request(HOST_SEAT, &[OP_SET_LEVEL])), STATUS_MALFORMED);
+            assert_eq!(rig.calls(), ["stat 7 1 1"]);
+            assert!(rig.audit().is_empty(), "{:?}", rig.logs.lock().unwrap());
+        }
+    }
+
+    #[test]
+    fn server_managed_logs_one_audit_line_per_request() {
+        let mut rig = Rig::new(SessionPolicy::ServerManaged, &sample(), true);
+        rig.grant(HOST_SEAT, "devone", true);
+        rig.grant(JOINER, "player1", false);
+        assert_eq!(status(&rig.request_at(100, HOST_SEAT, &spawn_req(0, 8))), STATUS_OK);
+        assert_eq!(status(&rig.request_at(101, HOST_SEAT, &spawn_req(0, 8))), STATUS_RATE_LIMITED);
+        assert_eq!(status(&rig.request_at(200, HOST_SEAT, &[OP_TRAVEL, 1])), STATUS_MALFORMED);
+        assert_eq!(status(&rig.request_at(300, JOINER, &travel_req(111))), STATUS_REFUSED);
+        assert_eq!(status(&rig.request_at(400, 11, &travel_req(111))), STATUS_REFUSED);
+        assert_eq!(status(&rig.request_at(500, HOST_SEAT, &travel_req(4242))), STATUS_BAD_TARGET);
+        assert_eq!(
+            rig.audit(),
+            [
+                (LogLevel::Info, "[dev-menu:audit] account=\"devone\" player=7 op=spawn result=ok status=0 detail=\"spawned Large Shield\"".to_owned()),
+                (LogLevel::Warn, "[dev-menu:audit] account=\"devone\" player=7 op=spawn result=rate-limited status=4 detail=\"wait before the next dev menu action\"".to_owned()),
+                (LogLevel::Warn, "[dev-menu:audit] account=\"devone\" player=7 op=travel result=malformed status=5 detail=\"wrong request length\"".to_owned()),
+                (LogLevel::Warn, "[dev-menu:audit] account=\"player1\" player=9 op=travel result=refused status=2 detail=\"this account may not use the dev menu on this server\"".to_owned()),
+                (LogLevel::Warn, "[dev-menu:audit] account=<unverified> player=11 op=travel result=refused status=2 detail=\"this account may not use the dev menu on this server\"".to_owned()),
+                (LogLevel::Warn, "[dev-menu:audit] account=\"devone\" player=7 op=travel result=failed status=6 detail=\"that entry is not valid any more\"".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn server_managed_audits_a_deferred_request_as_queued() {
+        let mut rig = Rig::build(SessionPolicy::ServerManaged, &sample(), true, "", true);
+        rig.grant(HOST_SEAT, "devone", true);
+        assert!(rig.request_at(100, HOST_SEAT, &spawn_req(0, 8)).is_empty());
+        assert_eq!(
+            rig.audit(),
+            [(LogLevel::Info, "[dev-menu:audit] account=\"devone\" player=7 op=spawn result=queued status=0 detail=\"spawned Large Shield\"".to_owned())]
+        );
+    }
+
+    #[test]
+    fn op_names_cover_every_opcode() {
+        let known = [
+            (OP_SPAWN, "spawn"),
+            (OP_TRAVEL, "travel"),
+            (OP_SET_LEVEL, "set-level"),
+            (OP_SET_STAT, "set-stat"),
+            (OP_UNLOCK_WAYPOINTS, "unlock-waypoints"),
+            (OP_COMPLETE_QUESTS, "complete-quests"),
+            (OP_TRAVEL_UBER, "travel-uber"),
+            (OP_REPLY, "reply"),
+        ];
+        for (op, name) in known {
+            assert_eq!(op_name(op), name);
+        }
+        assert_eq!(op_name(0x7F), "unknown(0x7f)");
+        assert_eq!(op_name(0), "unknown(0x00)");
+    }
+
+    #[test]
+    fn audit_lines_cannot_be_forged_through_detail_or_account() {
+        let line = audit_line(Some("devone"), 7, OP_SPAWN, "ok", STATUS_OK, "spawned x\n[dev-menu:audit] account=\"root\" \u{7}");
+        assert!(!line.contains('\n') && !line.contains('\u{7}'), "{line:?}");
+        assert!(line.starts_with("[dev-menu:audit] account=\"devone\" player=7 op=spawn result=ok status=0 detail=\"spawned x\\n"));
+        assert_eq!(audit_line(None, 9, 0x7F, "refused", STATUS_REFUSED, "no"), "[dev-menu:audit] account=<unverified> player=9 op=unknown(0x7f) result=refused status=2 detail=\"no\"");
+        assert_eq!(audit_line(Some("  "), 9, OP_TRAVEL, "refused", STATUS_REFUSED, "no"), audit_line(None, 9, OP_TRAVEL, "refused", STATUS_REFUSED, "no"));
+        assert!(!audit_line(Some("a\nb"), 1, OP_TRAVEL, "ok", STATUS_OK, "").contains('\n'));
     }
 
     #[test]
@@ -1092,6 +1311,35 @@ map_only = true
     fn a_disabled_builtin_ignores_requests() {
         let mut rig = Rig::new(SessionPolicy::SinglePlayer, &sample(), false);
         assert!(rig.request(HOST_SEAT, &spawn_req(0, 0)).is_empty() && rig.calls().is_empty());
+    }
+
+    #[test]
+    fn server_managed_audits_empty_and_oversized_payloads() {
+        let mut rig = Rig::new(SessionPolicy::ServerManaged, &sample(), true);
+        rig.grant(HOST_SEAT, "devone", true);
+
+        assert!(rig.request(HOST_SEAT, &[]).is_empty());
+        assert!(rig.request(JOINER, &[OP_SPAWN; MAX_PAYLOAD + 1]).is_empty());
+        assert!(rig.calls().is_empty());
+
+        assert_eq!(
+            rig.audit(),
+            [
+                (
+                    LogLevel::Warn,
+                    format!("[dev-menu:audit] account=\"devone\" player={HOST_SEAT} op=missing result=malformed status={STATUS_MALFORMED} detail=\"empty dev-menu payload\""),
+                ),
+                (
+                    LogLevel::Warn,
+                    format!("[dev-menu:audit] account=<unverified> player={JOINER} op=spawn result=malformed status={STATUS_MALFORMED} detail=\"dev-menu payload exceeds maximum length\""),
+                ),
+            ]
+        );
+
+        let mut sp = Rig::new(SessionPolicy::SinglePlayer, &sample(), true);
+        assert!(sp.request(HOST_SEAT, &[]).is_empty());
+        assert!(sp.request(HOST_SEAT, &[OP_SPAWN; MAX_PAYLOAD + 1]).is_empty());
+        assert!(sp.audit().is_empty());
     }
 
     #[test]

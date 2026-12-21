@@ -311,6 +311,8 @@ pub struct ClaimedSeat {
     pub ladder: bool,
     pub mod_manifest_sha256: [u8; 32],
     pub identity_ref: [u8; 16],
+    /// The signed ticket's developer-menu claim.
+    pub dev_menu: bool,
 }
 
 /// A seat whose take the hub acknowledged.
@@ -325,6 +327,8 @@ pub struct LeaseRef {
     pub character: String,
     pub account: String,
     pub negotiated_manifest: [u8; 32],
+    /// The signed ticket's developer-menu claim, carried from the claimed seat.
+    pub dev_menu: bool,
 }
 
 /// The multi-node ticket seam; every method may block briefly, but `abort_seat` only queues its compensation.

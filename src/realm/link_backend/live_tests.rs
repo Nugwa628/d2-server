@@ -248,6 +248,7 @@ fn the_node_dials_over_mtls_links_heartbeats_and_runs_a_seat_from_offer_to_a_com
         mod_manifest_sha256: MANIFEST,
         incarnation: [0x44; 16],
         identity_ref,
+        dev_menu: false,
     };
     let ticket = signer().sign(&body).unwrap().to_vec();
     conn.send(&ControlFrame::SeatOffer(SeatOffer {

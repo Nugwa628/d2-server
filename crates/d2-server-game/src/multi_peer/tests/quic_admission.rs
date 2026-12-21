@@ -745,6 +745,7 @@ impl TicketAdmissionGate for MockGate {
             ladder: ladder != 0,
             mod_manifest_sha256: if other_manifest != 0 { [0xEE; 32] } else { vanilla_digest() },
             identity_ref: d2_tickets::identity_ref_from_user_hash(&user_hash(identity)),
+            dev_menu: false,
         })
     }
 
@@ -786,6 +787,7 @@ impl TicketAdmissionGate for MockGate {
             character: claim.character.clone(),
             account: claim.account.clone(),
             negotiated_manifest: manifest_digest,
+            dev_menu: claim.dev_menu,
         })
     }
 
@@ -909,6 +911,7 @@ fn a_valid_ticket_runs_stage_a_the_proof_stage_b_and_the_take_in_order() {
             character: CHARACTER.to_owned(),
             account: "account".to_owned(),
             negotiated_manifest: vanilla_digest(),
+            dev_menu: false,
         }
     );
     // A seat the world never attaches is aborted when it drops.

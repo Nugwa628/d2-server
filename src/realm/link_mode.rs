@@ -959,6 +959,7 @@ impl TicketAdmissionGate for LinkTicketGate {
             ladder: meta.ladder,
             mod_manifest_sha256: grant.mod_manifest_sha256,
             identity_ref: grant.identity_ref,
+            dev_menu: grant.dev_menu,
         })
     }
 
@@ -1003,6 +1004,7 @@ impl TicketAdmissionGate for LinkTicketGate {
             character: claim.character.clone(),
             account: claim.account.clone(),
             negotiated_manifest: manifest_digest,
+            dev_menu: claim.dev_menu,
         })
     }
 
@@ -1442,6 +1444,7 @@ impl RealmApplication<'_> {
         // The hub-offered seat is the game's vouch: the unvouched-create expiry no longer applies.
         bank.initial_frame_window.finish();
         drop(bank);
+        let dev_menu = seat_dev_menu(Some(seat.dev_menu), &self.dev_menu_accounts, &seat.account);
         let attached = lease.take().map(TakenLease::into_attached).expect("checked above");
         let checksum = match &claim.application {
             Admission::Classic(_) => crate::character::RealmSaveImage::loaded_checksum(&record.char_image),
@@ -1456,7 +1459,7 @@ impl RealmApplication<'_> {
             live: false,
         };
         let verified_entitlements = Some(login.entitlements);
-        let claimed = match self.install_claim(index, connection, claim, verified_entitlements, now, account_slot, unit_id) {
+        let claimed = match self.install_claim(index, connection, claim, verified_entitlements, now, account_slot, unit_id, dev_menu) {
             Ok(claimed) => claimed,
             Err(error) => {
                 self.link_rollback_attach(index);
@@ -1809,6 +1812,10 @@ mod tests {
 
     /// The hub offers lease `lease` to `character` in `game_uid` and signs the ticket for `edition`.
     fn offer(f: &mut Fixture, lease: u64, character: &str, game_uid: u64, edition: u8) -> Vec<u8> {
+        offer_with_dev_menu(f, lease, character, game_uid, edition, false)
+    }
+
+    fn offer_with_dev_menu(f: &mut Fixture, lease: u64, character: &str, game_uid: u64, edition: u8, dev_menu: bool) -> Vec<u8> {
         let hub_now = unix_ms();
         let nonce = [lease as u8; 16];
         let identity_ref = identity_ref_from_user_hash(&USER_HASH);
@@ -1831,6 +1838,7 @@ mod tests {
             mod_manifest_sha256: MANIFEST,
             incarnation: [0x44; 16],
             identity_ref,
+            dev_menu,
         };
         let ticket = signer().sign(&body).unwrap().to_vec();
         f.conn.send(&ControlFrame::SeatOffer(SeatOffer {
@@ -1911,6 +1919,11 @@ mod tests {
     /// The whole admission of `lease`, then the attach the world performs at its barrier.
     fn attach(f: &mut Fixture, lease: u64, character: &str) -> ClaimedSeat {
         let ticket = offer(f, lease, character, GAME, 1);
+        attach_ticket(f, lease, character, ticket).0
+    }
+
+    /// Stage A to the attach of a signed `ticket`; returns the claim and the lease the take produced.
+    fn attach_ticket(f: &mut Fixture, lease: u64, character: &str, ticket: Vec<u8>) -> (ClaimedSeat, LeaseRef) {
         let claimed = claim(f, ticket);
         f.gate.stage_b_verify(&claimed, &admission(USER_HASH, 0, MANIFEST)).unwrap();
         let gate = LinkTicketGate::new(f.node.clone(), Arc::clone(&f.games));
@@ -1925,9 +1938,22 @@ mod tests {
             attempt_id,
             verdict: SeatTakeVerdict::Active,
         });
-        taking.join().unwrap().unwrap();
+        let taken = taking.join().unwrap().unwrap();
         f.node.attach_seat(GAME, lease, 1).unwrap();
-        claimed
+        (claimed, taken)
+    }
+
+    #[test]
+    fn the_signed_ticket_dev_menu_claim_rides_the_claim_and_the_take() {
+        let mut f = linked();
+        let granted = offer_with_dev_menu(&mut f, 1, "Hero", GAME, 1, true);
+        let (claimed, lease) = attach_ticket(&mut f, 1, "Hero", granted);
+        assert!(claimed.dev_menu);
+        assert!(lease.dev_menu);
+        let plain = offer_with_dev_menu(&mut f, 2, "Mate", GAME, 1, false);
+        let (claimed, lease) = attach_ticket(&mut f, 2, "Mate", plain);
+        assert!(!claimed.dev_menu);
+        assert!(!lease.dev_menu);
     }
 
     #[test]
@@ -2981,6 +3007,7 @@ mod tests {
             soj_threshold: None,
             periodic_save_frames: LINK_PERIODIC_SAVE_FRAMES,
             link_bundle: Some(PathBuf::from("hub.bundle")),
+            dev_menu_accounts: Vec::new(),
         }
     }
 }

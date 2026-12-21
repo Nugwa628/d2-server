@@ -474,6 +474,7 @@ impl<'scope, 'env> LivePool<'scope, 'env> {
             .unzip();
         let catalogue = control.catalogue.clone();
         let periodic_save_frames = control.periodic_save_frames;
+        let dev_menu_accounts = Arc::clone(&control.dev_menu_accounts);
         #[cfg(feature = "quic")]
         let link_game = link_uid.zip(control.link.as_ref()).map(|(game_uid, host)| {
             let shared = Arc::new(link_mode::LinkGameShared::default());
@@ -535,6 +536,7 @@ impl<'scope, 'env> LivePool<'scope, 'env> {
                         game_edition,
                         catalogue,
                         account_caps,
+                        dev_menu_accounts,
                         attached: [const { None }; MAX_REALM_SEATS],
                         next_unit_id: Arc::new(AtomicU32::new(1)),
                         lifecycle,
