@@ -1,6 +1,5 @@
 //! Two game slots on the realm host's single control and data loop.
 
-use std::ops::RangeInclusive;
 use d2_transport::PeerListener;
 
 use super::*;
@@ -29,7 +28,7 @@ struct PoolGame {
 struct Pool<'a> {
     games: [Option<PoolGame>; MAX_GAME_SLOTS],
     claims: &'a ClaimRegistry,
-    ids: RangeInclusive<u16>,
+    ids: GameIdPool,
     capacity: usize,
 }
 
@@ -65,7 +64,7 @@ pub(super) fn serve(
     tables: &Tables,
     capacity: usize,
     stop_at: StopAt,
-    ids: RangeInclusive<u16>,
+    ids: GameIdPool,
 ) -> io::Result<()> {
     let data_listener = listener.try_clone()?;
     let claims = ClaimRegistry::default();
@@ -201,7 +200,11 @@ impl Pool<'_> {
                         .backend
                         .put_reply(request.seqno, &request.reply(SERVER_FULL, 0));
                 };
-                let Some(id) = self.ids.next() else {
+                let games = &self.games;
+                let Some(id) = self
+                    .ids
+                    .allocate(|id| games.iter().flatten().any(|game| game.claim.game_id == id))
+                else {
                     return control
                         .backend
                         .put_reply(request.seqno, &request.reply(SERVER_FULL, 0));
@@ -271,7 +274,7 @@ impl Pool<'_> {
             }
         }
         self.update_heartbeat(control);
-        let finished = self.ids.is_empty() && control.heartbeat.live == 0;
+        let finished = self.ids.is_exhausted() && control.heartbeat.live == 0;
         if changed && !finished {
             control.publish()?;
         }
@@ -281,7 +284,15 @@ impl Pool<'_> {
     fn update_heartbeat(&self, control: &mut Control) {
         let live = self.games.iter().flatten().count();
         control.heartbeat.live = live as u32;
-        control.heartbeat.full = u8::from(live == MAX_GAME_SLOTS || self.ids.is_empty());
+        control.heartbeat.full = u8::from(
+            live == MAX_GAME_SLOTS
+                || !self.ids.has_available(|id| {
+                    self.games
+                        .iter()
+                        .flatten()
+                        .any(|game| game.claim.game_id == id)
+                }),
+        );
     }
 
     fn finish(&mut self, control: &mut Control) -> io::Result<()> {
@@ -913,5 +924,55 @@ mod tests {
         let mut replacement_progress = GameProgress::default();
         replacement_progress.select_claim(&replacement.claim);
         assert!(!replacement_progress.should_checkpoint(&replacement.claim, false, &timed_out));
+    }
+
+    #[test]
+    fn unlimited_pool_stays_alive_after_empty_expiry_and_recycles_ids() {
+        use crate::realm::tests::{
+            decode_game_reply, encode_create_request, pool_test_control, serial_admission_tables,
+        };
+
+        let tables = serial_admission_tables();
+        let claims = ClaimRegistry::default();
+        let (mut control, state) = pool_test_control(MAX_GAME_SLOTS as u32);
+        let (ids, _) = GameIdPool::new(65_533, GameCount::Unlimited).unwrap();
+        let mut pool = Pool {
+            games: Default::default(),
+            claims: &claims,
+            ids,
+            capacity: 2,
+        };
+
+        let create = |pool: &mut Pool<'_>, control: &mut Control, seq: u32, name: &str| {
+            let packet = encode_create_request(seq, name);
+            pool.handle(control, &packet, &tables).unwrap();
+            decode_game_reply(&state.lock().unwrap().replies.remove(&seq).unwrap())
+        };
+
+        assert_eq!(create(&mut pool, &mut control, 1, "Alpha"), (SUCCESS, 65_533));
+        assert_eq!((control.heartbeat.live, control.heartbeat.full), (1, 0));
+
+        pool.games[0].as_ref().unwrap().claim.window.mark_due();
+        assert!(!pool.maintain(&mut control).unwrap());
+        assert_eq!((control.heartbeat.live, control.heartbeat.full), (0, 0));
+
+        assert_eq!(create(&mut pool, &mut control, 2, "Beta"), (SUCCESS, 65_534));
+        assert_eq!(create(&mut pool, &mut control, 3, "Gamma"), (SUCCESS, 65_533));
+        assert_eq!((control.heartbeat.live, control.heartbeat.full), (2, 1));
+        assert_eq!(create(&mut pool, &mut control, 4, "Delta"), (SERVER_FULL, 0));
+
+        pool.games
+            .iter()
+            .flatten()
+            .find(|game| game.claim.game_id == 65_534)
+            .unwrap()
+            .claim
+            .window
+            .mark_due();
+        assert!(!pool.maintain(&mut control).unwrap());
+        assert_eq!((control.heartbeat.live, control.heartbeat.full), (1, 0));
+        assert_eq!(create(&mut pool, &mut control, 5, "Epsilon"), (SUCCESS, 65_534));
+
+        pool.finish(&mut control).unwrap();
     }
 }

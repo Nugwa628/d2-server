@@ -1,8 +1,10 @@
 use super::super::{
     DataKind, DataRoot, parse_control_config, parse_realm_config, parse_realm_options, parse_tcpip_config,
 };
+use d2_server::realm::GameCount;
 use std::ffi::OsString;
 use std::net::SocketAddr;
+use std::num::NonZeroU16;
 
 fn host_roots(options: &[&str]) -> [Result<DataRoot, String>; 2] {
     let args = || options.iter().copied().map(OsString::from);
@@ -199,7 +201,10 @@ fn private_realm_selects_native_data_and_keeps_live_options() {
     .unwrap();
     assert_eq!(config.data_root, DataRoot::native_d2r("base"));
     assert!(config.live_world && config.write_saves && config.exit_on_input_end);
-    assert_eq!((config.game_count.get(), config.game_slots, config.seats), (6, 4, 8));
+    assert_eq!(
+        (config.game_count, config.game_slots, config.seats),
+        (GameCount::Limited(NonZeroU16::new(6).unwrap()), 4, 8)
+    );
     assert_eq!(config.game_seed, Some(1234));
 }
 

@@ -567,6 +567,10 @@ impl LinkHost {
         }
     }
 
+    pub(super) fn has_open_local_id(&self, local_id: u16) -> bool {
+        self.backend.has_open_local_id(local_id)
+    }
+
     /// Announces a game the node created for a gateway-reserved `game_uid`.
     ///
     /// The digest is `[0; 32]` on purpose: `CreateGameRequest` carries only `password_present`, so the node never learns it.
@@ -1749,7 +1753,7 @@ impl RealmApplication<'_> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use d2_link::{
         SaveGroup, SeatRecord,
         control::{
@@ -2993,7 +2997,7 @@ mod tests {
             }),
             gsid: 7,
             game_id: 40_001,
-            game_count: NonZeroU16::MIN,
+            game_count: GameCount::Limited(NonZeroU16::MIN),
             labels: String::new(),
             exit_after: None,
             exit_on_input_end: false,
@@ -3008,6 +3012,107 @@ mod tests {
             periodic_save_frames: LINK_PERIODIC_SAVE_FRAMES,
             link_bundle: Some(PathBuf::from("hub.bundle")),
             dev_menu_accounts: Vec::new(),
+        }
+    }
+
+    pub(in crate::realm) struct DrainingLinkFixture {
+        inner: Fixture,
+    }
+
+    impl DrainingLinkFixture {
+        pub(in crate::realm) fn start(local_id: u16) -> (Self, LinkHost) {
+            let identity = Identity::generate_self_signed(&["node.test".to_owned()]).unwrap();
+            let hub = hub_for(&identity);
+            let node = start_node(&hub, &identity);
+            let (mut conn, hello) = HubConn::accept(&hub);
+            conn.welcome(&hello, 1);
+            assert!(matches!(conn.next_raw(), ControlFrame::GamesSnapshot { games } if games.is_empty()));
+            conn.ack_first_heartbeat();
+            wait_unfenced(&node);
+            let games = HostedGames::default();
+            games.lock().unwrap().insert(
+                GAME,
+                HostedGameMeta {
+                    local_game_id: local_id,
+                    edition: 1,
+                    hardcore: false,
+                    ladder: false,
+                    password_present: false,
+                },
+            );
+            node.open_game(open_message(GAME, local_id), [0; 32]).unwrap();
+            assert!(matches!(conn.next(), ControlFrame::GameOpen(g) if g.game_uid == GAME && g.local_id == local_id));
+            let gate = LinkTicketGate::new(node.clone(), Arc::clone(&games));
+            let mut inner = Fixture { _hub: hub, conn, node, identity, gate, games };
+
+            let ticket = offer(&mut inner, 1, "Hero", GAME, 1);
+            let claimed = claim(&mut inner, ticket);
+            inner
+                .gate
+                .stage_b_verify(&claimed, &admission(USER_HASH, 0, MANIFEST))
+                .unwrap();
+            let gate = LinkTicketGate::new(inner.node.clone(), Arc::clone(&inner.games));
+            let request = join("Hero", local_id);
+            let taking = std::thread::spawn(move || gate.take_seat(&claimed, &request, &login(), MANIFEST));
+            let ControlFrame::SeatTake { lease_id, lease_epoch, attempt_id, .. } = inner.conn.next() else {
+                panic!("no take")
+            };
+            inner.conn.send(&ControlFrame::SeatTakeAck {
+                lease_id,
+                lease_epoch,
+                attempt_id,
+                verdict: SeatTakeVerdict::Active,
+            });
+            taking.join().unwrap().unwrap();
+            inner.node.attach_seat(GAME, 1, 1).unwrap();
+
+            let mut barrier = LinkBarrier::new(inner.node.clone(), GAME, Arc::default());
+            barrier.seats[0] = Some(seat_state(1, &[1; 32]));
+            assert_eq!(
+                barrier.submit(SaveReason::Leave, vec![sealed(1, &[0xAA; 32], true)], Some(1), false),
+                Submit::Done
+            );
+
+            let mut host = LinkHost::new(inner.node.clone(), Arc::clone(&inner.games));
+            host.track(GAME, Arc::clone(&barrier.shared));
+            host.close_admissions(GAME);
+            (Self { inner }, host)
+        }
+
+        pub(in crate::realm) fn next_open_and_reply(&mut self) -> (GameOpen, u64, u32, u32) {
+            let open = match self.inner.conn.next() {
+                ControlFrame::GameOpen(open) => open,
+                other => panic!("expected GameOpen, got {other:?}"),
+            };
+            let (request_id, result, gameid) = self.next_reply();
+            (open, request_id, result, gameid)
+        }
+
+        pub(in crate::realm) fn next_reply(&mut self) -> (u64, u32, u32) {
+            let reply = match self.inner.conn.next() {
+                ControlFrame::Reply(reply) => reply,
+                other => panic!("expected Reply, got {other:?}"),
+            };
+            assert_eq!(reply.kind, d2_link::control::REQUEST_KIND_CREATE_GAME);
+            let packet = decode_gs_control(&reply.payload, false, Dialect::Realmd).unwrap();
+            let GsControl::GameReply { result, gameid } = packet.body else {
+                panic!("expected GameReply, got {:?}", packet.body)
+            };
+            (reply.request_id, result, gameid)
+        }
+
+        pub(in crate::realm) fn finish_drain(&mut self, host: &mut LinkHost) {
+            let group = next_group(&mut self.inner);
+            self.inner.conn.send(&ControlFrame::SaveReceipt(SaveReceipt {
+                group_id: group.group_id,
+                outcome: SaveOutcome::Committed,
+                reject_reason: SaveRejectReason::None,
+                revisions: Vec::new(),
+            }));
+            wait_for_signal(&self.inner.node, host, |signal| {
+                matches!(signal, LinkSignal::GameClosed { game_uid: GAME })
+            });
+            assert!(matches!(self.inner.conn.next(), ControlFrame::GameClosed { game_uid: GAME }));
         }
     }
 }

@@ -188,6 +188,12 @@ impl Games {
         self.by_uid.len()
     }
 
+    pub(crate) fn has_open_local_id(&self, local_id: u16) -> bool {
+        self.by_uid
+            .values()
+            .any(|game| game.open.local_id == local_id)
+    }
+
     pub(crate) fn queued_bytes(&self) -> usize {
         self.queued_bytes
     }
@@ -257,6 +263,10 @@ impl<C: FenceClock> LinkCore<C> {
             .get(&game_uid)
             .map(|game| game.queue.iter().map(|c| c.group.group_id).collect())
             .unwrap_or_default()
+    }
+
+    pub(crate) fn has_open_local_id(&self, local_id: u16) -> bool {
+        self.games.has_open_local_id(local_id)
     }
 
     pub(crate) fn open_game(

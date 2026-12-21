@@ -9,7 +9,6 @@
 
 use std::{
     collections::BTreeMap,
-    ops::RangeInclusive,
     sync::mpsc::{Sender, channel},
     thread::{Scope, ScopedJoinHandle},
 };
@@ -56,7 +55,7 @@ struct LivePool<'scope, 'env> {
     games: Vec<Option<LiveGame<'scope>>>,
     routes: &'env LogonRoutes,
     account_caps: Arc<crate::realm_proof::AccountCaps>,
-    ids: RangeInclusive<u16>,
+    ids: GameIdPool,
     capacity: usize,
     compression: Compression,
     data_root: crate::data_source::DataRoot,
@@ -88,7 +87,7 @@ pub(super) fn serve(
     capacity: usize,
     slots: usize,
     stop_at: StopAt,
-    ids: RangeInclusive<u16>,
+    ids: GameIdPool,
     soj_threshold: Option<NonZeroU32>,
 ) -> io::Result<()> {
     let (data_root, runtime_profile, forced_seed) = control
@@ -281,7 +280,7 @@ impl<'scope, 'env> LivePool<'scope, 'env> {
             host.refuse_create(request_id, link_mode::CreateRefusal::NameTaken);
             return Ok(());
         }
-        let Some(game_id) = self.ids.next() else {
+        let Some(game_id) = self.allocate_game_id(control) else {
             host.refuse_create(request_id, link_mode::CreateRefusal::ServerFull);
             return Ok(());
         };
@@ -410,7 +409,7 @@ impl<'scope, 'env> LivePool<'scope, 'env> {
                         .backend
                         .put_reply(request.seqno, &request.reply(SERVER_FULL, 0));
                 };
-                let Some(game_id) = self.ids.next() else {
+                let Some(game_id) = self.allocate_game_id(control) else {
                     return control
                         .backend
                         .put_reply(request.seqno, &request.reply(SERVER_FULL, 0));
@@ -697,18 +696,28 @@ impl<'scope, 'env> LivePool<'scope, 'env> {
                 control.publish_membership(game.shared.game_id, event)?;
             }
         }
+        let was_full = control.heartbeat.full;
         self.update_heartbeat(control);
-        let finished = self.ids.is_empty() && control.heartbeat.live == 0;
-        if changed && !finished {
+        let finished = self.ids.is_exhausted() && control.heartbeat.live == 0;
+        if (changed || control.heartbeat.full != was_full) && !finished {
             control.publish()?;
         }
         Ok(finished)
     }
 
+    fn allocate_game_id(&mut self, control: &Control) -> Option<u16> {
+        let games = &self.games;
+        self.ids
+            .allocate(|id| is_game_id_active(games, control, id))
+    }
+
     fn update_heartbeat(&self, control: &mut Control) {
         let live = self.games.iter().flatten().count();
+        let has_available = self
+            .ids
+            .has_available(|id| is_game_id_active(&self.games, control, id));
         control.heartbeat.live = live as u32;
-        control.heartbeat.full = u8::from(live == self.games.len() || self.ids.is_empty());
+        control.heartbeat.full = u8::from(live == self.games.len() || !has_available);
     }
 
     /// Stop every game, then close each after its frame thread drained: the saves commit one
@@ -727,6 +736,28 @@ impl<'scope, 'env> LivePool<'scope, 'env> {
             result = result.and(close_game(control, self.routes, game));
         }
         result.and(control.end_exit())
+    }
+}
+
+fn is_game_id_active(games: &[Option<LiveGame<'_>>], control: &Control, game_id: u16) -> bool {
+    if games
+        .iter()
+        .flatten()
+        .any(|game| game.shared.game_id == game_id)
+    {
+        return true;
+    }
+    #[cfg(feature = "quic")]
+    {
+        control
+            .link
+            .as_ref()
+            .is_some_and(|link| link.has_open_local_id(game_id))
+    }
+    #[cfg(not(feature = "quic"))]
+    {
+        let _ = control;
+        false
     }
 }
 
@@ -765,4 +796,271 @@ fn close_game(control: &mut Control, routes: &LogonRoutes, game: LiveGame<'_>) -
     }
     let close = hosted.close(control);
     unrouted.and(data_result).and(membership).and(close)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::realm::tests::{
+        decode_game_reply, encode_create_request, pool_test_control, serial_admission_tables,
+    };
+
+    fn create_and_reply(
+        pool: &mut LivePool<'_, '_>,
+        control: &mut Control,
+        state: &Arc<Mutex<crate::realm::tests::PoolTestBackendState>>,
+        tables: &Tables,
+        seqno: u32,
+        name: &str,
+    ) -> (u32, u32) {
+        let packet = encode_create_request(seqno, name);
+        pool.handle(control, &packet, tables).unwrap();
+        let reply = state.lock().unwrap().replies.remove(&seqno).unwrap();
+        decode_game_reply(&reply)
+    }
+
+    fn expire_game_by_id(pool: &LivePool<'_, '_>, game_id: u16) {
+        let game = pool
+            .games
+            .iter()
+            .flatten()
+            .find(|game| game.shared.game_id == game_id)
+            .expect("live game");
+        game.shared.window.mark_due();
+    }
+
+    #[test]
+    fn unlimited_live_pool_stays_alive_after_empty_expiry_and_recycles_ids() {
+        let tables = serial_admission_tables();
+        let routes = LogonRoutes::default();
+        let (mut control, state) = pool_test_control(2);
+        let (ids, _) = GameIdPool::new(65_533, GameCount::Unlimited).unwrap();
+        thread::scope(|scope| {
+            let mut pool = LivePool {
+                scope,
+                tables: &tables,
+                games: (0..2).map(|_| None).collect(),
+                routes: &routes,
+                account_caps: Arc::default(),
+                ids,
+                capacity: 2,
+                compression: Compression::Raw,
+                data_root: crate::data_source::DataRoot::legacy("unused fixture directory"),
+                runtime_profile: RuntimeProfile::legacy_114d(),
+                forced_seed: 1,
+                soj: None,
+                spare: None,
+            };
+
+            assert_eq!(create_and_reply(&mut pool, &mut control, &state, &tables, 1, "First"), (SUCCESS, 65_533));
+            assert_eq!((control.heartbeat.live, control.heartbeat.full), (1, 0));
+
+            expire_game_by_id(&pool, 65_533);
+            assert!(!pool.maintain(&mut control).unwrap(), "unlimited pool must stay alive when empty");
+            assert_eq!((control.heartbeat.live, control.heartbeat.full), (0, 0));
+            assert!(!routes.lock().unwrap().contains_key(&65_533));
+
+            assert_eq!(create_and_reply(&mut pool, &mut control, &state, &tables, 2, "Second"), (SUCCESS, 65_534));
+            assert_eq!((control.heartbeat.live, control.heartbeat.full), (1, 0));
+
+            assert_eq!(create_and_reply(&mut pool, &mut control, &state, &tables, 3, "Third"), (SUCCESS, 65_533));
+            assert_eq!((control.heartbeat.live, control.heartbeat.full), (2, 1));
+
+            assert_eq!(create_and_reply(&mut pool, &mut control, &state, &tables, 4, "Overflow"), (SERVER_FULL, 0));
+
+            expire_game_by_id(&pool, 65_534);
+            assert!(!pool.maintain(&mut control).unwrap());
+            assert_eq!((control.heartbeat.live, control.heartbeat.full), (1, 0));
+
+            assert_eq!(create_and_reply(&mut pool, &mut control, &state, &tables, 5, "Fifth"), (SUCCESS, 65_534));
+            assert_eq!((control.heartbeat.live, control.heartbeat.full), (2, 1));
+
+            expire_game_by_id(&pool, 65_533);
+            expire_game_by_id(&pool, 65_534);
+            assert!(!pool.maintain(&mut control).unwrap());
+            assert_eq!((control.heartbeat.live, control.heartbeat.full), (0, 0));
+
+            pool.finish(&mut control).unwrap();
+        });
+    }
+
+    #[test]
+    fn unlimited_single_id_range_marks_full_while_active_and_limited_exits_when_exhausted() {
+        let tables = serial_admission_tables();
+        let routes = LogonRoutes::default();
+        let (mut control, state) = pool_test_control(2);
+        let (ids, _) = GameIdPool::new(65_534, GameCount::Unlimited).unwrap();
+        thread::scope(|scope| {
+            let mut pool = LivePool {
+                scope,
+                tables: &tables,
+                games: (0..2).map(|_| None).collect(),
+                routes: &routes,
+                account_caps: Arc::default(),
+                ids,
+                capacity: 2,
+                compression: Compression::Raw,
+                data_root: crate::data_source::DataRoot::legacy("unused fixture directory"),
+                runtime_profile: RuntimeProfile::legacy_114d(),
+                forced_seed: 1,
+                soj: None,
+                spare: None,
+            };
+
+            assert_eq!(create_and_reply(&mut pool, &mut control, &state, &tables, 1, "OnlyId"), (SUCCESS, 65_534));
+            assert_eq!((control.heartbeat.live, control.heartbeat.full), (1, 1));
+            assert_eq!(create_and_reply(&mut pool, &mut control, &state, &tables, 2, "Blocked"), (SERVER_FULL, 0));
+
+            expire_game_by_id(&pool, 65_534);
+            assert!(!pool.maintain(&mut control).unwrap());
+            assert_eq!((control.heartbeat.live, control.heartbeat.full), (0, 0));
+
+            assert_eq!(create_and_reply(&mut pool, &mut control, &state, &tables, 3, "Reused"), (SUCCESS, 65_534));
+            assert_eq!((control.heartbeat.live, control.heartbeat.full), (1, 1));
+
+            pool.finish(&mut control).unwrap();
+        });
+
+        let routes = LogonRoutes::default();
+        let (mut control, state) = pool_test_control(2);
+        let (ids, _) = GameIdPool::new(40_001, GameCount::Limited(NonZeroU16::MIN)).unwrap();
+        thread::scope(|scope| {
+            let mut pool = LivePool {
+                scope,
+                tables: &tables,
+                games: (0..2).map(|_| None).collect(),
+                routes: &routes,
+                account_caps: Arc::default(),
+                ids,
+                capacity: 2,
+                compression: Compression::Raw,
+                data_root: crate::data_source::DataRoot::legacy("unused fixture directory"),
+                runtime_profile: RuntimeProfile::legacy_114d(),
+                forced_seed: 1,
+                soj: None,
+                spare: None,
+            };
+
+            assert_eq!(create_and_reply(&mut pool, &mut control, &state, &tables, 1, "Single"), (SUCCESS, 40_001));
+            assert_eq!((control.heartbeat.live, control.heartbeat.full), (1, 1));
+
+            expire_game_by_id(&pool, 40_001);
+            assert!(pool.maintain(&mut control).unwrap(), "limited pool exits once exhausted and empty");
+            assert_eq!((control.heartbeat.live, control.heartbeat.full), (0, 1));
+
+            pool.finish(&mut control).unwrap();
+        });
+    }
+
+    #[cfg(feature = "quic")]
+    #[test]
+    fn draining_link_game_id_is_skipped_and_marks_full_until_closed() {
+        use d2_bnet::mcp_client::char_flags;
+        use d2_link::control::CreateGameRequest;
+
+        let make_request = |game_uid: u64, name: &str| CreateGameRequest {
+            game_uid,
+            name: name.into(),
+            difficulty: 0,
+            game_flags: u32::from(char_flags::EXPANSION) | 2u32 << 16,
+            creator_level: 1,
+            level_difference: 99,
+            max_players: 8,
+            password_present: false,
+        };
+
+        let tables = serial_admission_tables();
+        let routes = LogonRoutes::default();
+        let (mut control, _) = pool_test_control(2);
+        let (mut fixture, host) = link_mode::tests::DrainingLinkFixture::start(65_533);
+        assert!(host.has_open_local_id(65_533));
+        control.link = Some(host);
+        let (ids, _) = GameIdPool::new(65_533, GameCount::Unlimited).unwrap();
+        thread::scope(|scope| {
+            let mut pool = LivePool {
+                scope,
+                tables: &tables,
+                games: (0..2).map(|_| None).collect(),
+                routes: &routes,
+                account_caps: Arc::default(),
+                ids,
+                capacity: 2,
+                compression: Compression::Raw,
+                data_root: crate::data_source::DataRoot::legacy("unused fixture directory"),
+                runtime_profile: RuntimeProfile::legacy_114d(),
+                forced_seed: 1,
+                soj: None,
+                spare: None,
+            };
+
+            pool.create_link_game(&mut control, 11, Ok(make_request(101, "Second")))
+                .unwrap();
+            let (open, req_id, result, gameid) = fixture.next_open_and_reply();
+            assert_eq!((open.game_uid, open.local_id), (101, 65_534));
+            assert_eq!((req_id, result, gameid), (11, SUCCESS, 65_534));
+            assert_eq!((control.heartbeat.live, control.heartbeat.full), (1, 1));
+
+            pool.create_link_game(&mut control, 12, Ok(make_request(102, "Blocked")))
+                .unwrap();
+            assert_eq!(fixture.next_reply(), (12, SERVER_FULL, 0));
+
+            fixture.finish_drain(control.link.as_mut().unwrap());
+            assert!(!control.link.as_ref().unwrap().has_open_local_id(65_533));
+            assert!(!pool.maintain(&mut control).unwrap());
+            assert_eq!((control.heartbeat.live, control.heartbeat.full), (1, 0));
+
+            pool.create_link_game(&mut control, 13, Ok(make_request(103, "Recycled")))
+                .unwrap();
+            let (open, req_id, result, gameid) = fixture.next_open_and_reply();
+            assert_eq!((open.game_uid, open.local_id), (103, 65_533));
+            assert_eq!((req_id, result, gameid), (13, SUCCESS, 65_533));
+            assert_eq!((control.heartbeat.live, control.heartbeat.full), (2, 1));
+
+            pool.finish(&mut control).unwrap();
+        });
+
+        let routes = LogonRoutes::default();
+        let (mut control, _) = pool_test_control(2);
+        let (mut fixture, host) = link_mode::tests::DrainingLinkFixture::start(65_534);
+        assert!(host.has_open_local_id(65_534));
+        control.link = Some(host);
+        let (ids, _) = GameIdPool::new(65_534, GameCount::Unlimited).unwrap();
+        thread::scope(|scope| {
+            let mut pool = LivePool {
+                scope,
+                tables: &tables,
+                games: (0..2).map(|_| None).collect(),
+                routes: &routes,
+                account_caps: Arc::default(),
+                ids,
+                capacity: 2,
+                compression: Compression::Raw,
+                data_root: crate::data_source::DataRoot::legacy("unused fixture directory"),
+                runtime_profile: RuntimeProfile::legacy_114d(),
+                forced_seed: 1,
+                soj: None,
+                spare: None,
+            };
+
+            assert!(!pool.maintain(&mut control).unwrap());
+            assert_eq!((control.heartbeat.live, control.heartbeat.full), (0, 1));
+
+            pool.create_link_game(&mut control, 21, Ok(make_request(201, "Blocked")))
+                .unwrap();
+            assert_eq!(fixture.next_reply(), (21, SERVER_FULL, 0));
+
+            fixture.finish_drain(control.link.as_mut().unwrap());
+            assert!(!pool.maintain(&mut control).unwrap());
+            assert_eq!((control.heartbeat.live, control.heartbeat.full), (0, 0));
+
+            pool.create_link_game(&mut control, 22, Ok(make_request(202, "Reused")))
+                .unwrap();
+            let (open, req_id, result, gameid) = fixture.next_open_and_reply();
+            assert_eq!((open.game_uid, open.local_id), (202, 65_534));
+            assert_eq!((req_id, result, gameid), (22, SUCCESS, 65_534));
+            assert_eq!((control.heartbeat.live, control.heartbeat.full), (1, 1));
+
+            pool.finish(&mut control).unwrap();
+        });
+    }
 }

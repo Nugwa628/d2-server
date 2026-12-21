@@ -183,6 +183,10 @@ impl LinkBackend {
         self.shared().lock().game_view(game_uid)
     }
 
+    pub(crate) fn has_open_local_id(&self, local_id: u16) -> bool {
+        self.shared().lock().has_open_local_id(local_id)
+    }
+
     /// Waits until every queued save group resolved; false when `timeout` passed first.
     pub(crate) fn wait_saves_drained(&self, timeout: Duration) -> bool {
         self.shared()

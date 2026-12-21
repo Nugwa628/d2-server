@@ -1,9 +1,12 @@
 use std::{
     collections::BTreeMap,
+    fmt,
     io,
     net::{IpAddr, SocketAddr, SocketAddrV4, TcpListener},
     num::{NonZeroU16, NonZeroU32, NonZeroUsize},
+    ops::RangeInclusive,
     path::PathBuf,
+    str::FromStr,
     sync::{
         Arc, Mutex, MutexGuard, TryLockError,
         atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering},
@@ -63,6 +66,7 @@ use wire::{DecodedRequest, Join, Request, RequestKind};
 pub const MAX_GAME_SLOTS: usize = 2;
 pub use live_pool::MAX_LIVE_GAME_SLOTS;
 
+const MAX_GAME_ID: u16 = u16::MAX - 1;
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(2);
 const VOUCH_LIFETIME: Duration = Duration::from_secs(60);
 const INITIAL_EMPTY_CREATE_MILLIS: u32 = 300_000;
@@ -85,6 +89,122 @@ pub(crate) const SEAT_IDENTITIES: [PeerIdentity; MAX_REALM_SEATS] = [
 // death save, final save, and retirement.
 const LIFECYCLE_EVENTS_PER_SEAT: usize = 6;
 
+/// Lifetime game creation limit for a realm host.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GameCount {
+    Limited(NonZeroU16),
+    Unlimited,
+}
+
+impl GameCount {
+    pub const fn limited(count: NonZeroU16) -> Self {
+        Self::Limited(count)
+    }
+}
+
+impl fmt::Display for GameCount {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Limited(count) => write!(f, "{count}"),
+            Self::Unlimited => f.write_str("unlimited"),
+        }
+    }
+}
+
+impl FromStr for GameCount {
+    type Err = io::Error;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        if value.eq_ignore_ascii_case("unlimited") {
+            return Ok(Self::Unlimited);
+        }
+        match value.parse::<u16>() {
+            Ok(0) => Ok(Self::Unlimited),
+            Ok(count @ 1..=MAX_GAME_ID) => Ok(Self::Limited(
+                NonZeroU16::new(count).expect("nonzero u16"),
+            )),
+            _ => Err(invalid_input(
+                "--game-count requires 1..=65534, 0, or unlimited",
+            )),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum GameIdPool {
+    Limited(RangeInclusive<u16>),
+    Unlimited { start: u16, next: u16 },
+}
+
+impl GameIdPool {
+    pub(crate) fn new(first: u16, count: GameCount) -> io::Result<(Self, RangeInclusive<u16>)> {
+        if matches!(first, 0 | u16::MAX) {
+            return Err(invalid_input("realm game ID range must stay in 1..=65534"));
+        }
+        match count {
+            GameCount::Limited(count) => {
+                let last = last_game_id(first, count)?;
+                Ok((Self::Limited(first..=last), first..=last))
+            }
+            GameCount::Unlimited => Ok((
+                Self::Unlimited {
+                    start: first,
+                    next: first,
+                },
+                first..=MAX_GAME_ID,
+            )),
+        }
+    }
+
+    pub(crate) fn allocate(&mut self, is_active: impl Fn(u16) -> bool) -> Option<u16> {
+        match self {
+            Self::Limited(range) => range.next(),
+            Self::Unlimited { start, next } => {
+                let (allocated, following) = find_available_game_id(*start, *next, is_active)?;
+                *next = following;
+                Some(allocated)
+            }
+        }
+    }
+
+    pub(crate) fn has_available(&self, is_active: impl Fn(u16) -> bool) -> bool {
+        match self {
+            Self::Limited(range) => !range.is_empty(),
+            Self::Unlimited { start, next } => {
+                find_available_game_id(*start, *next, is_active).is_some()
+            }
+        }
+    }
+
+    pub(crate) fn is_exhausted(&self) -> bool {
+        match self {
+            Self::Limited(range) => range.is_empty(),
+            Self::Unlimited { .. } => false,
+        }
+    }
+}
+
+fn find_available_game_id(
+    start: u16,
+    next: u16,
+    is_active: impl Fn(u16) -> bool,
+) -> Option<(u16, u16)> {
+    let mut candidate = next;
+    let total = usize::from(MAX_GAME_ID - start) + 1;
+    for _ in 0..total {
+        let following = if candidate == MAX_GAME_ID {
+            start
+        } else {
+            candidate + 1
+        };
+        if !is_active(candidate) {
+            return Some((candidate, following));
+        }
+        candidate = following;
+    }
+    None
+}
+
 pub struct Config {
     /// `--data-dir` and `--data`: the installed data every world of this host loads.
     pub data_root: DataRoot,
@@ -95,7 +215,7 @@ pub struct Config {
     pub transport: Transport,
     pub gsid: u32,
     pub game_id: u16,
-    pub game_count: NonZeroU16,
+    pub game_count: GameCount,
     pub labels: String,
     pub exit_after: Option<Duration>,
     /// Stop orderly once standard input reaches its end (the supervisor closed it).
@@ -898,8 +1018,8 @@ pub fn serve_with_options(
             "realm mode needs a nonzero GSID and game ID in 1..=65534",
         ));
     }
-    let last_id = last_game_id(config.game_id, config.game_count)?;
-    let catalogue = Catalogue::new(config.public_d2gs_games, config.game_id..=last_id)?;
+    let (mut id_pool, id_range) = GameIdPool::new(config.game_id, config.game_count)?;
+    let catalogue = Catalogue::new(config.public_d2gs_games, id_range)?;
     if !(1..=MAX_REALM_SEATS).contains(&config.seats) {
         return Err(invalid_input("realm mode needs one to eight seats"));
     }
@@ -1033,7 +1153,7 @@ pub fn serve_with_options(
             config.seats,
             config.game_slots,
             stop_at,
-            config.game_id..=last_id,
+            id_pool,
             config.soj_threshold,
         );
         // The hub link shares the game endpoint: it drains its final saves and says goodbye before the endpoint closes.
@@ -1056,7 +1176,7 @@ pub fn serve_with_options(
             &tables,
             config.seats,
             stop_at,
-            config.game_id..=last_id,
+            id_pool,
         )
         .map(|()| None);
     }
@@ -1064,9 +1184,9 @@ pub fn serve_with_options(
     let listener = listener
         .as_tcp()
         .ok_or_else(|| invalid_input("the QUIC realm host needs the live world"))?;
-    for game_id in config.game_id..=last_id {
+    let mut first_game = true;
+    while let Some(game_id) = id_pool.allocate(|_| false) {
         let mut game = HostedGame::new(game_id, 0);
-        let first_game = game_id == config.game_id;
         if !first_game {
             if stop_at.due(Instant::now()) {
                 return control.finish(&mut game).map(|()| None);
@@ -1075,7 +1195,7 @@ pub fn serve_with_options(
             control.heartbeat.live = 0;
             control.heartbeat.full = 0;
         }
-        if !serve_game(
+        let continue_serving = serve_game(
             listener,
             config.compression,
             &mut control,
@@ -1084,8 +1204,10 @@ pub fn serve_with_options(
             config.seats,
             stop_at,
             first_game,
-            game_id < last_id,
-        )? {
+            !id_pool.is_exhausted(),
+        )?;
+        first_game = false;
+        if !continue_serving {
             break;
         }
     }
@@ -1301,7 +1423,7 @@ fn legacy_heartbeat_addr(candidates: &[SocketAddr], bound_port: u16) -> SocketAd
 fn last_game_id(first: u16, count: NonZeroU16) -> io::Result<u16> {
     first
         .checked_add(count.get() - 1)
-        .filter(|last| *last < u16::MAX)
+        .filter(|last| *last <= MAX_GAME_ID)
         .ok_or_else(|| invalid_input("realm game ID range must stay in 1..=65534"))
 }
 
@@ -3637,6 +3759,271 @@ mod tests {
         }
     }
 
+    #[test]
+    fn game_count_parses_limited_and_unlimited_values() {
+        assert_eq!("0".parse::<GameCount>().unwrap(), GameCount::Unlimited);
+        assert_eq!("unlimited".parse::<GameCount>().unwrap(), GameCount::Unlimited);
+        assert_eq!("UNLIMITED".parse::<GameCount>().unwrap(), GameCount::Unlimited);
+        assert_eq!(GameCount::Unlimited.to_string(), "unlimited");
+
+        let one = NonZeroU16::MIN;
+        let max_valid = NonZeroU16::new(MAX_GAME_ID).unwrap();
+        assert_eq!("1".parse::<GameCount>().unwrap(), GameCount::limited(one));
+        assert_eq!("65534".parse::<GameCount>().unwrap(), GameCount::limited(max_valid));
+        assert_eq!(GameCount::limited(max_valid).to_string(), "65534");
+
+        for invalid in ["", "-1", "65535", "65536", "many"] {
+            assert_eq!(
+                invalid.parse::<GameCount>().unwrap_err().kind(),
+                io::ErrorKind::InvalidInput,
+                "{invalid:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn game_id_pool_limited_allocates_sequentially_and_exhausts() {
+        let two = NonZeroU16::new(2).unwrap();
+        let (mut pool, range) = GameIdPool::new(40_001, GameCount::Limited(two)).unwrap();
+        assert_eq!(range, 40_001..=40_002);
+        assert!(!pool.is_exhausted());
+        assert!(pool.has_available(|_| false));
+        assert_eq!(pool.allocate(|_| false), Some(40_001));
+        assert!(!pool.is_exhausted());
+        assert_eq!(pool.allocate(|_| false), Some(40_002));
+        assert!(pool.is_exhausted());
+        assert!(!pool.has_available(|_| false));
+        assert_eq!(pool.allocate(|_| false), None);
+
+        for (start, count) in [
+            (0, GameCount::Unlimited),
+            (u16::MAX, GameCount::Unlimited),
+            (65_534, GameCount::Limited(two)),
+        ] {
+            assert_eq!(
+                GameIdPool::new(start, count).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput
+            );
+        }
+    }
+
+    #[test]
+    fn game_id_pool_unlimited_wraps_skips_active_and_never_exhausts() {
+        let (mut pool, range) = GameIdPool::new(65_533, GameCount::Unlimited).unwrap();
+        assert_eq!(range, 65_533..=65_534);
+        assert!(!pool.is_exhausted());
+
+        assert_eq!(pool.allocate(|_| false), Some(65_533));
+        assert_eq!(pool.allocate(|id| id == 65_533), Some(65_534));
+        assert!(!pool.is_exhausted());
+        assert!(!pool.has_available(|id| matches!(id, 65_533 | 65_534)));
+        assert_eq!(pool.allocate(|id| matches!(id, 65_533 | 65_534)), None);
+
+        assert!(pool.has_available(|id| id == 65_533));
+        assert_eq!(pool.allocate(|id| id == 65_533), Some(65_534));
+        assert_eq!(pool.allocate(|id| id == 65_534), Some(65_533));
+        assert_eq!(pool.allocate(|_| false), Some(65_534));
+        assert_eq!(pool.allocate(|_| false), Some(65_533));
+        assert!(!pool.is_exhausted());
+
+        let (mut single, single_range) = GameIdPool::new(65_534, GameCount::Unlimited).unwrap();
+        assert_eq!(single_range, 65_534..=65_534);
+        assert!(!single.is_exhausted());
+        assert!(single.has_available(|_| false));
+        assert_eq!(single.allocate(|_| false), Some(65_534));
+        assert!(!single.is_exhausted());
+        assert!(!single.has_available(|id| id == 65_534));
+        assert_eq!(single.allocate(|id| id == 65_534), None);
+        assert!(single.has_available(|_| false));
+        assert_eq!(single.allocate(|_| false), Some(65_534));
+    }
+
+    #[test]
+    fn public_catalogue_accepts_unlimited_range_through_65534() {
+        let (_, range) = GameIdPool::new(40_001, GameCount::Unlimited).unwrap();
+        let valid = BTreeMap::from([
+            (40_001, String::from("Alpha")),
+            (65_534, String::from("Omega")),
+        ]);
+        assert!(Catalogue::new(valid, range.clone()).unwrap().is_some());
+        for bad_id in [40_000, u16::MAX] {
+            let invalid = BTreeMap::from([(bad_id, String::from("Out"))]);
+            assert_eq!(
+                Catalogue::new(invalid, range.clone()).err().unwrap().kind(),
+                io::ErrorKind::InvalidInput
+            );
+        }
+    }
+
+    #[derive(Default)]
+    pub(super) struct PoolTestBackendState {
+        pub(super) replies: BTreeMap<u32, Vec<u8>>,
+        pub(super) events: Vec<Vec<u8>>,
+        pub(super) heartbeats: Vec<Vec<u8>>,
+    }
+
+    struct PoolTestBackend(Arc<Mutex<PoolTestBackendState>>);
+
+    impl RealmBackend for PoolTestBackend {
+        fn publish_heartbeat(
+            &mut self,
+            _gsid: u32,
+            heartbeat: &[u8],
+            _endpoint: Option<&[u8]>,
+        ) -> io::Result<()> {
+            self.0.lock().unwrap().heartbeats.push(heartbeat.to_vec());
+            Ok(())
+        }
+
+        fn pop_request(&mut self, _gsid: u32) -> io::Result<Option<Vec<u8>>> {
+            Ok(None)
+        }
+
+        fn put_reply(&mut self, seq: u32, packet: &[u8]) -> io::Result<()> {
+            self.0.lock().unwrap().replies.insert(seq, packet.to_vec());
+            Ok(())
+        }
+
+        fn push_events(&mut self, packets: &[&[u8]]) -> io::Result<()> {
+            self.0
+                .lock()
+                .unwrap()
+                .events
+                .extend(packets.iter().map(|packet| packet.to_vec()));
+            Ok(())
+        }
+
+        fn put_account_entitlements(&mut self, _account: &[u8], _entitlements: u32) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn load_character(
+            &mut self,
+            _account: &[u8],
+            _character: &[u8],
+        ) -> io::Result<Option<LoadedCharacter>> {
+            Ok(None)
+        }
+
+        fn load_pair(
+            &mut self,
+            _account: &[u8],
+            _character: &[u8],
+            _revision: u64,
+            _original: &[u8],
+        ) -> io::Result<Option<backend::LoadedStash>> {
+            Ok(None)
+        }
+
+        fn save_character(
+            &mut self,
+            _account: &[u8],
+            _character: &[u8],
+            _expected_revision: u64,
+            _original: &[u8],
+            _snapshot: &[u8],
+        ) -> io::Result<SaveOutcome> {
+            Ok(SaveOutcome::Stale)
+        }
+
+        fn save_character_with_soj(
+            &mut self,
+            _account: &[u8],
+            _character: &[u8],
+            _expected_revision: u64,
+            _original: &[u8],
+            _snapshot: &[u8],
+            _scope: backend::SojScope,
+            _sale: backend::SojSale,
+        ) -> io::Result<SaveOutcome> {
+            Ok(SaveOutcome::Stale)
+        }
+
+        fn save_pair(
+            &mut self,
+            _account: &[u8],
+            _character: &[u8],
+            _revision: u64,
+            _original: &[u8],
+            _snapshot: &[u8],
+            _stash: &backend::LoadedStash,
+            _updated: &[u8],
+            _sale: Option<(backend::SojScope, backend::SojSale)>,
+        ) -> io::Result<backend::PairSaveOutcome> {
+            Ok(backend::PairSaveOutcome::Stale)
+        }
+
+        fn soj_enroll(&mut self, _scope: backend::SojScope) -> io::Result<backend::SojCursor> {
+            Ok(backend::SojCursor { sold: 0, epoch: 0 })
+        }
+
+        fn soj_poll(
+            &mut self,
+            _scope: backend::SojScope,
+            _after: backend::SojCursor,
+        ) -> io::Result<Vec<backend::SojCursor>> {
+            Ok(Vec::new())
+        }
+    }
+
+    pub(super) fn pool_test_control(maxgame: u32) -> (Control, Arc<Mutex<PoolTestBackendState>>) {
+        let state = Arc::new(Mutex::new(PoolTestBackendState::default()));
+        let control = Control {
+            endpoint: None,
+            shared_stash: false,
+            backend: Box::new(PoolTestBackend(Arc::clone(&state))),
+            periodic_save_frames: Config::DEFAULT_PERIODIC_SAVE_FRAMES,
+            dev_menu_accounts: Arc::default(),
+            #[cfg(feature = "quic")]
+            link: None,
+            gsid: 7,
+            heartbeat: GsRecord {
+                ip: [127, 0, 0, 1],
+                game_port: 4000,
+                maxgame,
+                live: 0,
+                full: 0,
+                labels: Vec::new(),
+            },
+            event_sequence: 0,
+            write_saves: false,
+            catalogue: None,
+            exit_events: None,
+            live_create: None,
+            live_world: None,
+        };
+        (control, state)
+    }
+
+    pub(super) fn encode_create_request(seqno: u32, name: &str) -> Vec<u8> {
+        use d2_realm::control::{ControlPacket, GsControl, Strings, encode_gs_control};
+
+        encode_gs_control(&ControlPacket {
+            packet_type: 0x20,
+            seqno,
+            body: GsControl::CreateGameReq {
+                ladder: 0,
+                expansion: 1,
+                difficulty: 0,
+                hardcore: 0,
+                tail: Strings {
+                    items: vec![name.as_bytes().to_vec(), Vec::new(), Vec::new()],
+                    terminated: true,
+                },
+            },
+        })
+    }
+
+    pub(super) fn decode_game_reply(packet: &[u8]) -> (u32, u32) {
+        use d2_realm::control::{Dialect, GsControl, decode_gs_control};
+
+        let decoded = decode_gs_control(packet, false, Dialect::Realmd).unwrap();
+        let GsControl::GameReply { result, gameid } = decoded.body else {
+            panic!("expected GameReply, got {:?}", decoded.body);
+        };
+        (result, gameid)
+    }
+
     fn logon(hash: u32) -> JoinGame {
         let bytes = GameLogon {
             game_hash: hash,
@@ -5391,7 +5778,7 @@ mod tests {
         }
     }
 
-    fn serial_admission_tables() -> Tables {
+    pub(super) fn serial_admission_tables() -> Tables {
         let directory = crate::preset_resources::fixtures::authored_character_archives();
         let mut archives = crate::data_source::DataSource::open_legacy(directory.path(), true).unwrap();
         Tables::Classic(PreparedCharacterTables::read(&mut archives).unwrap())
@@ -6177,7 +6564,7 @@ mod quic_binding_tests {
             transport: Transport::QuicOnly(quic_config(Vec::new())),
             gsid: 7,
             game_id: 40_001,
-            game_count: NonZeroU16::MIN,
+            game_count: GameCount::Limited(NonZeroU16::MIN),
             labels: String::new(),
             exit_after: None,
             exit_on_input_end: false,

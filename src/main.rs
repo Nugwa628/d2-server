@@ -112,7 +112,7 @@ Usage:
       [--data legacy] [--mod-dir PATH]
       [--realm-proof-cert PATH --realm-proof-key PATH [--realm-proof-bans PATH] [--realm-proof-ttl SECONDS]
        [--realm-proof-login-limit N] [--realm-proof-require-rotw]]
-      [--soj-threshold N] [--game-count N] [--game-slots 1..64 (1..2 with --admission-probe)] [--seats 1..8]
+      [--soj-threshold N] [--game-count N|0|unlimited] [--game-slots 1..64 (1..2 with --admission-probe)] [--seats 1..8]
       [--public-d2gs-game ID NAME]...
       [--listen ADDR] [--advertise IPV4:PORT] [--huffman] [--write-saves] [--exit-after SECONDS]
       [--exit-on-input-end] [--live-world | --admission-probe] [--game-seed SEED]
@@ -349,7 +349,8 @@ match [a-z0-9_-]{1,31}; the default is empty, so no seat gets the menu. A --link
 dev-menu authorization only from the signed join tickets.
 Use --periodic-save-frames N for the frames between the periodic saves of every seat (8192 by default; 1500, about
 60 seconds, with --link-bundle).
-Use --game-count N to cap successful game creations on consecutive IDs starting at --game-id.
+Use --game-count N to cap successful game creations on consecutive IDs starting at --game-id, or 0/unlimited
+to recycle free IDs in --game-id..=65534 (default: 1 for a single-slot --store host; unlimited with --game-slots > 1 or --link-bundle).
 Use --game-slots N to host up to 64 live games at once, within that lifetime limit, each with its own
 world and frame clock behind the one game listener. The admission probe hosts one or two games at once.
 Each --public-d2gs-game ID NAME authorizes one exact backend game ID and CREATE name for the
@@ -1948,7 +1949,7 @@ fn parse_realm_options(
     let mut quic_cc = None;
     let mut gsid = None;
     let mut game_id = None;
-    let mut game_count = NonZeroU16::MIN;
+    let mut game_count: Option<realm::GameCount> = None;
     let mut public_d2gs_games = BTreeMap::new();
     let mut game_slots = 1;
     let mut soj_threshold = None;
@@ -2073,7 +2074,7 @@ fn parse_realm_options(
             }
             Some("--gsid") => gsid = Some(text()?.parse()?),
             Some("--game-id") => game_id = Some(text()?.parse()?),
-            Some("--game-count") => game_count = text()?.parse()?,
+            Some("--game-count") => game_count = Some(text()?.parse()?),
             // Use the supplied game seed in place of the clock.
             Some("--game-seed") => {
                 let seed: u32 = text()?.parse()?;
@@ -2205,7 +2206,11 @@ fn parse_realm_options(
         transport,
         gsid: gsid.ok_or("serve-realm requires --gsid N")?,
         game_id: game_id.ok_or("serve-realm requires --game-id N")?,
-        game_count,
+        game_count: game_count.unwrap_or(if game_slots > 1 || link_bundle.is_some() {
+            realm::GameCount::Unlimited
+        } else {
+            realm::GameCount::Limited(NonZeroU16::MIN)
+        }),
         public_d2gs_games,
         game_slots,
         soj_threshold,
@@ -4349,10 +4354,14 @@ mod tests {
         assert_eq!(
             (
                 defaults.game_id,
-                defaults.game_count.get(),
+                defaults.game_count,
                 defaults.game_slots
             ),
-            (40001, 1, 1)
+            (
+                40001,
+                super::realm::GameCount::Limited(super::NonZeroU16::MIN),
+                1
+            )
         );
         assert!(defaults.live_world, "serve-realm hosts the live world by default");
         let probe = super::parse_realm_config(realm_args(&["--admission-probe"])).unwrap();
@@ -4468,6 +4477,79 @@ mod tests {
                 &["--public-d2gs-game 40001 Public"],
                 &format!("invalid {mode} option \"--public-d2gs-game\""),
             );
+        }
+    }
+
+    #[test]
+    fn realm_game_count_defaults_and_parsing() {
+        use super::realm::GameCount;
+
+        let realm_args = |options: &[&str]| {
+            [
+                "--data-dir",
+                "unopened fixture directory",
+                "--store",
+                "127.0.0.1:1",
+                "--gsid",
+                "7",
+                "--game-id",
+                "40001",
+            ]
+            .into_iter()
+            .chain(options.iter().copied())
+            .map(OsString::from)
+            .collect::<Vec<_>>()
+            .into_iter()
+        };
+
+        let single = super::parse_realm_config(realm_args(&["--game-slots", "1"])).unwrap();
+        assert_eq!(single.game_count, GameCount::Limited(super::NonZeroU16::MIN));
+
+        let multi = super::parse_realm_config(realm_args(&["--game-slots", "64"])).unwrap();
+        assert_eq!(multi.game_count, GameCount::Unlimited);
+
+        let probe_multi = super::parse_realm_config(realm_args(&["--admission-probe", "--game-slots", "2"])).unwrap();
+        assert_eq!(probe_multi.game_count, GameCount::Unlimited);
+
+        for flag in ["0", "unlimited", "UNLIMITED"] {
+            let parsed = super::parse_realm_config(realm_args(&["--game-count", flag])).unwrap();
+            assert_eq!(parsed.game_count, GameCount::Unlimited, "{flag}");
+        }
+
+        let explicit = super::parse_realm_config(realm_args(&["--game-count", "3", "--game-slots", "2"])).unwrap();
+        assert_eq!(explicit.game_count, GameCount::Limited(super::NonZeroU16::new(3).unwrap()));
+
+        for invalid in ["-1", "65535", "65536", "many"] {
+            assert!(super::parse_realm_config(realm_args(&["--game-count", invalid])).is_err(), "{invalid}");
+        }
+
+        #[cfg(feature = "quic")]
+        {
+            let linked = super::parse_realm_config(link_realm_args(&["--game-slots", "1"])).unwrap();
+            assert_eq!(linked.game_count, GameCount::Unlimited);
+            let linked_limited = super::parse_realm_config(link_realm_args(&["--game-count", "2"])).unwrap();
+            assert_eq!(linked_limited.game_count, GameCount::Limited(super::NonZeroU16::new(2).unwrap()));
+        }
+
+        for invalid_id in ["40000", "65535"] {
+            let error = super::serve_realm(
+                realm_args(&["--game-count", "unlimited", "--public-d2gs-game", invalid_id, "Public"]),
+                super::RuntimeProfile::legacy_114d(),
+            )
+            .unwrap_err()
+            .to_string();
+            assert_eq!(error, "public D2GS game ID must be in the configured game range", "{invalid_id}");
+        }
+        // IDs inside game_id..=65534 pass range validation and fail later when opening the missing data directory.
+        for valid_id in ["40001", "65534"] {
+            let error = super::serve_realm(
+                realm_args(&["--game-count", "unlimited", "--public-d2gs-game", valid_id, "Public"]),
+                super::RuntimeProfile::legacy_114d(),
+            )
+            .unwrap_err()
+            .to_string();
+            assert_ne!(error, "public D2GS game ID must be in the configured game range", "{valid_id}");
+            assert_ne!(error, "realm game ID range must stay in 1..=65534", "{valid_id}");
         }
     }
 }
