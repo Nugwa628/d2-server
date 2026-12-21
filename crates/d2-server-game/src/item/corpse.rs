@@ -192,7 +192,7 @@ impl Loot {
                 pos,
             });
         }
-        self.put_on_ground(map, GroundItem { refresh: true, ..GroundItem::new(item, room) });
+        self.put_on_ground(map, GroundItem { refresh: true, dropped_by: client, ..GroundItem::new(item, room) });
         pos
     }
 

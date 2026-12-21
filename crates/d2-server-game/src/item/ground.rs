@@ -180,12 +180,14 @@ pub(crate) struct GroundItem {
     pub(crate) revealed: Vec<usize>,
     /// Refresh requests send 0x9C action 2 on initialization.
     pub(crate) refresh: bool,
+    /// The client that dropped the item, for cross-player move detection.
+    pub(crate) dropped_by: Option<usize>,
 }
 
 impl GroundItem {
     pub(crate) fn new(item: Item, room: Option<u32>) -> Self {
         let room_link = room.map_or(0, |_| crate::unit_guids::next_room_link());
-        Self { item, room, room_link, revealed: Vec::new(), refresh: false }
+        Self { item, room, room_link, revealed: Vec::new(), refresh: false, dropped_by: None }
     }
 
     pub(super) fn cancel_replenishment(&self, timers: &mut std::collections::BTreeMap<u32, u32>) {
@@ -242,6 +244,8 @@ pub(crate) struct Loot {
     pub(crate) hirelings: Vec<super::hireling::HirelingInventory>,
     /// Pending pickup and drop events for quest handlers.
     pub(crate) quest_item_events: Vec<QuestItemEvent>,
+    /// Ground pickups by a client other than the dropper since the last drain.
+    pub(crate) cross_player_pickups: u32,
     /// Durability and quantity regeneration timers keyed by item ID with due frames.
     pub(crate) replenish_timers: std::collections::BTreeMap<u32, u32>,
     /// Current game frame mirrored from the area for arming item timers.
@@ -361,6 +365,7 @@ impl Loot {
             corpses: Vec::new(),
             hirelings: Vec::new(),
             quest_item_events: Vec::new(),
+            cross_player_pickups: 0,
             replenish_timers: std::collections::BTreeMap::new(),
             current_frame: 0,
             inactive_items: std::collections::BTreeMap::new(),

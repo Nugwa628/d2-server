@@ -17,12 +17,14 @@ d2-bnet = { path = "../d2-proto/crates/d2-bnet" }
 d2-compat = { path = "../d2-proto/crates/d2-compat" }
 d2-gs = { path = "../d2-proto/crates/d2-gs" }
 d2-items = { path = "../d2-proto/crates/d2-items" }
+d2-link = { path = "../d2-proto/crates/d2-link" }
 d2-mod = { path = "../d2-proto/crates/d2-mod" }
 d2-mpq = { path = "../d2-proto/crates/d2-mpq" }
 d2-realm = { path = "../d2-proto/crates/d2-realm" }
 d2-realm-tls = { path = "../d2-proto/crates/d2-realm-tls" }
 d2-save = { path = "../d2-proto/crates/d2-save" }
 d2-tables = { path = "../d2-proto/crates/d2-tables" }
+d2-tickets = { path = "../d2-proto/crates/d2-tickets" }
 d2-transport = { path = "../d2-proto/crates/d2-transport" }
 
 # d2/ layout: the sibling casc-reader-rs checkout instead of the pinned git revision (Cargo.toml).

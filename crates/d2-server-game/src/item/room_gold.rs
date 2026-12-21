@@ -75,7 +75,7 @@ impl Loot {
         }
         let guid = item.guid;
         let pos = item.pos;
-        self.items.push(GroundItem { item, room: Some(room), room_link, revealed: Vec::new(), refresh: false });
+        self.items.push(GroundItem { item, room: Some(room), room_link, revealed: Vec::new(), refresh: false, dropped_by: None });
         self.stamps.push(ItemStamp { guid, room, pos, object: pile.object as u32 });
         Some(guid)
     }

@@ -23,6 +23,8 @@ same-file = { workspace = true }
 serde = { workspace = true }
 stormlib-rs = { workspace = true }
 tempfile = { workspace = true }
+d2-tickets = { workspace = true, optional = true }
+sha2 = { workspace = true, optional = true }
 
 [dev-dependencies]
 d2-gs = { workspace = true, features = ["client", "server"] }
@@ -32,4 +34,4 @@ d2-server-drlg = { workspace = true, features = ["test-support"] }
 # Fixtures and probes the root crate's tests share.
 test-support = ["d2-server-drlg/test-support"]
 # QUIC realm transport; off by default.
-quic = ["d2-transport/quic", "d2-gs/quic"]
+quic = ["d2-transport/quic", "d2-gs/quic", "dep:d2-tickets", "dep:sha2"]

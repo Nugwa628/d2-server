@@ -36,6 +36,8 @@ use std::{
 };
 
 use bnet_crypt_vm::{ROTW_DLC, Vm};
+#[cfg(feature = "quic")]
+use d2_gs::d2r::ModHandshake;
 use d2_gs::d2r::{
     CAP_REALM_PROOF, ModManifest, Profile, ProofChallenge, ProofResult, ProofStatus,
     negotiate_server_with_proof_and_mods,
@@ -734,7 +736,7 @@ impl RealmProofGate {
         manifest: &ModManifest,
         stop: &StopHandle,
         deadline: Instant,
-    ) -> io::Result<(VerifiedLogin, ActiveSessionGuard)> {
+    ) -> io::Result<QuicAdmission> {
         if !profile.supports(CAP_REALM_PROOF) {
             return Err(io::Error::new(
                 ErrorKind::InvalidInput,
@@ -744,6 +746,7 @@ impl RealmProofGate {
         let exporter = conn.channel_binding()?;
         let previous_read = stream.read_timeout()?;
         let mut admitted: Option<(VerifiedLogin, ActiveSessionGuard)> = None;
+        let mut negotiated: Option<ModHandshake> = None;
         let ttl = Duration::from_secs(u64::from(self.ttl_secs));
         let ttl_secs = self.ttl_secs;
         let negotiation = self.verifier.run_challenge(exporter, ttl, &mut |nonce, authorize| {
@@ -763,13 +766,13 @@ impl RealmProofGate {
                 },
                 manifest,
             )
-            .map(|_| ())
+            .map(|(_, handshake)| negotiated = Some(handshake))
         });
         if let Err(err) = negotiation {
             drain_rejection(stream, &err, deadline);
             return Err(err);
         }
-        let Some(admission) = admitted else {
+        let (Some((login, session_guard)), Some(mod_handshake)) = (admitted, negotiated) else {
             return Err(io::Error::new(
                 ErrorKind::PermissionDenied,
                 "realm proof accepted without verified login state",
@@ -777,17 +780,79 @@ impl RealmProofGate {
         };
         stream.set_read_timeout(previous_read)?;
         stream.set_write_timeout(None)?;
-        Ok(admission)
+        let manifest_digest = canonical_mod_handshake_digest(&mod_handshake);
+        Ok(QuicAdmission {
+            login,
+            session_guard,
+            mod_handshake,
+            manifest_digest,
+        })
     }
 }
 
+/// A QUIC peer that passed the native proof: its login, the session lease, and the negotiated mods.
+#[cfg(feature = "quic")]
+pub struct QuicAdmission {
+    pub login: VerifiedLogin,
+    /// Held on the connection for the whole session, never dropped at the end of admission.
+    pub session_guard: ActiveSessionGuard,
+    pub mod_handshake: ModHandshake,
+    /// [`canonical_mod_handshake_digest`] of `mod_handshake`.
+    pub manifest_digest: [u8; 32],
+}
+
+/// `SHA-256("d2-mod-manifest/v1\0" || u16_le(count) || per (id, version) by id: u16_le(len) || id || u16_le(len) || version)`.
+#[cfg(feature = "quic")]
+fn canonical_mod_digest<'a>(mut mods: Vec<(&'a str, &'a str)>) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+
+    let len = |value: usize| u16::try_from(value).unwrap_or(u16::MAX).to_le_bytes();
+    mods.sort_unstable_by(|a, b| a.0.cmp(b.0));
+    let mut hasher = Sha256::new();
+    hasher.update(b"d2-mod-manifest/v1\0");
+    hasher.update(len(mods.len()));
+    for (id, version) in mods {
+        hasher.update(len(id.len()));
+        hasher.update(id.as_bytes());
+        hasher.update(len(version.len()));
+        hasher.update(version.as_bytes());
+    }
+    hasher.finalize().into()
+}
+
+/// The canonical digest of the mods a client reported (`entry.version`); empty (vanilla) equals an empty manifest's.
+#[cfg(feature = "quic")]
+pub fn canonical_mod_handshake_digest(handshake: &ModHandshake) -> [u8; 32] {
+    canonical_mod_digest(
+        handshake
+            .mods
+            .iter()
+            .map(|entry| (entry.mod_id.as_str(), entry.version.as_str()))
+            .collect(),
+    )
+}
+
+/// The canonical digest of a server mod manifest (`entry.min_version`), the encoding the gateway signs into tickets.
+#[cfg(feature = "quic")]
+pub fn canonical_mod_manifest_digest(manifest: &ModManifest) -> [u8; 32] {
+    canonical_mod_digest(
+        manifest
+            .mods
+            .iter()
+            .map(|entry| (entry.mod_id.as_str(), entry.min_version.as_str()))
+            .collect(),
+    )
+}
+
 /// The longest a rejected QUIC peer gets to take the final rejection bytes before the connection closes.
+#[cfg(feature = "quic")]
 const REJECTION_DRAIN: Duration = Duration::from_secs(2);
 /// How often a blocked QUIC read wakes to look for a host stop.
 #[cfg(feature = "quic")]
 const STOP_SLICE: Duration = Duration::from_millis(50);
 
 /// Flushes a rejection to a live peer within a bounded budget before the caller closes the connection.
+#[cfg(feature = "quic")]
 pub(crate) fn drain_rejection(stream: &mut d2_transport::PeerStream, error: &io::Error, deadline: Instant) {
     let dead = matches!(
         error.kind(),

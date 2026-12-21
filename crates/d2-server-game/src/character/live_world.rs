@@ -4717,6 +4717,13 @@ impl LiveWorld {
         std::mem::take(&mut self.death_saves)
     }
 
+    /// Whether a trade completed and whether a ground item moved between players since the last call, for event saves.
+    pub fn take_link_capture_triggers(&mut self) -> (bool, bool) {
+        let traded = self.trade.take_completed() > 0;
+        let moved = self.area.st.loot.as_mut().is_some_and(|loot| loot.take_cross_player_pickups() > 0);
+        (traded, moved)
+    }
+
     /// Drain command-triggered disconnects with their departure event types.
     pub fn take_disconnect_requests(&mut self) -> Vec<(Peer, u8)> {
         std::mem::take(&mut self.disconnects)

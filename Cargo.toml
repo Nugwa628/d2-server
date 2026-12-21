@@ -36,6 +36,9 @@ d2-save = { git = "https://github.com/5andr0/d2-proto", rev = "749f382211ea3941b
 d2-tables = { git = "https://github.com/5andr0/d2-proto", rev = "749f382211ea3941b55942fc2a2bea5e47cd0190" }
 # The transport seam of the realm protocols: TCP or QUIC peer streams (QUIC behind the `quic` feature).
 d2-transport = { git = "https://github.com/5andr0/d2-proto", rev = "749f382211ea3941b55942fc2a2bea5e47cd0190" }
+d2-link = { git = "https://github.com/5andr0/d2-proto", rev = "749f382211ea3941b55942fc2a2bea5e47cd0190" }
+d2-tickets = { git = "https://github.com/5andr0/d2-proto", rev = "749f382211ea3941b55942fc2a2bea5e47cd0190" }
+sha2 = "0.11"
 # Pure-Rust login proof VM for the opt-in TLS 1.3 CAP_REALM_PROOF handshake.
 bnet-crypt-vm = { git = "https://github.com/5andr0/bnet-crypt-vm", rev = "96e7a214d3f0045e78b83444143362ba996cf1da" }
 rustls = { version = "0.23", default-features = false, features = ["std"] }
@@ -84,6 +87,9 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 stormlib-rs = { workspace = true }
 tempfile = { workspace = true }
+d2-link = { workspace = true, optional = true }
+d2-tickets = { workspace = true, optional = true }
+sha2 = { workspace = true, optional = true }
 
 [target.'cfg(unix)'.dependencies]
 nix = { workspace = true }
@@ -103,7 +109,7 @@ sha1 = { workspace = true }
 
 [features]
 # QUIC realm transport; off by default, so the default build links no quinn or ring.
-quic = ["d2-server-game/quic", "d2-transport/quic", "d2-gs/quic", "d2-bnet/quic"]
+quic = ["d2-server-game/quic", "d2-transport/quic", "d2-gs/quic", "d2-bnet/quic", "dep:d2-link", "d2-link?/quic", "dep:d2-tickets", "dep:sha2"]
 
 # Iteration builds: release code generation with incremental compilation and many codegen
 # units, so a one-file edit rebuilds in seconds. `release` stays the profile of the checks.

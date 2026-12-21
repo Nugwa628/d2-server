@@ -14,9 +14,10 @@ use std::{
 };
 
 use d2_gs::{
-    d2gs_messages::{ClientMessage, c2s},
+    d2gs_messages::{ClientMessage, ServerMessage, c2s, s2c},
     d2r::{
-        ALL_CAPABILITIES, MACHINE_HASH_SIZE, ModHandshake, ModNegotiationError, PROFILE_LEN, PROOF_SIZE, Profile,
+        ALL_CAPABILITIES, ClientModEntry, MACHINE_HASH_SIZE, ModHandshake, ModManifest, ModManifestEntry,
+        ModNegotiationError, PROFILE_LEN, PROOF_SIZE, Profile,
         ProofAndModsError, ProofNegotiationError, ProofOutcome, ProofPresentation, ProofStatus,
         exchange_client_mods, negotiate_client_proof_and_mods,
     },
@@ -33,13 +34,18 @@ use d2_transport::{
 use crate::{
     host::StopHandle,
     multi_peer::{
-        ADMISSION_REJECTED_CODE, CONNECTION_CAP_CODE, PREFACE_REJECTED_CODE, RealmLogon, quic_admission,
-        route_realm_logons, route_realm_logons_with_proof,
+        ADMISSION_REJECTED_CODE, AuthorizedPeer, CONNECTION_CAP_CODE, ClaimedSeat, ConnectionId, LeaseRef,
+        MultiPeerApplication, PREFACE_REJECTED_CODE, Peer, PeerIdentity, PeerInput, PeerReply, RealmClaim,
+        RealmLogon, SEAT_ABORT_CHARACTER, SEAT_ABORT_DISCONNECT, SEAT_ABORT_PROOF, SEAT_ABORT_STAGE_B,
+        SEAT_ABORT_TAKE, SEAT_ABORT_UNATTACHED, TICKET_REJECTED_CODE, TakenLease, TicketAdmissionGate,
+        TicketReject, quic_admission, route_realm_logons, route_realm_logons_with_proof,
+        route_realm_logons_with_ticket_gate, run_realm_routed,
     },
     realm_proof::{
         BanList, DEFAULT_CHALLENGE_TTL_SECS, RealmProofGate, RealmProofVerifier, SessionRegistry, VerifiedLogin,
+        canonical_mod_handshake_digest, canonical_mod_manifest_digest,
     },
-    session::{ADMISSION_TIMEOUT, QUIC_ADMISSION_TIMEOUT, admission_timeout},
+    session::{ADMISSION_TIMEOUT, ApplicationLoad, JoinTicket, QUIC_ADMISSION_TIMEOUT, admission_timeout},
     transport::Compression,
 };
 
@@ -107,6 +113,15 @@ struct Realm {
 
 impl Realm {
     fn start(entitlements: u32, require_rotw: bool, cap: Option<usize>) -> Self {
+        Self::start_with(entitlements, require_rotw, cap, None)
+    }
+
+    fn start_with(
+        entitlements: u32,
+        require_rotw: bool,
+        cap: Option<usize>,
+        tickets: Option<Arc<dyn TicketAdmissionGate>>,
+    ) -> Self {
         let verifier = Verifier::new(entitlements);
         let sessions = Arc::new(SessionRegistry::new());
         let bans = Arc::new(BanList::new());
@@ -130,16 +145,29 @@ impl Realm {
             let (gate, stop) = (Arc::clone(&gate), stop.clone());
             thread::spawn(move || {
                 let mut route = |logon: RealmLogon| tx.send(logon).map_err(|error| error.0);
-                route_realm_logons_with_proof(
-                    listener,
-                    Compression::Raw,
-                    None,
-                    8,
-                    &stop,
-                    Some(profile()),
-                    Some(gate),
-                    &mut route,
-                )
+                match tickets {
+                    Some(tickets) => route_realm_logons_with_ticket_gate(
+                        listener,
+                        Compression::Raw,
+                        None,
+                        8,
+                        &stop,
+                        profile(),
+                        gate,
+                        tickets,
+                        &mut route,
+                    ),
+                    None => route_realm_logons_with_proof(
+                        listener,
+                        Compression::Raw,
+                        None,
+                        8,
+                        &stop,
+                        Some(profile()),
+                        Some(gate),
+                        &mut route,
+                    ),
+                }
             })
         };
         Self { _endpoint: endpoint, addr, identity, gate, verifier, sessions, bans, stop, logons, router: Some(router) }
@@ -595,4 +623,600 @@ fn a_gateless_listener_delivers_its_profile_and_mod_rejections_before_closing() 
 
     stop.request_stop();
     router.join().unwrap().unwrap();
+}
+
+// ---- multi-node join tickets ----
+
+const GAME_ID: u16 = 42;
+const CHARACTER: &str = "Scout";
+const ROTW_EDITION: u8 = 3;
+
+/// The hosted game's edition and mode, which stage A checks a ticket against.
+#[derive(Clone, Copy)]
+struct Game {
+    edition: u8,
+    hardcore: bool,
+    ladder: bool,
+}
+
+const GAME: Game = Game { edition: 2, hardcore: false, ladder: true };
+
+/// What a scripted ticket claims; the mock gate decodes it back from the raw preface bytes.
+#[derive(Clone, Copy)]
+struct TicketSpec {
+    lease: u8,
+    node_ok: bool,
+    game: Game,
+    identity: u8,
+    other_manifest: bool,
+}
+
+impl TicketSpec {
+    fn valid(lease: u8, identity: u8) -> Self {
+        Self { lease, node_ok: true, game: GAME, identity, other_manifest: false }
+    }
+
+    fn raw(&self) -> Vec<u8> {
+        vec![
+            self.lease,
+            u8::from(self.node_ok),
+            self.game.edition,
+            u8::from(self.game.hardcore),
+            u8::from(self.game.ladder),
+            self.identity,
+            u8::from(self.other_manifest),
+        ]
+    }
+}
+
+fn vanilla_digest() -> [u8; 32] {
+    canonical_mod_manifest_digest(&ModManifest::default())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Event {
+    StageA,
+    StageB { digest: [u8; 32], user_hash: [u8; 32] },
+    Take { game_id: u16, digest: [u8; 32], user_hash: [u8; 32] },
+    Abort { lease_id: u64, attempt_id: [u8; 16], reason: u8 },
+}
+
+/// A scripted gateway: stage A checks the game, stage B the negotiation, the take returns `take_result`.
+struct MockGate {
+    game: Game,
+    take_result: Mutex<Result<(), TicketReject>>,
+    events: Mutex<mpsc::Sender<Event>>,
+    log: Mutex<Receiver<Event>>,
+}
+
+impl MockGate {
+    fn new(game: Game) -> Arc<Self> {
+        let (tx, rx) = mpsc::channel();
+        Arc::new(Self { game, take_result: Mutex::new(Ok(())), events: Mutex::new(tx), log: Mutex::new(rx) })
+    }
+
+    fn push(&self, event: Event) {
+        self.events.lock().unwrap().send(event).unwrap();
+    }
+
+    /// The next events, in order, followed by silence.
+    fn expect(&self, expected: &[Event]) {
+        let log = self.log.lock().unwrap();
+        for event in expected {
+            assert_eq!(&log.recv_timeout(WAIT).expect("the gate saw the next call"), event);
+        }
+        if let Ok(extra) = log.try_recv() {
+            panic!("unexpected gate call {extra:?}");
+        }
+    }
+
+    fn abort(lease: u8, reason: u8) -> Event {
+        Event::Abort { lease_id: lease.into(), attempt_id: [lease; 16], reason }
+    }
+
+    fn stage_b(who: u8) -> Event {
+        Event::StageB { digest: vanilla_digest(), user_hash: user_hash(who) }
+    }
+}
+
+impl TicketAdmissionGate for MockGate {
+    fn stage_a_claim(&self, raw_ticket: &[u8]) -> Result<ClaimedSeat, TicketReject> {
+        self.push(Event::StageA);
+        let &[lease, node_ok, edition, hardcore, ladder, identity, other_manifest] = raw_ticket else {
+            return Err(TicketReject::Invalid);
+        };
+        if lease == 0 {
+            return Err(TicketReject::Invalid);
+        }
+        let game = self.game;
+        if node_ok == 0 || edition != game.edition || (hardcore != 0) != game.hardcore || (ladder != 0) != game.ladder {
+            return Err(TicketReject::WrongGame);
+        }
+        Ok(ClaimedSeat {
+            lease_id: lease.into(),
+            lease_epoch: 1,
+            game_uid: 7,
+            local_game_id: GAME_ID,
+            attempt_id: [lease; 16],
+            character: CHARACTER.to_owned(),
+            account: "account".to_owned(),
+            edition,
+            hardcore: hardcore != 0,
+            ladder: ladder != 0,
+            mod_manifest_sha256: if other_manifest != 0 { [0xEE; 32] } else { vanilla_digest() },
+            identity_ref: d2_tickets::identity_ref_from_user_hash(&user_hash(identity)),
+        })
+    }
+
+    fn stage_b_verify(
+        &self,
+        claim: &ClaimedSeat,
+        admission: &crate::realm_proof::QuicAdmission,
+    ) -> Result<(), TicketReject> {
+        let login = &admission.login;
+        self.push(Event::StageB { digest: admission.manifest_digest, user_hash: login.user_hash });
+        assert_eq!(admission.manifest_digest, canonical_mod_handshake_digest(&admission.mod_handshake));
+        if claim.mod_manifest_sha256 != admission.manifest_digest {
+            return Err(TicketReject::ManifestMismatch);
+        }
+        if claim.identity_ref != d2_tickets::identity_ref_from_user_hash(&login.user_hash) {
+            return Err(TicketReject::IdentityMismatch);
+        }
+        if claim.edition == ROTW_EDITION && !login.has_rotw_dlc() {
+            return Err(TicketReject::EntitlementMissing);
+        }
+        Ok(())
+    }
+
+    fn take_seat(
+        &self,
+        claim: &ClaimedSeat,
+        request: &c2s::JoinGame,
+        login: &VerifiedLogin,
+        manifest_digest: [u8; 32],
+    ) -> Result<LeaseRef, TicketReject> {
+        self.push(Event::Take { game_id: request.game_id, digest: manifest_digest, user_hash: login.user_hash });
+        (*self.take_result.lock().unwrap())?;
+        Ok(LeaseRef {
+            lease_id: claim.lease_id,
+            lease_epoch: claim.lease_epoch,
+            game_uid: claim.game_uid,
+            local_game_id: claim.local_game_id,
+            attempt_id: claim.attempt_id,
+            character: claim.character.clone(),
+            account: claim.account.clone(),
+            negotiated_manifest: manifest_digest,
+        })
+    }
+
+    fn abort_seat(&self, lease_id: u64, _lease_epoch: u64, attempt_id: [u8; 16], reason: u8) {
+        self.push(Event::Abort { lease_id, attempt_id, reason });
+    }
+}
+
+impl Realm {
+    fn ticket_realm(entitlements: u32, game: Game) -> (Self, Arc<MockGate>) {
+        let gate = MockGate::new(game);
+        (Self::start_with(entitlements, false, None, Some(Arc::clone(&gate) as Arc<dyn TicketAdmissionGate>)), gate)
+    }
+
+    /// Dials with a ticket and runs the proof as `proof_who`.
+    fn dial_ticket(
+        &self,
+        client: &QuicEndpoint,
+        ticket: &TicketSpec,
+        proof_who: u8,
+    ) -> (QuicConn, PeerStream, Result<ProofOutcome, ProofAndModsError>) {
+        let (conn, mut stream) = self.connect(client);
+        GsPreface::with_ticket(ticket.raw()).write_to(&mut stream).unwrap();
+        stream.set_read_timeout(Some(WAIT)).unwrap();
+        let outcome = negotiate_client_proof_and_mods(&mut stream, profile(), &[], |_| Ok(presentation(proof_who)));
+        (conn, stream, outcome)
+    }
+
+    /// The router's logons, for a hosted game to take over.
+    fn hosted(&mut self) -> Receiver<RealmLogon> {
+        std::mem::replace(&mut self.logons, mpsc::channel().1)
+    }
+}
+
+fn send_join_as(stream: &mut PeerStream, name: &str, game_id: u16) {
+    let mut request = d2_gs::open_game::join_request(0, 1, true, 0, name.as_bytes());
+    request.game_id = game_id;
+    stream.write_all(&ClientMessage::JoinGame(request).encode()).unwrap();
+    stream.flush().unwrap();
+}
+
+/// The connection must close with `code` without the server ever sending another byte.
+fn expect_silent_close(stream: &mut PeerStream, code: u32) {
+    stream.set_read_timeout(Some(WAIT)).unwrap();
+    let mut sink = [0; 64];
+    match stream.read(&mut sink) {
+        Ok(read) => panic!("the server sent {read} bytes where the connection should close with code {code}"),
+        Err(error) => assert!(error.to_string().contains(&format!("(code {code})")), "expected code {code}: {error}"),
+    }
+}
+
+/// A refusal right after the proof closes the connection; the client sees either the clean proof then the close, or the close itself.
+fn expect_closed_after_proof(outcome: Result<ProofOutcome, ProofAndModsError>, stream: &mut PeerStream, code: u32) {
+    match outcome {
+        Ok(_) => expect_silent_close(stream, code),
+        Err(ProofAndModsError::Proof(ProofNegotiationError::Io(error)) | ProofAndModsError::Mods(ModNegotiationError::Io(error))) => {
+            assert_eq!(error.kind(), std::io::ErrorKind::ConnectionAborted, "{error}");
+            assert!(error.to_string().contains(&format!("(code {code})")), "expected code {code}: {error}");
+        }
+        Err(other) => panic!("expected the proof to pass or the connection to close with code {code}: {other}"),
+    }
+}
+
+fn joined_realm(who: u8, lease: u8) -> (Realm, Arc<MockGate>, Arc<QuicEndpoint>, QuicConn, PeerStream) {
+    let (realm, gate) = Realm::ticket_realm(HD | ROTW_DLC, GAME);
+    let client = client();
+    let (conn, mut stream, outcome) = realm.dial_ticket(&client, &TicketSpec::valid(lease, who), who);
+    outcome.expect("the proof passes");
+    read_greeting(&mut stream);
+    (realm, gate, client, conn, stream)
+}
+
+#[test]
+fn a_ticket_that_does_not_fit_the_game_is_refused_at_stage_a_before_the_proof() {
+    let (realm, gate) = Realm::ticket_realm(HD | ROTW_DLC, GAME);
+    let client = client();
+    let other_game = |edition, hardcore, ladder| TicketSpec { game: Game { edition, hardcore, ladder }, ..TicketSpec::valid(1, 7) };
+    let tickets = [
+        ("bad signature", TicketSpec { lease: 0, ..TicketSpec::valid(1, 7) }),
+        ("wrong node", TicketSpec { node_ok: false, ..TicketSpec::valid(1, 7) }),
+        ("wrong edition", other_game(1, false, true)),
+        ("wrong hardcore", other_game(2, true, true)),
+        ("wrong ladder", other_game(2, false, false)),
+    ];
+    for (name, ticket) in tickets {
+        let (_conn, mut stream) = realm.connect(&client);
+        GsPreface::with_ticket(ticket.raw()).write_to(&mut stream).unwrap();
+        expect_silent_close(&mut stream, TICKET_REJECTED_CODE);
+        gate.expect(&[Event::StageA]);
+        assert_eq!(realm.verifier.calls.load(Ordering::SeqCst), 0, "{name}: 0xED is never challenged");
+    }
+    let (_conn, mut stream) = realm.connect(&client);
+    GsPreface::empty().write_to(&mut stream).unwrap();
+    expect_silent_close(&mut stream, TICKET_REJECTED_CODE);
+    gate.expect(&[Event::StageA]);
+    assert_eq!(realm.gate.connections().total(), 0, "a refused ticket releases its prefix slot");
+}
+
+#[test]
+fn a_valid_ticket_runs_stage_a_the_proof_stage_b_and_the_take_in_order() {
+    let (mut realm, gate, _client, _conn, mut stream) = joined_realm(7, 1);
+    assert_eq!(realm.verifier.calls.load(Ordering::SeqCst), 1);
+    send_join_as(&mut stream, "sCOUT", GAME_ID);
+    let mut logon = realm.logons.recv_timeout(WAIT).expect("the logon is routed");
+    gate.expect(&[
+        Event::StageA,
+        MockGate::stage_b(7),
+        Event::Take { game_id: GAME_ID, digest: vanilla_digest(), user_hash: user_hash(7) },
+    ]);
+    assert!(realm.sessions.is_active(&user_hash(7)));
+
+    let lease = logon.connection.take_lease().expect("the taken seat rides the connection");
+    assert_eq!(
+        lease.lease(),
+        &LeaseRef {
+            lease_id: 1,
+            lease_epoch: 1,
+            game_uid: 7,
+            local_game_id: GAME_ID,
+            attempt_id: [1; 16],
+            character: CHARACTER.to_owned(),
+            account: "account".to_owned(),
+            negotiated_manifest: vanilla_digest(),
+        }
+    );
+    // A seat the world never attaches is aborted when it drops.
+    drop(lease);
+    gate.expect(&[MockGate::abort(1, SEAT_ABORT_UNATTACHED)]);
+    let _ = realm.hosted();
+}
+
+#[test]
+fn an_attached_seat_is_never_aborted() {
+    let (realm, gate, _client, _conn, mut stream) = joined_realm(7, 1);
+    send_join_as(&mut stream, CHARACTER, GAME_ID);
+    let mut logon = realm.logons.recv_timeout(WAIT).unwrap();
+    let attached = logon.connection.take_lease().unwrap().into_attached();
+    assert_eq!(attached.attempt_id, [1; 16]);
+    drop((logon, stream));
+    gate.expect(&[Event::StageA, MockGate::stage_b(7), Event::Take { game_id: GAME_ID, digest: vanilla_digest(), user_hash: user_hash(7) }]);
+}
+
+#[test]
+fn stage_b_refuses_after_the_proof_and_aborts_the_claimed_seat() {
+    let wrong_manifest = TicketSpec { other_manifest: true, ..TicketSpec::valid(1, 7) };
+    let wrong_identity = TicketSpec::valid(1, 8);
+    let rotw = TicketSpec { game: Game { edition: ROTW_EDITION, ..GAME }, ..TicketSpec::valid(1, 7) };
+    let cases = [
+        ("manifest differs from the negotiated mods", wrong_manifest, GAME, HD | ROTW_DLC),
+        ("ticket belongs to another Battle.net identity", wrong_identity, GAME, HD | ROTW_DLC),
+        ("Reign of the Warlock entitlement is missing", rotw, Game { edition: ROTW_EDITION, ..GAME }, HD),
+    ];
+    for (name, ticket, game, entitlements) in cases {
+        let (realm, gate) = Realm::ticket_realm(entitlements, game);
+        let client = client();
+        let (_conn, mut stream, outcome) = realm.dial_ticket(&client, &ticket, 7);
+        expect_closed_after_proof(outcome, &mut stream, TICKET_REJECTED_CODE);
+        gate.expect(&[Event::StageA, MockGate::stage_b(7), MockGate::abort(1, SEAT_ABORT_STAGE_B)]);
+        assert_eq!(realm.verifier.calls.load(Ordering::SeqCst), 1, "{name}");
+        assert!(!realm.sessions.is_active(&user_hash(7)), "{name}: the session guard is released");
+        assert_eq!(realm.gate.connections().total(), 0, "{name}");
+    }
+}
+
+#[test]
+fn a_join_for_another_character_or_game_is_refused_without_a_take() {
+    for (name, character, game_id) in [("character", "Mage", GAME_ID), ("game", CHARACTER, GAME_ID + 1)] {
+        let (realm, gate, _client, _conn, mut stream) = joined_realm(7, 1);
+        send_join_as(&mut stream, character, game_id);
+        expect_silent_close(&mut stream, TICKET_REJECTED_CODE);
+        gate.expect(&[Event::StageA, MockGate::stage_b(7), MockGate::abort(1, SEAT_ABORT_CHARACTER)]);
+        assert!(realm.logons.try_recv().is_err(), "{name}: nothing is routed");
+    }
+}
+
+#[test]
+fn a_failed_or_late_take_aborts_the_seat_and_refuses_the_join() {
+    for reject in [TicketReject::Timeout, TicketReject::Lost] {
+        let (realm, gate, _client, _conn, mut stream) = joined_realm(7, 1);
+        *gate.take_result.lock().unwrap() = Err(reject);
+        send_join_as(&mut stream, CHARACTER, GAME_ID);
+        expect_silent_close(&mut stream, TICKET_REJECTED_CODE);
+        gate.expect(&[
+            Event::StageA,
+            MockGate::stage_b(7),
+            Event::Take { game_id: GAME_ID, digest: vanilla_digest(), user_hash: user_hash(7) },
+            MockGate::abort(1, SEAT_ABORT_TAKE),
+        ]);
+        assert!(realm.logons.try_recv().is_err(), "{reject:?}: nothing is routed");
+    }
+}
+
+#[test]
+fn a_proof_failure_after_the_claim_aborts_the_seat_promptly() {
+    let (realm, gate) = Realm::ticket_realm(HD | ROTW_DLC, GAME);
+    realm.bans.ban(user_hash(4));
+    let client = client();
+    let (conn, mut stream, outcome) = realm.dial_ticket(&client, &TicketSpec::valid(1, 4), 4);
+    let Err(ProofAndModsError::Proof(ProofNegotiationError::Rejected(result))) = outcome else {
+        panic!("a banned user_hash is rejected");
+    };
+    assert_eq!(result.status, ProofStatus::InvalidProof);
+    expect_rejected(&conn, &mut stream, ADMISSION_REJECTED_CODE);
+    gate.expect(&[Event::StageA, MockGate::abort(1, SEAT_ABORT_PROOF)]);
+}
+
+#[test]
+fn a_disconnect_or_host_stop_mid_greeting_aborts_the_seat() {
+    let (_realm, gate, _client, conn, stream) = joined_realm(7, 1);
+    drop(stream);
+    conn.close(0, b"gone");
+    gate.expect(&[Event::StageA, MockGate::stage_b(7), MockGate::abort(1, SEAT_ABORT_DISCONNECT)]);
+
+    let (realm, gate, _client, _conn, _stream) = joined_realm(7, 2);
+    realm.stop.request_stop();
+    gate.expect(&[Event::StageA, MockGate::stage_b(7), MockGate::abort(2, SEAT_ABORT_DISCONNECT)]);
+}
+
+#[test]
+fn the_session_guard_outlives_admission_and_refuses_a_second_session_mid_game() {
+    let (realm, gate, client, _conn, mut stream) = joined_realm(7, 1);
+    send_join_as(&mut stream, CHARACTER, GAME_ID);
+    let mut logon = realm.logons.recv_timeout(WAIT).unwrap();
+    let lease = logon.connection.take_lease().unwrap();
+    assert!(realm.sessions.is_active(&user_hash(7)), "admission ended and the session still holds its guard");
+
+    let (second, mut duplicate, outcome) = realm.dial_ticket(&client, &TicketSpec::valid(2, 7), 7);
+    let Err(ProofAndModsError::Proof(ProofNegotiationError::Rejected(result))) = outcome else {
+        panic!("a second session for one user_hash is refused mid-game");
+    };
+    assert_eq!(result.status, ProofStatus::DuplicateIdentity);
+    expect_rejected(&second, &mut duplicate, ADMISSION_REJECTED_CODE);
+    gate.expect(&[
+        Event::StageA,
+        MockGate::stage_b(7),
+        Event::Take { game_id: GAME_ID, digest: vanilla_digest(), user_hash: user_hash(7) },
+        Event::StageA,
+        MockGate::abort(2, SEAT_ABORT_PROOF),
+    ]);
+
+    drop((lease, logon));
+    gate.expect(&[MockGate::abort(1, SEAT_ABORT_UNATTACHED)]);
+    assert!(!realm.sessions.is_active(&user_hash(7)), "the first session ended");
+    let (_third, _stream, outcome) = realm.dial_ticket(&client, &TicketSpec::valid(3, 7), 7);
+    outcome.expect("the same user_hash is admitted once its first session ended");
+}
+
+// ---- the hosted game's claim of a taken seat ----
+
+enum Verdict {
+    Defer,
+    Reject,
+    Accept { attach: bool },
+}
+
+/// A one-seat realm game whose claim follows a script and records the seats it was lent.
+struct LeaseApp {
+    script: Vec<Verdict>,
+    lent: Arc<Mutex<Vec<bool>>>,
+    attached: Arc<Mutex<Vec<LeaseRef>>>,
+}
+
+impl MultiPeerApplication for LeaseApp {
+    fn claim_realm_with_lease(
+        &mut self,
+        _connection: ConnectionId,
+        request: &c2s::JoinGame,
+        available: &[PeerIdentity],
+        _login: Option<&VerifiedLogin>,
+        lease: &mut Option<TakenLease>,
+    ) -> io::Result<RealmClaim> {
+        self.lent.lock().unwrap().push(lease.is_some());
+        match self.script.remove(0) {
+            Verdict::Defer => Ok(RealmClaim::Deferred),
+            Verdict::Reject => Ok(RealmClaim::Rejected),
+            Verdict::Accept { attach } => {
+                if attach {
+                    self.attached.lock().unwrap().push(lease.take().unwrap().into_attached());
+                }
+                let ticket = JoinTicket::for_character(0, GAME_ID, CHARACTER, 1).unwrap();
+                assert!(ticket.matches_realm_logon(request));
+                Ok(RealmClaim::Accepted(AuthorizedPeer { identity: available[0], ticket }))
+            }
+        }
+    }
+
+    fn game_flags(&self, _: Peer) -> s2c::GameFlags {
+        s2c::GameFlags::default()
+    }
+
+    fn load(&mut self, _: Peer) -> io::Result<ApplicationLoad> {
+        Ok(ApplicationLoad::Ready(vec![ServerMessage::LoadComplete(s2c::LoadComplete {})]))
+    }
+
+    fn advance(&mut self, _: u32, _: &[PeerInput]) -> io::Result<Vec<PeerReply>> {
+        Ok(Vec::new())
+    }
+
+    fn save(&mut self, _: Peer) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+struct Hosted {
+    lent: Arc<Mutex<Vec<bool>>>,
+    attached: Arc<Mutex<Vec<LeaseRef>>>,
+    game: thread::JoinHandle<io::Result<()>>,
+}
+
+fn host(realm: &mut Realm, script: Vec<Verdict>) -> Hosted {
+    let logons = realm.hosted();
+    let lent = Arc::new(Mutex::new(Vec::new()));
+    let attached = Arc::new(Mutex::new(Vec::new()));
+    let mut app = LeaseApp { script, lent: Arc::clone(&lent), attached: Arc::clone(&attached) };
+    let stop = realm.stop.clone();
+    let game = thread::spawn(move || {
+        run_realm_routed(logons, Compression::Raw, [PeerIdentity(1)], &mut app, &stop)
+    });
+    Hosted { lent, attached, game }
+}
+
+#[test]
+fn a_deferred_claim_keeps_the_seat_and_a_refusal_then_aborts_it() {
+    let (mut realm, gate, _client, _conn, mut stream) = joined_realm(7, 1);
+    let hosted = host(&mut realm, vec![Verdict::Defer, Verdict::Reject]);
+    send_join_as(&mut stream, CHARACTER, GAME_ID);
+    gate.expect(&[
+        Event::StageA,
+        MockGate::stage_b(7),
+        Event::Take { game_id: GAME_ID, digest: vanilla_digest(), user_hash: user_hash(7) },
+    ]);
+    // The refusal came on the retry, so the deferral kept the seat on its connection.
+    let log = gate.log.lock().unwrap();
+    assert_eq!(log.recv_timeout(WAIT).unwrap(), MockGate::abort(1, SEAT_ABORT_UNATTACHED));
+    assert!(log.try_recv().is_err());
+    assert_eq!(*hosted.lent.lock().unwrap(), [true, true]);
+    drop(log);
+    realm.stop.request_stop();
+    hosted.game.join().unwrap().unwrap();
+}
+
+#[test]
+fn an_accepted_claim_attaches_the_seat_without_an_abort() {
+    let (mut realm, gate, _client, _conn, mut stream) = joined_realm(7, 1);
+    let hosted = host(&mut realm, vec![Verdict::Accept { attach: true }]);
+    send_join_as(&mut stream, CHARACTER, GAME_ID);
+    gate.expect(&[
+        Event::StageA,
+        MockGate::stage_b(7),
+        Event::Take { game_id: GAME_ID, digest: vanilla_digest(), user_hash: user_hash(7) },
+    ]);
+    let started = Instant::now();
+    let attached = loop {
+        if let Some(lease) = hosted.attached.lock().unwrap().first().cloned() {
+            break lease;
+        }
+        assert!(started.elapsed() < WAIT, "the host never attached the seat");
+        thread::yield_now();
+    };
+    assert_eq!((attached.lease_id, attached.attempt_id), (1, [1; 16]));
+    realm.stop.request_stop();
+    hosted.game.join().unwrap().unwrap();
+    gate.expect(&[]);
+}
+
+#[test]
+fn accepting_a_ticket_seat_without_attaching_its_lease_fails_closed() {
+    let (mut realm, gate, _client, _conn, mut stream) = joined_realm(7, 1);
+    let hosted = host(&mut realm, vec![Verdict::Accept { attach: false }]);
+    send_join_as(&mut stream, CHARACTER, GAME_ID);
+    gate.expect(&[
+        Event::StageA,
+        MockGate::stage_b(7),
+        Event::Take { game_id: GAME_ID, digest: vanilla_digest(), user_hash: user_hash(7) },
+        MockGate::abort(1, SEAT_ABORT_UNATTACHED),
+    ]);
+    let error = hosted.game.join().unwrap().expect_err("the host refuses the unattached lease");
+    assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+}
+
+// ---- the canonical manifest digest ----
+
+fn manifest(mods: &[(&str, &str)]) -> ModManifest {
+    ModManifest {
+        mods: mods
+            .iter()
+            .zip(1u16..)
+            .map(|(&(id, version), channel_id)| ModManifestEntry {
+                channel_id,
+                mod_id: id.to_owned(),
+                min_version: version.to_owned(),
+                required: true,
+            })
+            .collect(),
+    }
+}
+
+fn handshake(mods: &[(&str, &str)]) -> ModHandshake {
+    ModHandshake {
+        mods: mods
+            .iter()
+            .map(|&(id, version)| ClientModEntry { mod_id: id.to_owned(), version: version.to_owned() })
+            .collect(),
+        refusal_reason: None,
+    }
+}
+
+#[test]
+fn the_canonical_digest_matches_between_manifest_and_handshake_and_ignores_order() {
+    use sha2::{Digest, Sha256};
+
+    let vanilla: [u8; 32] = Sha256::digest(b"d2-mod-manifest/v1\0\0\0").into();
+    assert_eq!(canonical_mod_manifest_digest(&ModManifest::default()), vanilla);
+    assert_eq!(canonical_mod_handshake_digest(&ModHandshake::default()), vanilla);
+
+    let mods = [("beta", "1.2.0"), ("alpha", "2.0.0")];
+    let reversed = [("alpha", "2.0.0"), ("beta", "1.2.0")];
+    let digest = canonical_mod_manifest_digest(&manifest(&mods));
+    assert_eq!(digest, canonical_mod_handshake_digest(&handshake(&mods)));
+    assert_eq!(digest, canonical_mod_handshake_digest(&handshake(&reversed)));
+    assert_ne!(digest, vanilla);
+    assert_ne!(digest, canonical_mod_manifest_digest(&manifest(&[("beta", "1.2.1"), ("alpha", "2.0.0")])));
+
+    let mut expected = Sha256::new();
+    expected.update(b"d2-mod-manifest/v1\0");
+    expected.update(2u16.to_le_bytes());
+    for (id, version) in reversed {
+        expected.update((id.len() as u16).to_le_bytes());
+        expected.update(id.as_bytes());
+        expected.update((version.len() as u16).to_le_bytes());
+        expected.update(version.as_bytes());
+    }
+    assert_eq!(digest, <[u8; 32]>::from(expected.finalize()));
 }

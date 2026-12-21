@@ -105,6 +105,8 @@ pub(super) struct PairedTrade {
     departure: Vec<PeerReply>,
     /// The host refreshes Classic completion status before each handler.
     pub(super) classic_completed: bool,
+    /// Exchanges completed since the last drain.
+    completed: u32,
 }
 
 /// The placed players by seat.
@@ -241,7 +243,13 @@ impl PairedTrade {
             frame: 0,
             departure: Vec::new(),
             classic_completed: false,
+            completed: 0,
         }
+    }
+
+    /// Drain the count of trades that completed an exchange.
+    pub(super) fn take_completed(&mut self) -> u32 {
+        std::mem::take(&mut self.completed)
     }
 
     /// Sample the millisecond clock for this frame's handlers and timers.
@@ -877,6 +885,7 @@ impl PairedTrade {
         out.rebuild_books(unit2, unit);
         out.action(unit2, 0x0d);
         out.action(unit, 0x0d);
+        self.completed += 1;
     }
 
     /// Abort after party removal. The departing client is released during cleanup.
@@ -1358,6 +1367,24 @@ mod tests {
         assert_eq!(actions(&replies, 10), [0x0d]);
         assert_eq!(actions(&replies, 11), [0x0d]);
         assert_eq!(calls.0, vec![("free", 0, 0), ("free", 1, 0), ("rebuild", 0, before), ("rebuild", 1, before)]);
+        assert_eq!(trade.take_completed(), 1);
+        assert_eq!(trade.take_completed(), 0, "the count drains");
+    }
+
+    #[test]
+    fn a_trade_that_is_reset_or_cancelled_completes_nothing() {
+        let traders = [Some(trader(0, 1, 500)), Some(trader(1, 2, 500))];
+        let mut trade = PairedTrade::new(0);
+        for seat in 0..2 {
+            trade.admit(seat, seat as u32 + 1);
+            trade.seats[seat].state = state::PLAYER_ACCEPTED;
+            // An offer above the payer's gold resets the window instead of exchanging.
+            trade.seats[seat].copy = Some(TradeCopy { gold_offered: 900, gold: 500, accept_lock_end_tick: 0 });
+        }
+        let mut replies = Vec::new();
+        let mut out = Out { traders: &traders, replies: &mut replies, items: &mut NoItems };
+        trade.execute(1, 0, 0, &mut out);
+        assert_eq!(trade.take_completed(), 0);
     }
 
     #[test]

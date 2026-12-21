@@ -3,12 +3,18 @@
 use std::{io, net::SocketAddr, sync::Arc, time::Instant};
 
 use d2_gs::d2r::Profile;
+#[cfg(feature = "quic")]
+use d2_gs::d2gs_messages::c2s::JoinGame;
 use d2_transport::{PeerListener, PeerStream};
 
+#[cfg(feature = "quic")]
+use crate::realm_proof::{QuicAdmission, RealmProofGate};
 use crate::{
     host::StopHandle,
-    realm_proof::{ActiveSessionGuard, ConnectionCaps, ConnectionSlot, RealmProofGate, VerifiedLogin},
+    realm_proof::{ActiveSessionGuard, ConnectionCaps, ConnectionSlot, VerifiedLogin},
 };
+
+use super::Catalogue;
 
 /// Closes a connection whose GS preface was invalid, oversize, malformed or late (`"PREF"`).
 pub const PREFACE_REJECTED_CODE: u32 = 0x5052_4546;
@@ -16,6 +22,8 @@ pub const PREFACE_REJECTED_CODE: u32 = 0x5052_4546;
 pub const ADMISSION_REJECTED_CODE: u32 = 0x4144_4D54;
 /// Closes a connection from a source prefix that already holds its cap (`"CAPS"`).
 pub const CONNECTION_CAP_CODE: u32 = 0x4341_5053;
+/// Closes a connection whose join ticket or seat was refused at stage A, stage B or the take (`"TICK"`).
+pub const TICKET_REJECTED_CODE: u32 = 0x5449_434B;
 
 #[cfg(feature = "quic")]
 pub(super) use d2_transport::quic::QuicConn as QuicHandle;
@@ -111,50 +119,343 @@ pub(super) fn claim_slot(
     slot
 }
 
-/// Authenticates one QUIC peer: the GS preface under its own deadline, then the native realm proof.
-pub(super) fn negotiate(
-    stream: &mut PeerStream,
+/// What a QUIC peer carries out of admission.
+pub(super) struct Established {
+    pub login: Option<VerifiedLogin>,
+    pub guard: Option<ActiveSessionGuard>,
+    pub slot: Option<ConnectionSlot>,
+    #[cfg(feature = "quic")]
+    pub ticket: Option<TicketSeat>,
+}
+
+/// Admits one QUIC peer up to its greeting; a refusal closes the connection before the stream drops with code 0.
+pub(super) fn admit_quic(
+    mut socket: PeerStream,
     quic: Option<&QuicHandle>,
+    slot: Option<ConnectionSlot>,
+    profile: Option<Profile>,
+    stop: &StopHandle,
+    deadline: Instant,
+    catalogue: &Catalogue<'_>,
+) -> Option<(PeerStream, Established)> {
+    let conn = quic?;
+    match establish(&mut socket, conn, slot, profile, stop, deadline, catalogue) {
+        Some(established) => Some((socket, established)),
+        None => {
+            conn.close(ADMISSION_REJECTED_CODE, b"admission closed");
+            None
+        }
+    }
+}
+
+/// The GS preface once, then stage A, the native proof and stage B of a ticket, or the Phase 1 paths.
+#[cfg(feature = "quic")]
+fn establish(
+    socket: &mut PeerStream,
+    conn: &QuicHandle,
+    slot: Option<ConnectionSlot>,
+    profile: Option<Profile>,
+    stop: &StopHandle,
+    deadline: Instant,
+    catalogue: &Catalogue<'_>,
+) -> Option<Established> {
+    let preface = read_preface(socket, conn, deadline.saturating_duration_since(Instant::now())).ok()?;
+    if let Some(ticket_gate) = &catalogue.ticket_gate {
+        let (gate, profile) = (catalogue.realm_proof.as_deref()?, profile?);
+        let Ok(seat) = ticket_gate.stage_a_claim(&preface.ticket) else {
+            conn.close(TICKET_REJECTED_CODE, b"ticket refused");
+            return None;
+        };
+        let mut claim = ClaimGuard::new(ticket_gate, seat);
+        let Ok(admission) = negotiate_after_preface(socket, conn, gate, profile, slot, stop, deadline) else {
+            claim.fail(SEAT_ABORT_PROOF);
+            return None;
+        };
+        if ticket_gate.stage_b_verify(claim.seat(), &admission).is_err() {
+            claim.fail(SEAT_ABORT_STAGE_B);
+            conn.close(TICKET_REJECTED_CODE, b"ticket refused");
+            return None;
+        }
+        let QuicAdmission { login, session_guard, manifest_digest, .. } = admission;
+        return Some(Established {
+            login: Some(login),
+            guard: Some(session_guard),
+            slot: None,
+            ticket: Some(TicketSeat { claim, manifest_digest }),
+        });
+    }
+    if !preface.ticket.is_empty() {
+        conn.close(PREFACE_REJECTED_CODE, b"GS preface rejected");
+        return None;
+    }
+    if let Some(gate) = catalogue.realm_proof.as_deref() {
+        let admission = negotiate_after_preface(socket, conn, gate, profile?, slot, stop, deadline).ok()?;
+        return Some(Established {
+            login: Some(admission.login),
+            guard: Some(admission.session_guard),
+            slot: None,
+            ticket: None,
+        });
+    }
+    if let Some(profile) = profile
+        && let Err(error) = super::negotiation::negotiate(socket, profile, stop, deadline)
+    {
+        crate::realm_proof::drain_rejection(socket, &error, deadline);
+        return None;
+    }
+    Some(Established { login: None, guard: None, slot, ticket: None })
+}
+
+/// Without the `quic` feature no peer is a QUIC peer.
+#[cfg(not(feature = "quic"))]
+fn establish(
+    _socket: &mut PeerStream,
+    _conn: &QuicHandle,
+    _slot: Option<ConnectionSlot>,
+    _profile: Option<Profile>,
+    _stop: &StopHandle,
+    _deadline: Instant,
+    _catalogue: &Catalogue<'_>,
+) -> Option<Established> {
+    None
+}
+
+/// Runs the native realm proof and mod negotiation on a QUIC stream whose preface was already read; the session guard also holds the prefix slot.
+#[cfg(feature = "quic")]
+pub(super) fn negotiate_after_preface(
+    stream: &mut PeerStream,
+    conn: &QuicHandle,
     gate: &RealmProofGate,
     profile: Profile,
     slot: Option<ConnectionSlot>,
     stop: &StopHandle,
     deadline: Instant,
-) -> io::Result<(VerifiedLogin, ActiveSessionGuard)> {
-    #[cfg(feature = "quic")]
-    if let Some(conn) = quic {
-        read_preface(stream, conn, deadline.saturating_duration_since(Instant::now()))?;
-        let manifest = crate::mods::active_mod_manifest();
-        let (login, guard) = gate.authenticate_quic(stream, conn, profile, &manifest, stop, deadline)?;
-        return Ok((login, guard.holding(slot)));
-    }
-    let _ = (stream, quic, gate, profile, slot, stop, deadline);
-    Err(io::Error::new(io::ErrorKind::PermissionDenied, "QUIC admission needs a QUIC connection"))
+) -> io::Result<QuicAdmission> {
+    let manifest = crate::mods::active_mod_manifest();
+    let admission = gate.authenticate_quic(stream, conn, profile, &manifest, stop, deadline)?;
+    Ok(QuicAdmission { session_guard: admission.session_guard.holding(slot), ..admission })
 }
 
-/// Reads the client's GS preface within the lesser of `budget` and the preface deadline; any failure closes the connection.
+/// Reads the client's GS preface once, within the lesser of `budget` and the preface deadline; any failure closes the connection.
 #[cfg(feature = "quic")]
-pub(super) fn read_preface(stream: &mut PeerStream, conn: &QuicHandle, budget: std::time::Duration) -> io::Result<()> {
+pub(super) fn read_preface(
+    stream: &mut PeerStream,
+    conn: &QuicHandle,
+    budget: std::time::Duration,
+) -> io::Result<d2_transport::preface::GsPreface> {
     use d2_transport::preface::{GsPreface, PREFACE_DEADLINE};
 
-    // Phase 1 requires an empty ticket and never logs preface bytes.
-    let result = GsPreface::read_from_stream(stream, budget.min(PREFACE_DEADLINE)).and_then(|preface| {
-        if !preface.ticket.is_empty() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "Phase 1 GS preface requires an empty ticket",
-            ));
-        }
-        Ok(())
-    });
-    result.inspect_err(|error| {
+    // The caller decides what the ticket may be, and no preface bytes are ever logged.
+    GsPreface::read_from_stream(stream, budget.min(PREFACE_DEADLINE)).inspect_err(|error| {
         let reason: &[u8] = if error.kind() == io::ErrorKind::TimedOut { b"GS preface timed out" } else { b"GS preface rejected" };
         conn.close(PREFACE_REJECTED_CODE, reason);
     })
 }
 
-/// No-op stub without the `quic` feature.
-#[cfg(not(feature = "quic"))]
-pub(super) fn read_preface(_stream: &mut PeerStream, _conn: &QuicHandle, _budget: std::time::Duration) -> io::Result<()> {
-    Err(io::Error::new(io::ErrorKind::Unsupported, "QUIC feature disabled"))
+/// Why a ticket, its seat or its take was refused.
+#[cfg(feature = "quic")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TicketReject {
+    /// Malformed, badly signed, expired or replayed.
+    Invalid,
+    /// The ticket names another node, game, incarnation, edition or mode.
+    WrongGame,
+    /// The negotiated mods are not the ticket's manifest.
+    ManifestMismatch,
+    /// The proven identity is not the ticket's.
+    IdentityMismatch,
+    /// The Reign of the Warlock entitlement is missing.
+    EntitlementMissing,
+    /// The `JoinGame` names another character or game than the ticket's offer.
+    WrongCharacter,
+    /// The gate is at capacity or its link is down.
+    Busy,
+    /// The take was not acknowledged within its deadline.
+    Timeout,
+    /// The seat is lost, revoked or fenced.
+    Lost,
+}
+
+/// `abort_seat` reason: the native proof or mod negotiation failed after stage A.
+#[cfg(feature = "quic")]
+pub const SEAT_ABORT_PROOF: u8 = 1;
+/// `abort_seat` reason: stage B refused the negotiated manifest, entitlement or identity.
+#[cfg(feature = "quic")]
+pub const SEAT_ABORT_STAGE_B: u8 = 2;
+/// `abort_seat` reason: the `JoinGame` named another character or game than the offer.
+#[cfg(feature = "quic")]
+pub const SEAT_ABORT_CHARACTER: u8 = 3;
+/// `abort_seat` reason: `take_seat` failed or missed its deadline.
+#[cfg(feature = "quic")]
+pub const SEAT_ABORT_TAKE: u8 = 4;
+/// `abort_seat` reason: the connection ended, timed out or the host stopped before the take.
+#[cfg(feature = "quic")]
+pub const SEAT_ABORT_DISCONNECT: u8 = 5;
+/// `abort_seat` reason: a taken seat was dropped before the world attached it.
+#[cfg(feature = "quic")]
+pub const SEAT_ABORT_UNATTACHED: u8 = 6;
+
+/// A seat the gateway offered and stage A claimed.
+#[cfg(feature = "quic")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClaimedSeat {
+    pub lease_id: u64,
+    pub lease_epoch: u64,
+    pub game_uid: u64,
+    pub local_game_id: u16,
+    pub attempt_id: [u8; 16],
+    pub character: String,
+    pub account: String,
+    pub edition: u8,
+    pub hardcore: bool,
+    pub ladder: bool,
+    pub mod_manifest_sha256: [u8; 32],
+    pub identity_ref: [u8; 16],
+}
+
+/// A seat whose take the hub acknowledged.
+#[cfg(feature = "quic")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LeaseRef {
+    pub lease_id: u64,
+    pub lease_epoch: u64,
+    pub game_uid: u64,
+    pub local_game_id: u16,
+    pub attempt_id: [u8; 16],
+    pub character: String,
+    pub account: String,
+    pub negotiated_manifest: [u8; 32],
+}
+
+/// The multi-node ticket seam; every method may block briefly, but `abort_seat` only queues its compensation.
+#[cfg(feature = "quic")]
+pub trait TicketAdmissionGate: Send + Sync {
+    /// Stage A, before `0xED`: verifies and claims the ticket, including its edition and mode against the game.
+    fn stage_a_claim(&self, raw_ticket: &[u8]) -> Result<ClaimedSeat, TicketReject>;
+
+    /// Stage B, after `0xED` and before the greeting: the negotiated manifest, entitlement and identity.
+    fn stage_b_verify(&self, claim: &ClaimedSeat, admission: &QuicAdmission) -> Result<(), TicketReject>;
+
+    /// Runs once `JoinGame` names the offered character and game: `SeatTake` within its 6 s deadline.
+    fn take_seat(
+        &self,
+        claim: &ClaimedSeat,
+        request: &JoinGame,
+        login: &VerifiedLogin,
+        manifest_digest: [u8; 32],
+    ) -> Result<LeaseRef, TicketReject>;
+
+    /// Idempotent `SeatAbort` compensation for a claim or take that never reached the world.
+    fn abort_seat(&self, lease_id: u64, lease_epoch: u64, attempt_id: [u8; 16], reason: u8);
+}
+
+/// Aborts its claimed seat when dropped unless the take succeeded.
+#[cfg(feature = "quic")]
+pub(super) struct ClaimGuard {
+    gate: Arc<dyn TicketAdmissionGate>,
+    claim: ClaimedSeat,
+    reason: u8,
+    armed: bool,
+}
+
+#[cfg(feature = "quic")]
+impl ClaimGuard {
+    fn new(gate: &Arc<dyn TicketAdmissionGate>, claim: ClaimedSeat) -> Self {
+        Self { gate: Arc::clone(gate), claim, reason: SEAT_ABORT_DISCONNECT, armed: true }
+    }
+
+    fn seat(&self) -> &ClaimedSeat {
+        &self.claim
+    }
+
+    fn fail(&mut self, reason: u8) {
+        self.reason = reason;
+    }
+
+    fn into_taken(mut self, lease: LeaseRef) -> TakenLease {
+        self.armed = false;
+        TakenLease { gate: Arc::clone(&self.gate), lease, armed: true }
+    }
+}
+
+#[cfg(feature = "quic")]
+impl Drop for ClaimGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.gate.abort_seat(self.claim.lease_id, self.claim.lease_epoch, self.claim.attempt_id, self.reason);
+        }
+    }
+}
+
+/// A seat that passed stage A and B and waits for its `JoinGame`; dropping it aborts the seat.
+#[cfg(feature = "quic")]
+pub(super) struct TicketSeat {
+    claim: ClaimGuard,
+    manifest_digest: [u8; 32],
+}
+
+#[cfg(feature = "quic")]
+impl TicketSeat {
+    /// Checks the `JoinGame` against the offer and takes the seat; any refusal drops the claim, which aborts it.
+    pub(super) fn take(
+        self,
+        request: &JoinGame,
+        login: Option<&VerifiedLogin>,
+    ) -> Result<TakenLease, TicketReject> {
+        let Self { mut claim, manifest_digest } = self;
+        let seat = claim.seat();
+        if request.game_id != seat.local_game_id || !joins_character(&request.client_name, &seat.character) {
+            claim.fail(SEAT_ABORT_CHARACTER);
+            return Err(TicketReject::WrongCharacter);
+        }
+        let Some(login) = login else {
+            claim.fail(SEAT_ABORT_STAGE_B);
+            return Err(TicketReject::IdentityMismatch);
+        };
+        match claim.gate.take_seat(seat, request, login, manifest_digest) {
+            Ok(lease) => Ok(claim.into_taken(lease)),
+            Err(reject) => {
+                claim.fail(SEAT_ABORT_TAKE);
+                Err(reject)
+            }
+        }
+    }
+}
+
+/// The zero-padded `JoinGame` name against the offered character, ASCII case-insensitively.
+#[cfg(feature = "quic")]
+fn joins_character(client_name: &[u8], character: &str) -> bool {
+    let end = client_name.iter().position(|&byte| byte == 0).unwrap_or(client_name.len());
+    !character.is_empty() && client_name[..end].eq_ignore_ascii_case(character.as_bytes())
+}
+
+/// A taken seat that still aborts if dropped before the world attaches it.
+#[cfg(feature = "quic")]
+pub struct TakenLease {
+    gate: Arc<dyn TicketAdmissionGate>,
+    lease: LeaseRef,
+    armed: bool,
+}
+
+#[cfg(feature = "quic")]
+impl TakenLease {
+    pub fn lease(&self) -> &LeaseRef {
+        &self.lease
+    }
+
+    /// The world attached the seat: disarms the abort and yields the lease for its session.
+    pub fn into_attached(mut self) -> LeaseRef {
+        self.armed = false;
+        self.lease.clone()
+    }
+}
+
+#[cfg(feature = "quic")]
+impl Drop for TakenLease {
+    fn drop(&mut self) {
+        if self.armed {
+            let lease = &self.lease;
+            self.gate.abort_seat(lease.lease_id, lease.lease_epoch, lease.attempt_id, SEAT_ABORT_UNATTACHED);
+        }
+    }
 }

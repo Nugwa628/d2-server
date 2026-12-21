@@ -11,7 +11,15 @@ mod negotiation;
 mod peer;
 mod quic_admission;
 
-pub use quic_admission::{ADMISSION_REJECTED_CODE, CONNECTION_CAP_CODE, PREFACE_REJECTED_CODE};
+pub use quic_admission::{
+    ADMISSION_REJECTED_CODE, CONNECTION_CAP_CODE, PREFACE_REJECTED_CODE, TICKET_REJECTED_CODE,
+};
+#[cfg(feature = "quic")]
+pub use quic_admission::{
+    ClaimedSeat, LeaseRef, SEAT_ABORT_CHARACTER, SEAT_ABORT_DISCONNECT, SEAT_ABORT_PROOF,
+    SEAT_ABORT_STAGE_B, SEAT_ABORT_TAKE, SEAT_ABORT_UNATTACHED, TakenLease, TicketAdmissionGate,
+    TicketReject,
+};
 
 #[cfg(feature = "test-support")]
 pub mod queued_leave;
@@ -285,6 +293,21 @@ pub trait MultiPeerApplication {
         _login: Option<&crate::realm_proof::VerifiedLogin>,
     ) -> io::Result<RealmClaim> {
         self.claim_realm(connection, request, available)
+    }
+
+    /// Like [`Self::claim_realm_verified`], additionally lending the seat a ticket admission took.
+    /// An accepting application must `take()` the lease; a deferral leaves it for the retry, and a refusal drops it, which aborts the seat.
+    #[cfg(feature = "quic")]
+    fn claim_realm_with_lease(
+        &mut self,
+        connection: ConnectionId,
+        request: &JoinGame,
+        available: &[PeerIdentity],
+        login: Option<&crate::realm_proof::VerifiedLogin>,
+        lease: &mut Option<TakenLease>,
+    ) -> io::Result<RealmClaim> {
+        let _ = lease;
+        self.claim_realm_verified(connection, request, available, login)
     }
 
     /// An open host's logon runs on the frame owner. `available` holds the free identities
@@ -865,7 +888,16 @@ pub fn route_realm_logons(
     route: &mut dyn FnMut(RealmLogon) -> Result<(), RealmLogon>,
 ) -> io::Result<()> {
     route_logons(
-        listener, compression, catalogue, pending_limit, stop, None, None, route,
+        listener,
+        compression,
+        catalogue,
+        pending_limit,
+        stop,
+        None,
+        None,
+        #[cfg(feature = "quic")]
+        None,
+        route,
     )
 }
 
@@ -905,6 +937,60 @@ pub fn route_realm_logons_with_proof(
     realm_proof: Option<Arc<crate::realm_proof::RealmProofGate>>,
     route: &mut dyn FnMut(RealmLogon) -> Result<(), RealmLogon>,
 ) -> io::Result<()> {
+    route_checked(
+        listener,
+        compression,
+        catalogue,
+        pending_limit,
+        stop,
+        profile,
+        realm_proof,
+        #[cfg(feature = "quic")]
+        None,
+        route,
+    )
+}
+
+/// Run a multi-node realm listener: every QUIC peer must present a join ticket that `ticket_gate`
+/// claims before the proof (stage A) and verifies after it (stage B), and takes with its `JoinGame`.
+#[cfg(feature = "quic")]
+#[allow(clippy::too_many_arguments)]
+pub fn route_realm_logons_with_ticket_gate(
+    listener: impl Into<PeerListener>,
+    compression: Compression,
+    catalogue: Option<Arc<RealmCatalogue>>,
+    pending_limit: usize,
+    stop: &StopHandle,
+    profile: d2_gs::d2r::Profile,
+    realm_proof: Arc<crate::realm_proof::RealmProofGate>,
+    ticket_gate: Arc<dyn TicketAdmissionGate>,
+    route: &mut dyn FnMut(RealmLogon) -> Result<(), RealmLogon>,
+) -> io::Result<()> {
+    route_checked(
+        listener,
+        compression,
+        catalogue,
+        pending_limit,
+        stop,
+        Some(profile),
+        Some(realm_proof),
+        Some(ticket_gate),
+        route,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn route_checked(
+    listener: impl Into<PeerListener>,
+    compression: Compression,
+    catalogue: Option<Arc<RealmCatalogue>>,
+    pending_limit: usize,
+    stop: &StopHandle,
+    profile: Option<d2_gs::d2r::Profile>,
+    realm_proof: Option<Arc<crate::realm_proof::RealmProofGate>>,
+    #[cfg(feature = "quic")] ticket_gate: Option<Arc<dyn TicketAdmissionGate>>,
+    route: &mut dyn FnMut(RealmLogon) -> Result<(), RealmLogon>,
+) -> io::Result<()> {
     if let Some(profile) = profile {
         profile.validate()?;
         let wants_proof = profile.supports(d2_gs::d2r::CAP_REALM_PROOF);
@@ -939,6 +1025,8 @@ pub fn route_realm_logons_with_proof(
         stop,
         profile,
         realm_proof,
+        #[cfg(feature = "quic")]
+        ticket_gate,
         route,
     )
 }
@@ -952,12 +1040,15 @@ fn route_logons(
     stop: &StopHandle,
     realm_d2r_profile: Option<d2_gs::d2r::Profile>,
     realm_proof: Option<Arc<crate::realm_proof::RealmProofGate>>,
+    #[cfg(feature = "quic")] ticket_gate: Option<Arc<dyn TicketAdmissionGate>>,
     route: &mut dyn FnMut(RealmLogon) -> Result<(), RealmLogon>,
 ) -> io::Result<()> {
     let catalogue = Catalogue {
         realm_catalogue: catalogue,
         realm_d2r_profile,
         realm_proof,
+        #[cfg(feature = "quic")]
+        ticket_gate,
         ..Catalogue::default()
     };
     let listener: PeerListener = listener.into();
@@ -1272,6 +1363,9 @@ struct Catalogue<'a> {
     realm_proof: Option<Arc<crate::realm_proof::RealmProofGate>>,
     /// Fallback per-prefix QUIC connection cap when no proof gate is configured.
     quic_caps: Arc<crate::realm_proof::ConnectionCaps>,
+    /// Multi-node realms only: every QUIC peer must carry a ticket this gate claims.
+    #[cfg(feature = "quic")]
+    ticket_gate: Option<Arc<dyn TicketAdmissionGate>>,
     ticket: Option<&'a JoinTicket>,
     realm_catalogue: Option<Arc<RealmCatalogue>>,
     occupied: AtomicU16,
@@ -1857,6 +1951,8 @@ fn run_loop<'scope, 'env: 'scope>(
                     (Approved::Fixed(admitted), connection)
                 }
                 Admission::Realm(request, connection) => {
+                    #[cfg(feature = "quic")]
+                    let mut connection = connection;
                     let AdmissionPolicy::Realm(identities) = policy else {
                         unreachable!()
                     };
@@ -1871,17 +1967,35 @@ fn run_loop<'scope, 'env: 'scope>(
                     if available.is_empty() {
                         continue;
                     }
-                    match application.claim_realm_verified(
+                    #[cfg(feature = "quic")]
+                    let mut lease = connection.take_lease();
+                    #[cfg(feature = "quic")]
+                    let claim = application.claim_realm_with_lease(
                         id,
                         &request,
                         &available,
                         connection.verified_login(),
-                    ) {
+                        &mut lease,
+                    );
+                    #[cfg(not(feature = "quic"))]
+                    let claim = application.claim_realm_verified(
+                        id,
+                        &request,
+                        &available,
+                        connection.verified_login(),
+                    );
+                    match claim {
                         Ok(RealmClaim::Accepted(authorized)) => {
                             let peer = Peer {
                                 identity: authorized.identity,
                                 connection: id,
                             };
+                            #[cfg(feature = "quic")]
+                            if lease.is_some() {
+                                drain.fail(io::Error::new(io::ErrorKind::InvalidInput, "realm claim accepted a ticket seat without attaching its lease"), stop);
+                                retire_realm(application, peer, &mut drain, stop);
+                                continue;
+                            }
                             if !available.contains(&authorized.identity)
                                 || !authorized.ticket.matches_realm_logon(&request)
                             {
@@ -1899,6 +2013,8 @@ fn run_loop<'scope, 'env: 'scope>(
                             (Approved::Realm(authorized), connection)
                         }
                         Ok(RealmClaim::Deferred) => {
+                            #[cfg(feature = "quic")]
+                            connection.set_lease(lease.take());
                             deferred.push(Handoff {
                                 id,
                                 deadline,
@@ -2215,38 +2331,19 @@ fn admit_stream(
         AdmissionPolicy::Open(_) => catalogue.open_d2r_profile,
         AdmissionPolicy::Fixed(_) => None,
     };
+    #[cfg(feature = "quic")]
+    let mut ticket = None;
     let (socket, verified_login, session_guard, connection_slot) = if socket.is_quic() {
-        if let Some(gate) = catalogue.realm_proof.as_deref() {
-            let Some(profile) = profile else {
-                return reject(quic);
-            };
-            let Ok((login, guard)) =
-                quic_admission::negotiate(&mut socket, quic, gate, profile, slot, stop, deadline)
-            else {
-                return reject(quic);
-            };
-            (socket, Some(login), Some(guard), None)
-        } else {
-            let Some(conn) = quic else {
-                return reject(quic);
-            };
-            if quic_admission::read_preface(
-                &mut socket,
-                conn,
-                deadline.saturating_duration_since(Instant::now()),
-            )
-            .is_err()
-            {
-                return Admission::Closed;
-            }
-            if let Some(profile) = profile
-                && let Err(error) = negotiation::negotiate(&mut socket, profile, stop, deadline)
-            {
-                crate::realm_proof::drain_rejection(&mut socket, &error, deadline);
-                return reject(quic);
-            }
-            (socket, None, None, slot)
+        let Some((socket, established)) =
+            quic_admission::admit_quic(socket, quic, slot, profile, stop, deadline, catalogue)
+        else {
+            return Admission::Closed;
+        };
+        #[cfg(feature = "quic")]
+        {
+            ticket = established.ticket;
         }
+        (socket, established.login, established.guard, established.slot)
     } else if let Some(gate) = catalogue.realm_proof.as_deref() {
         let Some(profile) = profile else {
             return reject(quic);
@@ -2290,6 +2387,18 @@ fn admit_stream(
         }
         match connection.poll_socket(Some(deadline), SOCKET_POLL) {
             Ok(Receive::Message(ClientMessage::JoinGame(request))) => {
+                #[cfg(feature = "quic")]
+                if let Some(seat) = ticket.take() {
+                    match seat.take(&request, connection.verified_login()) {
+                        Ok(lease) => connection.set_lease(Some(lease)),
+                        Err(_) => {
+                            if let Some(quic) = quic {
+                                quic.close(quic_admission::TICKET_REJECTED_CODE, b"ticket refused");
+                            }
+                            return Admission::Closed;
+                        }
+                    }
+                }
                 match policy {
                     AdmissionPolicy::Fixed(authorized) => {
                         let mut candidates = authorized

@@ -176,7 +176,7 @@ impl Loot {
             item.socketed = socketed;
             let room_link = rec.room_link.unwrap_or_else(crate::unit_guids::next_room_link);
             self.put_on_ground(map, GroundItem {
-                item, room: Some(room), room_link, revealed: Vec::new(), refresh: false,
+                item, room: Some(room), room_link, revealed: Vec::new(), refresh: false, dropped_by: None,
             });
             restored.push(guid);
         }

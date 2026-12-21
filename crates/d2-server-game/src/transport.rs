@@ -283,6 +283,9 @@ pub struct Connection<S> {
     pub(crate) verified_login: Option<crate::realm_proof::VerifiedLogin>,
     pub(crate) _session_guard: Option<crate::realm_proof::ActiveSessionGuard>,
     pub(crate) _connection_slot: Option<crate::realm_proof::ConnectionSlot>,
+    // A taken multi-node seat aborts if this connection drops before the world attaches it.
+    #[cfg(feature = "quic")]
+    lease: Option<crate::multi_peer::TakenLease>,
     // Prefix received before the writer completed the load, including partial frames.
     before_load: usize,
     input: Vec<u8>,
@@ -307,6 +310,8 @@ impl<S: Read + Write> Connection<S> {
             verified_login: None,
             _session_guard: None,
             _connection_slot: None,
+            #[cfg(feature = "quic")]
+            lease: None,
             before_load: 0,
             input: Vec::new(),
             codebook: (compression == Compression::Huffman).then(Codebook::default),
@@ -317,6 +322,17 @@ impl<S: Read + Write> Connection<S> {
     /// The verified `bnet-crypt-vm` login attached when `CAP_REALM_PROOF` authenticated this stream.
     pub fn verified_login(&self) -> Option<&crate::realm_proof::VerifiedLogin> {
         self.verified_login.as_ref()
+    }
+
+    /// The taken seat that rides with this connection until the world attaches it.
+    #[cfg(feature = "quic")]
+    pub(crate) fn take_lease(&mut self) -> Option<crate::multi_peer::TakenLease> {
+        self.lease.take()
+    }
+
+    #[cfg(feature = "quic")]
+    pub(crate) fn set_lease(&mut self, lease: Option<crate::multi_peer::TakenLease>) {
+        self.lease = lease;
     }
 
     /// True when this connection runs over a QUIC stream.

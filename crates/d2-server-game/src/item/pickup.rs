@@ -492,6 +492,19 @@ impl Loot {
         ground.item
     }
 
+    /// [`Self::take_from_ground`] for a client's pickup; a different dropper counts as a cross-player move.
+    fn take_picked_from_ground(&mut self, map: &mut CollisionMap, index: usize, client: usize) -> Item {
+        if self.items[index].dropped_by.is_some_and(|dropper| dropper != client) {
+            self.cross_player_pickups += 1;
+        }
+        self.take_from_ground(map, index)
+    }
+
+    /// Drain the count of ground pickups by a client other than the dropper.
+    pub(crate) fn take_cross_player_pickups(&mut self) -> u32 {
+        std::mem::take(&mut self.cross_player_pickups)
+    }
+
     /// Handle a 0x16 item interaction. The caller tests intervening collision with mask 0x804.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn interact(
@@ -600,7 +613,7 @@ impl Loot {
             self.deleted.push((ground.room, UNIT_ITEM, ground.item.guid));
             self.picking_gold(map, client, picker, index);
         } else {
-            let mut item = self.take_from_ground(map, index);
+            let mut item = self.take_picked_from_ground(map, index, client);
             item.mode = mode::CURSOR;
             item.page = super::generate::PAGE_NONE;
             let picked = item.clone();
@@ -647,7 +660,7 @@ impl Loot {
             if equip_action(tables, loc, &item, &carried, &wearer) != 1 {
                 return true;
             }
-            let mut item = self.take_from_ground(map, index);
+            let mut item = self.take_picked_from_ground(map, index, client);
             item.place_on_body(loc);
             let picked = item.clone();
             let mut unported = Vec::new();
@@ -668,7 +681,7 @@ impl Loot {
         let inventory = self.inventory(client);
         let belt_slot = if beltable && inventory.can_auto_belt(tables, &item) { inventory.find_belt_slot(tables, &item) } else { None };
         if let Some(slot) = belt_slot {
-            let mut item = self.take_from_ground(map, index);
+            let mut item = self.take_picked_from_ground(map, index, client);
             item.mode = mode::BELT;
             item.page = super::generate::PAGE_NONE;
             item.pos = (slot, 0);
@@ -696,7 +709,7 @@ impl Loot {
             self.get_item_page_for_unit(client, SOUND_INVENTORY_FULL, index);
             return false;
         };
-        let mut item = self.take_from_ground(map, index);
+        let mut item = self.take_picked_from_ground(map, index, client);
         item.mode = mode::CONTAINER;
         item.page = page;
         item.pos = pos;
@@ -1020,7 +1033,41 @@ pub(crate) fn set_attribute(profile: crate::DataProfile, stat_id: u16, value: u3
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
+    use super::super::generate::PAGE_NONE;
+
+    fn ground_junk(guid: u32, dropped_by: Option<usize>) -> super::super::ground::GroundItem {
+        use super::super::{generate::{Item, flag}, ground::GroundItem};
+        let item = Item {
+            guid, class_id: 0, code: 0, item_type: 0, quality: 0, file_index: 0, item_level: 1, version: 0x65,
+            flags: flag::IDENTIFIED, mode: mode::GROUND, page: PAGE_NONE, previous_page: 0, body_loc: 0, pos: (0, 0),
+            seed: crate::seed::Seed::from_words(1, 2), item_seed: crate::seed::Seed::from_words(3, 4), init_seed: 1,
+            mod_seed: 2, stats: Default::default(), variant: 0, prefixes: [0; 3], suffixes: [0; 3], rare_prefix: 0,
+            rare_suffix: 0, auto_magic: 0, mods: Vec::new(), action_stamp: 0, unported: Vec::new(), socketed: Vec::new(),
+            native: None, named: Default::default(),
+        };
+        GroundItem { dropped_by, ..GroundItem::new(item, None) }
+    }
+
+    #[test]
+    fn only_a_pickup_by_another_client_counts_as_a_cross_player_move() {
+        let tables = super::super::tables::ItemTables::synthetic(Vec::new(), Vec::new(), Vec::new());
+        let mut loot = Loot::new(Arc::new(super::super::ground::LootData::new(tables)), 7);
+        let mut map = CollisionMap::default();
+        loot.items.push(ground_junk(1, Some(0)));
+        loot.items.push(ground_junk(2, Some(0)));
+        loot.items.push(ground_junk(3, None));
+        // The dropper takes its own item back: no move between players.
+        loot.take_picked_from_ground(&mut map, 0, 0);
+        assert_eq!(loot.take_cross_player_pickups(), 0);
+        // Another client takes a dropped item: one move; an undropped item (treasure) is not one.
+        loot.take_picked_from_ground(&mut map, 0, 1);
+        loot.take_picked_from_ground(&mut map, 0, 1);
+        assert_eq!(loot.take_cross_player_pickups(), 1);
+        assert_eq!(loot.take_cross_player_pickups(), 0, "the count drains");
+    }
 
     #[test]
     fn grid_search_prefers_the_scored_corner_cells() {
