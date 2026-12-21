@@ -268,7 +268,9 @@ fn kill_flag_stat_538_round_trips_on_a_live_player_unit() {
     assert_eq!((before, area.st.units[0].stat(KILL_CHECK as u32)), (0, 2240));
 }
 
+#[cfg(unix)]
 const AREA_CHILD: &str = "UBER_AREA_CHILD";
+#[cfg(unix)]
 const AREA_CHILD_TEST: &str = "ruleset::classic_113c::uber_tests::area_entry_world_generation_child";
 const UBER_LEVELS: [i32; 7] = [1, 40, 75, 103, 109, 136, 137];
 const LEVEL_COUNT: usize = 138;
@@ -282,6 +284,7 @@ fn area_entry_level_tables_cover_the_uber_levels_and_block_portals_into_them() {
     assert!(rules.prevent_town_portal.get(LEVEL_COUNT).is_none(), "level 138 is out of bounds");
 }
 
+#[cfg(unix)]
 #[test]
 fn area_entry_world_generation_places_markers_in_a_child_process_with_the_mod_overlay() {
     let Some(package) = std::env::var_os("D2_SERVER_EXTENDED_MOD_DIR") else { return };
@@ -297,6 +300,7 @@ fn area_entry_world_generation_places_markers_in_a_child_process_with_the_mod_ov
     assert!(status.success(), "{status}");
 }
 
+#[cfg(unix)]
 #[test]
 fn area_entry_world_generation_child() {
     use crate::world::generated::WorldSource;

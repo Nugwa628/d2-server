@@ -412,17 +412,19 @@ struct ControlSeats<'a> {
     promotion: Option<&'a PromotionGate>,
 }
 
-/// The orderly host stop: `--exit-after` and `--exit-on-input-end`.
+/// The orderly host stop: `--exit-after`, `--exit-on-input-end`, and OS signals.
 #[derive(Clone, Copy, Default)]
-pub(crate) struct StopAt {
+pub(crate) struct StopAt<'a> {
     at: Option<Instant>,
     input_end: Option<&'static AtomicBool>,
+    stop: Option<&'a StopHandle>,
 }
 
-impl StopAt {
+impl StopAt<'_> {
     pub(crate) fn due(self, now: Instant) -> bool {
         self.at.is_some_and(|end| now >= end)
             || self.input_end.is_some_and(|ended| ended.load(Ordering::Acquire))
+            || self.stop.is_some_and(StopHandle::is_requested)
     }
 }
 
@@ -978,6 +980,15 @@ pub fn serve_with_options(
     shared_stash: bool,
     realm_proof: Option<Arc<crate::realm_proof::RealmProofGate>>,
 ) -> io::Result<Option<LinkExit>> {
+    serve_until_with_options(config, &StopHandle::default(), shared_stash, realm_proof)
+}
+
+pub fn serve_until_with_options(
+    config: Config,
+    stop: &StopHandle,
+    shared_stash: bool,
+    realm_proof: Option<Arc<crate::realm_proof::RealmProofGate>>,
+) -> io::Result<Option<LinkExit>> {
     let dev_menu_accounts = Arc::new(
         DevMenuAccounts::from_canonical(&config.dev_menu_accounts).map_err(|error| invalid_input(&error))?,
     );
@@ -1065,6 +1076,10 @@ pub fn serve_with_options(
         return Err(invalid_input("link mode requires a realm proof profile"));
     }
 
+    if stop.is_requested() {
+        return Ok(None);
+    }
+
     let Bound { listener, heartbeat_addr, endpoint, quic } = Bound::bind(config.listen, &config.transport)?;
     let heartbeat = GsRecord {
         ip: heartbeat_addr.ip().octets(),
@@ -1132,6 +1147,7 @@ pub fn serve_with_options(
             })
             .transpose()?,
         input_end: config.exit_on_input_end.then(watch_input_end).transpose()?,
+        stop: Some(stop),
     };
 
     // Even a single participating game needs the pool's relay for sales from other hosts.
@@ -1442,7 +1458,7 @@ fn serve_game(
     game: &mut HostedGame,
     tables: &Tables,
     capacity: usize,
-    stop_at: StopAt,
+    stop_at: StopAt<'_>,
     first_game: bool,
     more_games: bool,
 ) -> io::Result<bool> {
@@ -1939,7 +1955,7 @@ impl Control {
         game: &mut HostedGame,
         tables: &Tables,
         seats: &ControlSeats<'_>,
-        stop_at: StopAt,
+        stop_at: StopAt<'_>,
         data_finished: impl Fn() -> bool,
     ) -> io::Result<()> {
         let mut next_heartbeat = Instant::now() + HEARTBEAT_INTERVAL;
@@ -6796,5 +6812,27 @@ mod bound_listener_tests {
                 io::ErrorKind::InvalidInput
             );
         }
+    }
+
+    #[test]
+    fn stop_at_checks_deadline_input_end_and_stop_handle() {
+        static INPUT_ENDED: AtomicBool = AtomicBool::new(false);
+        INPUT_ENDED.store(false, Ordering::Release);
+        let now = Instant::now();
+        let stop = StopHandle::default();
+        let stop_at = StopAt {
+            at: Some(now + Duration::from_secs(60)),
+            input_end: Some(&INPUT_ENDED),
+            stop: Some(&stop),
+        };
+        assert!(!stop_at.due(now));
+        assert!(stop_at.due(now + Duration::from_secs(60)));
+        stop.request_stop();
+        assert!(stop_at.due(now));
+
+        let input_only = StopAt { at: None, input_end: Some(&INPUT_ENDED), stop: None };
+        assert!(!input_only.due(now));
+        INPUT_ENDED.store(true, Ordering::Release);
+        assert!(input_only.due(now));
     }
 }

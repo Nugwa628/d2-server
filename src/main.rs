@@ -1824,7 +1824,13 @@ fn parse_tcpip_config(
 /// Runs `serve-realm` and turns the hub link's demanded exit (75, 76 or 78) into the process status.
 fn serve_realm_status(args: impl Iterator<Item = OsString>, runtime_profile: RuntimeProfile) -> ExitCode {
     d2_server::frame_pacing::raise_priority();
-    match serve_realm(args, runtime_profile) {
+    let result = (|| -> Result<Option<realm::LinkExit>, Box<dyn Error>> {
+        let (config, shared_stash, realm_proof) = prepare_realm(args, runtime_profile)?;
+        let stop = d2_server::host::StopHandle::default();
+        install_stop_handlers(&stop)?;
+        Ok(realm::serve_until_with_options(config, &stop, shared_stash, realm_proof)?)
+    })();
+    match result {
         Ok(None) => ExitCode::SUCCESS,
         Ok(Some(exit)) => {
             eprintln!("{}", exit.reason);
@@ -1879,10 +1885,10 @@ fn node_identity_fingerprint(_: &Path) -> Result<String, Box<dyn Error>> {
     Err("node-identity needs a build with the quic feature".into())
 }
 
-fn serve_realm(
+fn prepare_realm(
     args: impl Iterator<Item = OsString>,
     runtime_profile: RuntimeProfile,
-) -> Result<Option<realm::LinkExit>, Box<dyn Error>> {
+) -> Result<(realm::Config, bool, Option<std::sync::Arc<d2_server::realm_proof::RealmProofGate>>), Box<dyn Error>> {
     let (mut config, shared_stash, realm_proof_opts) = parse_realm_options(args)?;
     union_dev_menu_env(
         &mut config.dev_menu_accounts,
@@ -1895,6 +1901,14 @@ fn serve_realm(
     } else {
         realm_proof_opts.build(false)?
     };
+    Ok((config, shared_stash, realm_proof))
+}
+
+fn serve_realm(
+    args: impl Iterator<Item = OsString>,
+    runtime_profile: RuntimeProfile,
+) -> Result<Option<realm::LinkExit>, Box<dyn Error>> {
+    let (config, shared_stash, realm_proof) = prepare_realm(args, runtime_profile)?;
     Ok(realm::serve_with_options(config, shared_stash, realm_proof)?)
 }
 

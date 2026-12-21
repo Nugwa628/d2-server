@@ -378,16 +378,30 @@ impl LinkHost {
         self.exit.take().or_else(|| self.backend.exit_reason().map(|reason| LinkExit::from_reason(&reason)))
     }
 
+    pub(super) fn begin_shutdown(&mut self) {
+        self.draining = true;
+        self.clear();
+        self.refuse_pending_creates();
+    }
+
+    fn refuse_pending_creates(&self) {
+        while let Some((request_id, _)) = self.backend.pop_create_game() {
+            self.refuse_create(request_id, CreateRefusal::ServerFull);
+        }
+    }
+
     /// Lets queued save groups commit before the node says goodbye, applying the link's signals meanwhile.
     pub(super) fn finish(&mut self) -> Shutdown {
         self.finish_within(DRAIN_TIMEOUT)
     }
 
     pub(super) fn finish_within(&mut self, timeout: Duration) -> Shutdown {
+        self.draining = true;
         self.pump_signals();
         if self.backend.exit_reason().is_some() {
             return Shutdown::Exited;
         }
+        self.refuse_pending_creates();
         let deadline = Instant::now() + timeout;
         let drained = loop {
             let left = deadline.saturating_duration_since(Instant::now());
@@ -398,11 +412,13 @@ impl LinkHost {
             if self.backend.exit_reason().is_some() {
                 return Shutdown::Exited;
             }
+            self.refuse_pending_creates();
             if left.is_zero() {
                 break false;
             }
         };
         self.pump_signals();
+        self.refuse_pending_creates();
         let outcome = if drained {
             Shutdown::Drained
         } else {
@@ -3114,5 +3130,103 @@ pub(super) mod tests {
             });
             assert!(matches!(self.inner.conn.next(), ControlFrame::GameClosed { game_uid: GAME }));
         }
+
+        pub(in crate::realm) fn commit_pending_save(&mut self) {
+            let group = next_group(&mut self.inner);
+            self.inner.conn.send(&ControlFrame::SaveReceipt(SaveReceipt {
+                group_id: group.group_id,
+                outcome: SaveOutcome::Committed,
+                reject_reason: SaveRejectReason::None,
+                revisions: Vec::new(),
+            }));
+        }
+
+        pub(in crate::realm) fn expect_reply_ignoring_closes(&mut self) -> (u64, u32, u32) {
+            loop {
+                match self.inner.conn.next() {
+                    ControlFrame::Reply(reply) => {
+                        assert_eq!(reply.kind, d2_link::control::REQUEST_KIND_CREATE_GAME);
+                        let packet = decode_gs_control(&reply.payload, false, Dialect::Realmd).unwrap();
+                        let GsControl::GameReply { result, gameid } = packet.body else {
+                            panic!("expected GameReply, got {:?}", packet.body)
+                        };
+                        return (reply.request_id, result, gameid);
+                    }
+                    ControlFrame::GameClosed { .. } | ControlFrame::Heartbeat(_) => {}
+                    other => panic!("expected Reply, got {other:?}"),
+                }
+            }
+        }
+
+        pub(in crate::realm) fn send_create_request(&mut self, request_id: u64, request: &CreateGameRequest) {
+            self.inner.conn.send(&ControlFrame::Request(d2_link::control::RpcBody {
+                request_id,
+                kind: d2_link::control::REQUEST_KIND_CREATE_GAME,
+                payload: request.encode_payload().unwrap(),
+            }));
+        }
+
+        pub(in crate::realm) fn expect_goodbye_and_ack(&mut self) {
+            loop {
+                match self.inner.conn.next() {
+                    ControlFrame::Goodbye { reason: 0 } => {
+                        self.inner.conn.send(&ControlFrame::GoodbyeAck);
+                        return;
+                    }
+                    ControlFrame::Heartbeat(_) | ControlFrame::GameClosed { .. } => {}
+                    other => panic!("expected Goodbye, got {other:?}"),
+                }
+            }
+        }
+
+        pub(in crate::realm) fn supersede(&self) {
+            self.inner.conn.conn.close(LINK_SUPERSEDED_ERROR_CODE, b"superseded");
+        }
+    }
+
+    #[test]
+    fn begin_shutdown_blocks_new_tickets_and_refuses_late_creates_during_drain() {
+        let mut f = linked();
+        let mut barrier = two_seat_barrier(&mut f);
+        let mut host = LinkHost::new(f.node.clone(), Arc::clone(&f.games));
+        host.track(GAME, Arc::clone(&barrier.shared));
+        let late = CreateGameRequest {
+            game_uid: GAME + 2,
+            name: "Late".into(),
+            difficulty: 0,
+            game_flags: GAME_FLAG_EXPANSION | 2u32 << 16,
+            creator_level: 1,
+            level_difference: 99,
+            max_players: 8,
+            password_present: false,
+        };
+
+        host.begin_shutdown();
+        assert!(host.draining);
+        assert!(f.games.lock().unwrap().is_empty());
+
+        barrier.submit(SaveReason::Shutdown, vec![sealed(1, &[0xAA; 32], true), sealed(2, &[2; 32], false)], Some(1), false);
+        let group = next_group(&mut f);
+        let shutting_down = thread::spawn(move || shutdown(Some(&mut host), || {}));
+
+        f.conn.send(&ControlFrame::Request(d2_link::control::RpcBody {
+            request_id: 42,
+            kind: d2_link::control::REQUEST_KIND_CREATE_GAME,
+            payload: late.encode_payload().unwrap(),
+        }));
+        let ControlFrame::Reply(reply) = f.conn.next() else { panic!("expected Reply for late create") };
+        assert_eq!((reply.request_id, reply.kind), (42, d2_link::control::REQUEST_KIND_CREATE_GAME));
+        let packet = decode_gs_control(&reply.payload, false, Dialect::Realmd).unwrap();
+        assert!(matches!(packet.body, GsControl::GameReply { result: CREATE_SERVER_FULL, gameid: 0 }));
+
+        f.conn.send(&ControlFrame::SaveReceipt(SaveReceipt {
+            group_id: group.group_id,
+            outcome: SaveOutcome::Committed,
+            reject_reason: SaveRejectReason::None,
+            revisions: Vec::new(),
+        }));
+        assert!(matches!(f.conn.next(), ControlFrame::Goodbye { reason: 0 }));
+        f.conn.send(&ControlFrame::GoodbyeAck);
+        assert_eq!(shutting_down.join().unwrap(), (Shutdown::Drained, None));
     }
 }

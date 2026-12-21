@@ -63,7 +63,7 @@ pub(super) fn serve(
     control: &mut Control,
     tables: &Tables,
     capacity: usize,
-    stop_at: StopAt,
+    stop_at: StopAt<'_>,
     ids: GameIdPool,
 ) -> io::Result<()> {
     let data_listener = listener.try_clone()?;
@@ -158,7 +158,7 @@ impl Pool<'_> {
         &mut self,
         control: &mut Control,
         tables: &Tables,
-        stop_at: StopAt,
+        stop_at: StopAt<'_>,
         data_finished: impl Fn() -> bool,
     ) -> io::Result<()> {
         let should_stop = || data_finished() || stop_at.due(Instant::now());

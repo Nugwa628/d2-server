@@ -86,7 +86,7 @@ pub(super) fn serve(
     tables: &Tables,
     capacity: usize,
     slots: usize,
-    stop_at: StopAt,
+    stop_at: StopAt<'_>,
     ids: GameIdPool,
     soj_threshold: Option<NonZeroU32>,
 ) -> io::Result<()> {
@@ -167,10 +167,14 @@ pub(super) fn serve(
         let control_result = pool
             .start_spare()
             .and_then(|()| pool.await_spare())
-            .and_then(|()| control.publish())
-            .and_then(|()| crate::host::announce(&listener))
             .and_then(|()| {
-                pool.poll(control, tables, stop_at, || router.is_finished())
+                if stop_at.due(Instant::now()) {
+                    return Ok(());
+                }
+                control
+                    .publish()
+                    .and_then(|()| crate::host::announce(&listener))
+                    .and_then(|()| pool.poll(control, tables, stop_at, || router.is_finished()))
             });
         router_stop.request_stop();
         let cleanup = pool.finish(control);
@@ -185,7 +189,7 @@ pub(super) fn serve(
 #[cfg(feature = "quic")]
 impl<'scope, 'env> LivePool<'scope, 'env> {
     /// Applies the link's signals and creates the games the hub reserved. True once the process must exit.
-    fn poll_link(&mut self, control: &mut Control) -> io::Result<bool> {
+    fn poll_link(&mut self, control: &mut Control, stop_at: StopAt<'_>) -> io::Result<bool> {
         let Some(host) = control.link.as_mut() else {
             return Ok(false);
         };
@@ -207,6 +211,13 @@ impl<'scope, 'env> LivePool<'scope, 'env> {
             }
         }
         while let Some((request_id, parsed)) = backend.pop_create_game() {
+            if stop_at.due(Instant::now()) {
+                if let Some(host) = control.link.as_mut() {
+                    host.begin_shutdown();
+                    host.refuse_create(request_id, link_mode::CreateRefusal::ServerFull);
+                }
+                return Ok(true);
+            }
             self.create_link_game(control, request_id, parsed)?;
         }
         Ok(false)
@@ -338,7 +349,7 @@ impl<'scope, 'env> LivePool<'scope, 'env> {
         &mut self,
         control: &mut Control,
         tables: &Tables,
-        stop_at: StopAt,
+        stop_at: StopAt<'_>,
         router_finished: impl Fn() -> bool,
     ) -> io::Result<()> {
         let should_stop = || router_finished() || stop_at.due(Instant::now());
@@ -348,7 +359,7 @@ impl<'scope, 'env> LivePool<'scope, 'env> {
                 return Ok(());
             }
             #[cfg(feature = "quic")]
-            if self.poll_link(control)? {
+            if self.poll_link(control, stop_at)? {
                 return Ok(());
             }
             if Instant::now() >= next_heartbeat {
@@ -723,6 +734,10 @@ impl<'scope, 'env> LivePool<'scope, 'env> {
     /// Stop every game, then close each after its frame thread drained: the saves commit one
     /// by one, the membership events, closes and the final heartbeat go in one write.
     fn finish(&mut self, control: &mut Control) -> io::Result<()> {
+        #[cfg(feature = "quic")]
+        if let Some(host) = control.link.as_mut() {
+            host.begin_shutdown();
+        }
         if let Some(catalogue) = &control.catalogue {
             catalogue.clear();
         }
@@ -1062,5 +1077,151 @@ mod tests {
 
             pool.finish(&mut control).unwrap();
         });
+    }
+
+    #[test]
+    fn live_pool_poll_stops_and_finishes_when_stop_handle_is_requested() {
+        let tables = serial_admission_tables();
+        let routes = LogonRoutes::default();
+        let (mut control, state) = pool_test_control(2);
+        let (ids, _) = GameIdPool::new(40_001, GameCount::Unlimited).unwrap();
+        let stop = StopHandle::default();
+        let stop_at = StopAt { at: None, input_end: None, stop: Some(&stop) };
+        thread::scope(|scope| {
+            let mut pool = LivePool {
+                scope,
+                tables: &tables,
+                games: (0..2).map(|_| None).collect(),
+                routes: &routes,
+                account_caps: Arc::default(),
+                ids,
+                capacity: 2,
+                compression: Compression::Raw,
+                data_root: crate::data_source::DataRoot::legacy("unused fixture directory"),
+                runtime_profile: RuntimeProfile::legacy_114d(),
+                forced_seed: 1,
+                soj: None,
+                spare: None,
+            };
+
+            assert_eq!(create_and_reply(&mut pool, &mut control, &state, &tables, 1, "Active"), (SUCCESS, 40_001));
+            let trigger = stop.clone();
+            let requester = scope.spawn(move || {
+                thread::sleep(Duration::from_millis(25));
+                trigger.request_stop();
+            });
+            pool.poll(&mut control, &tables, stop_at, || false).unwrap();
+            requester.join().unwrap();
+            pool.finish(&mut control).unwrap();
+            assert!(pool.games.iter().all(Option::is_none));
+            assert!(routes.lock().unwrap().is_empty());
+        });
+    }
+
+    #[cfg(feature = "quic")]
+    #[test]
+    fn stop_handle_drains_linked_live_pool_and_sends_goodbye_while_preserving_supersede_exit() {
+        use d2_bnet::mcp_client::char_flags;
+        use d2_link::control::CreateGameRequest;
+
+        let make_request = |game_uid: u64, name: &str| CreateGameRequest {
+            game_uid,
+            name: name.into(),
+            difficulty: 0,
+            game_flags: u32::from(char_flags::EXPANSION) | 2u32 << 16,
+            creator_level: 1,
+            level_difference: 99,
+            max_players: 8,
+            password_present: false,
+        };
+
+        let tables = serial_admission_tables();
+        let routes = LogonRoutes::default();
+        let (mut control, _) = pool_test_control(2);
+        let (mut fixture, host) = link_mode::tests::DrainingLinkFixture::start(65_533);
+        control.link = Some(host);
+        let (ids, _) = GameIdPool::new(65_533, GameCount::Unlimited).unwrap();
+        let stop = StopHandle::default();
+        let stop_at = StopAt { at: None, input_end: None, stop: Some(&stop) };
+        let served = thread::scope(|scope| {
+            let mut pool = LivePool {
+                scope,
+                tables: &tables,
+                games: (0..2).map(|_| None).collect(),
+                routes: &routes,
+                account_caps: Arc::default(),
+                ids,
+                capacity: 2,
+                compression: Compression::Raw,
+                data_root: crate::data_source::DataRoot::legacy("unused fixture directory"),
+                runtime_profile: RuntimeProfile::legacy_114d(),
+                forced_seed: 1,
+                soj: None,
+                spare: None,
+            };
+
+            pool.create_link_game(&mut control, 31, Ok(make_request(301, "Live"))).unwrap();
+            let (open, req_id, result, gameid) = fixture.next_open_and_reply();
+            assert_eq!((open.game_uid, open.local_id, req_id, result, gameid), (301, 65_534, 31, SUCCESS, 65_534));
+
+            let trigger = stop.clone();
+            let requester = scope.spawn(move || {
+                thread::sleep(Duration::from_millis(25));
+                trigger.request_stop();
+            });
+            let polled = pool.poll(&mut control, &tables, stop_at, || false);
+            requester.join().unwrap();
+            let finished = pool.finish(&mut control);
+            assert!(control.link.as_ref().unwrap().draining);
+            polled.and(finished)
+        });
+        assert!(served.is_ok());
+
+        let late_request = make_request(302, "AfterStop");
+        fixture.send_create_request(32, &late_request);
+        let mut host = control.link.take().unwrap();
+        let shutting_down = thread::spawn(move || link_mode::shutdown(Some(&mut host), || {}));
+        assert_eq!(fixture.expect_reply_ignoring_closes(), (32, SERVER_FULL, 0));
+        fixture.commit_pending_save();
+        fixture.expect_goodbye_and_ack();
+        let (drained, exit) = shutting_down.join().unwrap();
+        assert_eq!(link_mode::settle(served, drained, exit).unwrap(), None);
+
+        // Link supersede (exit 75) still wins even if the local stop handle is also requested.
+        let (superseded_fixture, superseded_host) = link_mode::tests::DrainingLinkFixture::start(65_533);
+        let (mut superseded_control, _) = pool_test_control(2);
+        superseded_fixture.supersede();
+        let superseded_stop = StopHandle::default();
+        superseded_stop.request_stop();
+        let superseded_stop_at = StopAt { at: None, input_end: None, stop: Some(&superseded_stop) };
+        let (ids, _) = GameIdPool::new(65_533, GameCount::Unlimited).unwrap();
+        let routes = LogonRoutes::default();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while superseded_host.backend.exit_reason().is_none() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        superseded_control.link = Some(superseded_host);
+        let served = thread::scope(|scope| {
+            let mut pool = LivePool {
+                scope,
+                tables: &tables,
+                games: (0..2).map(|_| None).collect(),
+                routes: &routes,
+                account_caps: Arc::default(),
+                ids,
+                capacity: 2,
+                compression: Compression::Raw,
+                data_root: crate::data_source::DataRoot::legacy("unused fixture directory"),
+                runtime_profile: RuntimeProfile::legacy_114d(),
+                forced_seed: 1,
+                soj: None,
+                spare: None,
+            };
+            let polled = pool.poll(&mut superseded_control, &tables, superseded_stop_at, || false);
+            let finished = pool.finish(&mut superseded_control);
+            polled.and(finished)
+        });
+        let (drained, exit) = link_mode::shutdown(superseded_control.link.as_mut(), || {});
+        assert_eq!(link_mode::settle(served, drained, exit).unwrap().map(|e| e.code), Some(75));
     }
 }
