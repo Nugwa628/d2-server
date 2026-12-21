@@ -40,6 +40,7 @@ use crate::{
 #[cfg(test)]
 use crate::tick::TickGate;
 
+mod backend;
 mod catalogue;
 mod live_pool;
 mod membership;
@@ -48,9 +49,9 @@ mod soj;
 mod store;
 mod wire;
 
+use backend::{LoadedCharacter, RealmBackend, RespRealmBackend, SaveOutcome};
 use catalogue::Catalogue;
 use membership::{Event, Ledger, Member};
-use store::{LoadedCharacter, SaveOutcome, Store};
 use wire::{DecodedRequest, Join, Request, RequestKind};
 
 /// The admission probe's game slots.
@@ -352,7 +353,7 @@ struct CapturedSave {
 
 struct CommittedSave {
     peer: Peer,
-    stash: Option<store::LoadedStash>,
+    stash: Option<backend::LoadedStash>,
     fence: SaveFence,
     /// The revision and blob of the last confirmed write fence the next store request.
     revision: u64,
@@ -740,7 +741,7 @@ struct Game {
 }
 
 struct Control {
-    store: Store,
+    backend: Box<dyn RealmBackend>,
     shared_stash: bool,
     gsid: u32,
     heartbeat: GsRecord,
@@ -866,11 +867,11 @@ pub fn serve_with_options(
     let mut control = Control {
         endpoint,
         shared_stash,
-        store: if data_root.is_native_d2r() {
-            Store::new_native(config.store_addr)
+        backend: Box::new(if data_root.is_native_d2r() {
+            RespRealmBackend::new_native(config.store_addr)
         } else {
-            Store::new(config.store_addr)
-        },
+            RespRealmBackend::new(config.store_addr)
+        }),
         gsid: config.gsid,
         heartbeat,
         event_sequence: 0,
@@ -1445,7 +1446,7 @@ impl ClaimedCharacter<Admission> {
         let stash = if self.application.stash().is_some() {
             let (version, bytes) = self.application.stash_mut()?.baseline.take()
                 .ok_or_else(|| io::Error::other("shared realm character has no account fence"))?;
-            Some(store::LoadedStash { version, bytes })
+            Some(backend::LoadedStash { version, bytes })
         } else {
             None
         };
@@ -1683,7 +1684,7 @@ impl Control {
                 if should_stop(Instant::now())? {
                     return Ok(());
                 }
-                let Some(packet) = self.store.pop_request(self.gsid)? else {
+                let Some(packet) = self.backend.pop_request(self.gsid)? else {
                     break;
                 };
                 self.handle(game, &packet, tables, seats)?;
@@ -1701,7 +1702,7 @@ impl Control {
         match decoded {
             Ok(DecodedRequest::Request(request)) => Ok(Some(request)),
             Ok(DecodedRequest::Refused { seqno, reply }) => {
-                self.store.put_reply(seqno, &reply).map(|()| None)
+                self.backend.put_reply(seqno, &reply).map(|()| None)
             }
             Ok(DecodedRequest::Ignored) => Ok(None),
             Err(error) => {
@@ -1741,7 +1742,7 @@ impl Control {
             }
             RequestKind::Join(join) => return game.offer(self, &request, join, tables, seats),
         };
-        self.store
+        self.backend
             .put_reply(request.seqno, &request.reply(result, game.game_id))?;
         if let Some(create) = created {
             if let Some(catalogue) = &self.catalogue {
@@ -1753,8 +1754,8 @@ impl Control {
     }
 
     fn publish(&mut self) -> io::Result<()> {
-        self.store
-            .put_heartbeat(
+        self.backend
+            .publish_heartbeat(
                 self.gsid,
                 &wire::encode_heartbeat(&self.heartbeat)?,
                 self.endpoint.as_deref(),
@@ -1791,7 +1792,7 @@ impl Control {
             return Ok(());
         }
         let packets: Vec<&[u8]> = packets.iter().map(Vec::as_slice).collect();
-        self.store.push_events(&packets)
+        self.backend.push_events(&packets)
     }
 
     /// Holds the events of the exit path until [`Control::end_exit`].
@@ -1806,7 +1807,7 @@ impl Control {
         let held = self.exit_events.take().unwrap_or_default();
         let packets: Vec<&[u8]> = held.iter().map(Vec::as_slice).collect();
         let heartbeat = wire::encode_heartbeat(&self.heartbeat)?;
-        self.store
+        self.backend
             .push_events_and_heartbeat(&packets, self.gsid, &heartbeat, self.endpoint.as_deref())
     }
 
@@ -1855,7 +1856,7 @@ impl HostedGame {
             let published =
                 bank.acknowledge_offer(offer, join, Instant::now, seats.promotion, || {
                     control
-                        .store
+                        .backend
                         .put_reply(request.seqno, &request.reply(SUCCESS, self.game_id))
                 })?;
             let closed = bank.closed;
@@ -1871,7 +1872,7 @@ impl HostedGame {
             }
         }
         control
-            .store
+            .backend
             .put_reply(request.seqno, &request.reply(REFUSED, self.game_id))
     }
 
@@ -1897,7 +1898,7 @@ impl HostedGame {
             return Ok(None);
         };
         let lookup = control
-            .store
+            .backend
             .load_character(join.account.as_bytes(), join.character.as_bytes());
         let Some(save) = save_for_offer(lookup) else {
             return Ok(None);
@@ -1925,7 +1926,7 @@ impl HostedGame {
         };
         if control.shared_stash {
             let Some(original) = saved.baseline.as_deref() else { return Ok(None) };
-            let pair = control.store.load_pair(join.account.as_bytes(), join.character.as_bytes(), saved.revision, original);
+            let pair = control.backend.load_pair(join.account.as_bytes(), join.character.as_bytes(), saved.revision, original);
             let Ok(Some(stash)) = pair else {
                 eprintln!("realm refused unavailable or changed account storage");
                 return Ok(None);
@@ -1972,7 +1973,7 @@ impl HostedGame {
             } => {
                 if let Some(entitlements) = verified_entitlements {
                     let _ = control
-                        .store
+                        .backend
                         .put_account_entitlements(member.account.as_bytes(), entitlements);
                 }
                 let bank = seats.current()?;
@@ -2011,7 +2012,7 @@ impl HostedGame {
                     .map(|_| ());
             }
             Lifecycle::SojOccupied(entry) => {
-                return entry.resolve(|scope| soj::retry(|| control.store.soj_enroll(scope)));
+                return entry.resolve(|scope| soj::retry(|| control.backend.soj_enroll(scope)));
             }
             Lifecycle::Retired(peer) => {
                 let mut bank = seats.current()?;
@@ -2085,16 +2086,16 @@ impl HostedGame {
                 let sale = contribution.as_ref().map(|(c, _)| (c.scope, c.sale));
                 let force = action || sale.is_some() || previous.bytes.as_slice() != image.bytes.as_ref();
                 let outcome = committed.commit_image(&save, force, |revision, baseline, bytes| {
-                    let result = control.store.save_pair(account, character, revision, baseline,
+                    let result = control.backend.save_pair(account, character, revision, baseline,
                         bytes, &previous, &image.bytes, sale)?;
                     Ok(match result {
-                        store::PairSaveOutcome::Stored { character, stash } => {
+                        backend::PairSaveOutcome::Stored { character, stash } => {
                             self.membership.record_save(save.peer, bytes);
                             previous.version = stash;
                             previous.bytes = image.bytes.to_vec();
                             SaveOutcome::Stored(character)
                         }
-                        store::PairSaveOutcome::Stale => SaveOutcome::Stale,
+                        backend::PairSaveOutcome::Stale => SaveOutcome::Stale,
                     })
                 });
                 // A failed paired write retires both fences. A later cleanup must
@@ -2113,7 +2114,7 @@ impl HostedGame {
         } else if let Some((contribution, _)) = &contribution {
             committed.commit_sale(&save, |revision, baseline, bytes| {
                 self.membership.record_save(save.peer, bytes);
-                control.store.save_character_with_soj(
+                control.backend.save_character_with_soj(
                     account, character, revision, baseline, bytes,
                     contribution.scope, contribution.sale,
                 )
@@ -2121,7 +2122,7 @@ impl HostedGame {
         } else {
             committed.commit(&save, |revision, baseline, bytes| {
                 self.membership.record_save(save.peer, bytes);
-                control.store.save_character(account, character, revision, baseline, bytes)
+                control.backend.save_character(account, character, revision, baseline, bytes)
             })
         };
         if contribution.is_some() && !matches!(&result, CommitResult::Stored(_)) {
@@ -3283,7 +3284,7 @@ fn invalid_input(message: &str) -> io::Error {
 mod tests {
     use std::{cell::Cell, time::UNIX_EPOCH};
 
-    use super::*;
+    use super::{store::Store, *};
     use d2_save::save_header::{HEADER_LEN, MAGIC, VERSION, checksum};
     use d2_gs::{d2gs::GameLogon, d2gs_messages::ClientMessage};
 
@@ -3913,11 +3914,11 @@ mod tests {
         let initial_rev = TEST_REVISION.to_string();
 
         let mut control = Control {
-            store: Store::new(test_store.address()),
+            backend: Box::new(RespRealmBackend::new(test_store.address())),
             ..offline_control()
         };
-        control
-            .store
+        let mut seed = Store::new(test_store.address());
+        seed
             .command(&[b"SET", save_key.as_bytes(), &baseline], |reader| {
                 let mut line = String::new();
                 reader.read_line(&mut line)?;
@@ -3925,8 +3926,7 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-        control
-            .store
+        seed
             .command(&[b"SET", version_key.as_bytes(), initial_rev.as_bytes()], |reader| {
                 let mut line = String::new();
                 reader.read_line(&mut line)?;
@@ -3993,7 +3993,7 @@ mod tests {
         assert!(!capture.death_pending.load(Ordering::Acquire));
 
         let loaded = control
-            .store
+            .backend
             .load_character(account, character)
             .unwrap()
             .expect("saved character in test store");
@@ -4005,7 +4005,7 @@ mod tests {
         assert!(capture.relay_death(&sender, deferred).unwrap().is_none());
         game.drain_lifecycle(&mut control, &seats).unwrap();
         let loaded = control
-            .store
+            .backend
             .load_character(account, character)
             .unwrap()
             .expect("updated character in test store");
@@ -4106,7 +4106,7 @@ mod tests {
     fn offline_control() -> Control {
         Control {
             shared_stash: false,
-            store: Store::new(SocketAddr::from(([127, 0, 0, 1], 0))),
+            backend: Box::new(RespRealmBackend::new(SocketAddr::from(([127, 0, 0, 1], 0)))),
             gsid: 1,
             heartbeat: GsRecord {
                 ip: [127, 0, 0, 1],

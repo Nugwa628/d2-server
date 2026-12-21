@@ -172,7 +172,7 @@ impl Pool<'_> {
                 if should_stop() || self.maintain(control)? {
                     return Ok(());
                 }
-                let Some(packet) = control.store.pop_request(control.gsid)? else {
+                let Some(packet) = control.backend.pop_request(control.gsid)? else {
                     break;
                 };
                 self.handle(control, &packet, tables)?;
@@ -194,12 +194,12 @@ impl Pool<'_> {
             RequestKind::Create(create) => {
                 let Some(slot) = self.games.iter().position(Option::is_none) else {
                     return control
-                        .store
+                        .backend
                         .put_reply(request.seqno, &request.reply(SERVER_FULL, 0));
                 };
                 let Some(id) = self.ids.next() else {
                     return control
-                        .store
+                        .backend
                         .put_reply(request.seqno, &request.reply(SERVER_FULL, 0));
                 };
                 let game = PoolGame::new(slot, id, self.capacity, create);
@@ -209,7 +209,7 @@ impl Pool<'_> {
                 self.games[slot] = Some(game);
                 self.claims.lock().map_err(|_| registry_error())?[slot] = Some(claim);
                 control
-                    .store
+                    .backend
                     .put_reply(request.seqno, &request.reply(SUCCESS, id))?;
                 if let Some(catalogue) = &control.catalogue {
                     catalogue.publish(slot, id, &create.game_name, create.password.is_empty());
@@ -222,7 +222,7 @@ impl Pool<'_> {
                     entry.claim.game_id == join.game_id && entry.claim.game_id == join.token
                 }) else {
                     return control
-                        .store
+                        .backend
                         .put_reply(request.seqno, &request.reply(REFUSED, 0));
                 };
                 let seats = ControlSeats {

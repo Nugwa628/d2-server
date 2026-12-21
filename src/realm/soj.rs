@@ -13,8 +13,9 @@ use std::{
 };
 
 use super::{
-    Lifecycle, LiveWorld, Peer, relay_lifecycle,
-    store::{SojCursor, SojSale, SojScope, Store},
+    Lifecycle, LiveWorld, Peer,
+    backend::{RealmBackend, SojCursor, SojSale, SojScope},
+    relay_lifecycle,
     wire::Create,
 };
 
@@ -96,7 +97,7 @@ impl Relay {
 
     pub(super) fn enroll(
         &self,
-        store: &mut Store,
+        store: &mut dyn RealmBackend,
         create: &Create,
     ) -> io::Result<(Subscription, Participant)> {
         let scope = SojScope {
@@ -140,7 +141,7 @@ impl Relay {
 
     pub(super) fn poll<'a>(
         &mut self,
-        store: &mut Store,
+        store: &mut dyn RealmBackend,
         games: impl Iterator<Item = &'a mut Subscription>,
     ) -> io::Result<()> {
         if Instant::now() < self.next_poll {

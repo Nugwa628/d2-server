@@ -7,15 +7,18 @@ use std::{
 
 use d2_realm::control::{GS_ENDPOINT_MAX_BYTES, gs_endpoint_key};
 
-use super::wire::valid_identity;
+use super::{
+    backend::{
+        LoadedCharacter, LoadedStash, PairSaveOutcome, SaveOutcome, SojCursor, SojSale, SojScope,
+    },
+    wire::valid_identity,
+};
 
 mod pair;
 mod soj;
 #[cfg(test)]
 #[allow(dead_code)]
 pub(super) mod test_store;
-pub(super) use pair::{LoadedStash, PairSaveOutcome};
-pub(super) use soj::{SojCursor, SojSale, SojScope};
 
 /// Connecting and handing a request to the socket.
 const TIMEOUT: Duration = Duration::from_secs(2);
@@ -62,17 +65,6 @@ redis.call('SADD', KEYS[3], ARGV[2])
 redis.call('SADD', KEYS[4], ARGV[3])
 return redis.call('GET', KEYS[2])
 "#;
-
-pub(super) struct LoadedCharacter {
-    pub(super) version: u64,
-    pub(super) bytes: Vec<u8>,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub(super) enum SaveOutcome {
-    Stored(u64),
-    Stale,
-}
 
 pub(super) struct Store {
     address: SocketAddr,

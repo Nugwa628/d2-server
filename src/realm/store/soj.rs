@@ -8,37 +8,14 @@ use std::{
 };
 
 use super::{
-    BulkReply, SAVE_CHARACTER, SaveOutcome, Store, decimal, invalid_input, invalid_response,
-    read_bulk, read_line, read_save_outcome,
+    BulkReply, SAVE_CHARACTER, SaveOutcome, SojCursor, SojSale, SojScope, Store, decimal,
+    invalid_input, invalid_response, read_bulk, read_line, read_save_outcome,
 };
 
 #[cfg(test)]
 mod tests;
 
 const PAGE: u32 = 64;
-
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub(in crate::realm) struct SojScope {
-    pub expansion: bool,
-    pub ladder: bool,
-    pub hardcore: bool,
-}
-
-/// Assign a unique ID before the first attempt and keep all three fields stable on retry.
-/// The first contribution to a cycle selects its threshold for the entire partition.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(in crate::realm) struct SojSale {
-    pub id: u128,
-    pub weight: u32,
-    pub threshold: u32,
-}
-
-/// The raw number of sales and number of thresholds crossed through this sale, in one scope.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(in crate::realm) struct SojCursor {
-    pub sold: u32,
-    pub epoch: u32,
-}
 
 impl SojSale {
     pub(super) fn args(self) -> io::Result<[String; 3]> {

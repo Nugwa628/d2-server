@@ -6,25 +6,12 @@ use d2_bnet::mcp_client::char_flags;
 use d2_save::d2r::game_version;
 
 use super::{
-    BulkReply, NATIVE_CHARACTER_LENGTH, SojSale, SojScope, Store, character_keys, decimal,
-    invalid_input, invalid_response, read_bulk, read_line,
+    BulkReply, LoadedStash, NATIVE_CHARACTER_LENGTH, PairSaveOutcome, SojSale, SojScope, Store,
+    character_keys, decimal, invalid_input, invalid_response, read_bulk, read_line,
 };
 
 #[cfg(test)]
 mod tests;
-
-#[derive(Debug, PartialEq, Eq)]
-pub(in crate::realm) struct LoadedStash {
-    /// Zero and an empty image together represent an account without a stash.
-    pub version: u64,
-    pub bytes: Vec<u8>,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub(in crate::realm) enum PairSaveOutcome {
-    Stored { character: u64, stash: u64 },
-    Stale,
-}
 
 /// Fixed header length and `ladder_v104.game_version` byte offset in a v105 `.d2s` save.
 const V105_HEADER_LEN: usize = 403;

@@ -189,13 +189,13 @@ impl<'scope, 'env> LivePool<'scope, 'env> {
                     .iter_mut()
                     .flatten()
                     .filter_map(|game| game.subscription.as_mut());
-                relay.poll(&mut control.store, games)?;
+                relay.poll(control.backend.as_mut(), games)?;
             }
             for _ in 0..REQUESTS_PER_PASS {
                 if should_stop() || self.maintain(control)? {
                     return Ok(());
                 }
-                let Some(packet) = control.store.pop_request(control.gsid)? else {
+                let Some(packet) = control.backend.pop_request(control.gsid)? else {
                     break;
                 };
                 self.handle(control, &packet, tables)?;
@@ -226,12 +226,12 @@ impl<'scope, 'env> LivePool<'scope, 'env> {
                 let slot = self.games.iter().position(Option::is_none);
                 let (Some(slot), false) = (slot, name_taken) else {
                     return control
-                        .store
+                        .backend
                         .put_reply(request.seqno, &request.reply(SERVER_FULL, 0));
                 };
                 let Some(game_id) = self.ids.next() else {
                     return control
-                        .store
+                        .backend
                         .put_reply(request.seqno, &request.reply(SERVER_FULL, 0));
                 };
                 let game = self.create(game_id, create, control)?;
@@ -239,7 +239,7 @@ impl<'scope, 'env> LivePool<'scope, 'env> {
                 // closes it.
                 self.games[slot] = Some(game);
                 control
-                    .store
+                    .backend
                     .put_reply(request.seqno, &request.reply(SUCCESS, game_id))?;
                 if let Some(catalogue) = &control.catalogue {
                     catalogue.publish_free(game_id, &create.game_name, create.password.is_empty());
@@ -252,7 +252,7 @@ impl<'scope, 'env> LivePool<'scope, 'env> {
                     game.shared.game_id == join.game_id && game.shared.game_id == join.token
                 }) else {
                     return control
-                        .store
+                        .backend
                         .put_reply(request.seqno, &request.reply(REFUSED, 0));
                 };
                 let seats = game.shared.seats(&game.events);
@@ -273,7 +273,7 @@ impl<'scope, 'env> LivePool<'scope, 'env> {
         let (subscription, participant) = self
             .soj
             .as_ref()
-            .map(|relay| relay.enroll(&mut control.store, create))
+            .map(|relay| relay.enroll(control.backend.as_mut(), create))
             .transpose()?
             .unzip();
         let catalogue = control.catalogue.clone();
