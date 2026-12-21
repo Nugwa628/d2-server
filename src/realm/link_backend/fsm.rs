@@ -204,6 +204,13 @@ pub(crate) enum LinkSignal {
         reason: u32,
         message: String,
     },
+    /// The hub's answer to a Stone of Jordan enroll or poll of this game.
+    SojAnswer {
+        game_uid: u64,
+        seq: u64,
+        sold_total: u64,
+        spawned: bool,
+    },
     Exit(ExitReason),
 }
 
@@ -310,7 +317,6 @@ pub(crate) struct LinkCore<C: FenceClock> {
     pub(super) tickets: TicketState,
     pub(super) requests: std::collections::VecDeque<RpcBody>,
     pub(super) outcomes: BTreeMap<(u64, u64), SeatOutcome>,
-    pub(super) soj_answers: std::collections::VecDeque<ControlFrame>,
     pub(super) effects: Vec<Effect>,
     goodbye_sent: bool,
 }
@@ -354,7 +360,6 @@ impl<C: FenceClock> LinkCore<C> {
             tickets,
             requests: Default::default(),
             outcomes: BTreeMap::new(),
-            soj_answers: Default::default(),
             effects: Vec::new(),
             goodbye_sent: false,
             cfg,
@@ -865,9 +870,18 @@ impl<C: FenceClock> LinkCore<C> {
             } => {
                 self.on_take_ack(lease_id, lease_epoch, attempt_id, verdict);
             }
-            ControlFrame::SeatAbortAck { .. }
-            | ControlFrame::GoodbyeAck
-            | ControlFrame::SojAnswer { .. } => {
+            ControlFrame::SojAnswer {
+                game_uid,
+                seq,
+                sold_total,
+                spawned,
+            } => self.emit(LinkSignal::SojAnswer {
+                game_uid,
+                seq,
+                sold_total,
+                spawned,
+            }),
+            ControlFrame::SeatAbortAck { .. } | ControlFrame::GoodbyeAck => {
                 self.on_misc_ack(frame);
             }
             ControlFrame::Request(body) => {
@@ -998,12 +1012,7 @@ impl<C: FenceClock> LinkCore<C> {
                 reason: "goodbye",
             });
         }
-        // `SeatAbortAck` needs no action; `SojAnswer` waits in the queue for its caller.
-        if let ControlFrame::SojAnswer { .. } = &frame
-            && self.soj_answers.len() < 64
-        {
-            self.soj_answers.push_back(frame);
-        }
+        // `SeatAbortAck` needs no action.
     }
 }
 

@@ -48,12 +48,12 @@ impl StashImage {
     }
 
     /// A handle with a nonce of its own, and what the controller side has seen of it: `(confirmed, failed)`.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "quic"))]
     pub(crate) fn probe(nonce: u32) -> Self {
         Self { bytes: Vec::new().into(), nonce, confirmed: Arc::default() }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "quic"))]
     pub(crate) fn outcome(&self) -> (bool, bool) {
         (
             self.confirmed.nonce.load(Ordering::Acquire) == self.nonce,

@@ -62,15 +62,6 @@ pub(crate) enum AdmissionError {
     TimedOut,
 }
 
-/// The hub's answer to a Stone of Jordan enroll or poll.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct SojAnswer {
-    pub game_uid: u64,
-    pub seq: u64,
-    pub sold_total: u64,
-    pub spawned: bool,
-}
-
 /// A handle on the running node link; clones share it.
 #[derive(Clone)]
 pub(crate) struct LinkBackend {
@@ -354,60 +345,24 @@ impl LinkBackend {
         }))
     }
 
-    pub(crate) fn soj_enroll_game(
-        &self,
-        lease_id: u64,
-        lease_epoch: u64,
-        game_uid: u64,
-        count: u32,
-        timeout: Duration,
-    ) -> io::Result<SojAnswer> {
+    /// Queues a Stone of Jordan enroll without waiting (false while fenced or down); the answer is a `LinkSignal::SojAnswer`.
+    pub(crate) fn send_soj_enroll(&self, lease_id: u64, lease_epoch: u64, game_uid: u64, count: u32) -> bool {
         self.send_frame(ControlFrame::SojEnroll {
             lease_id,
             lease_epoch,
             game_uid,
             count,
-        })?;
-        self.wait_soj(game_uid, timeout)
+        })
+        .is_ok()
     }
 
-    pub(crate) fn soj_poll_game(
-        &self,
-        game_uid: u64,
-        since_seq: u64,
-        timeout: Duration,
-    ) -> io::Result<SojAnswer> {
+    /// Queues a Stone of Jordan poll without waiting (false while fenced or down); the answer is a `LinkSignal::SojAnswer`.
+    pub(crate) fn send_soj_poll(&self, game_uid: u64, since_seq: u64) -> bool {
         self.send_frame(ControlFrame::SojPoll {
             game_uid,
             since_seq,
-        })?;
-        self.wait_soj(game_uid, timeout)
-    }
-
-    fn wait_soj(&self, game_uid: u64, timeout: Duration) -> io::Result<SojAnswer> {
-        let answer = self.shared().wait_for(timeout, |core| {
-            let at = core.soj_answers.iter().position(
-                |f| matches!(f, ControlFrame::SojAnswer { game_uid: g, .. } if *g == game_uid),
-            )?;
-            core.soj_answers.remove(at)
-        });
-        match answer {
-            Some(ControlFrame::SojAnswer {
-                game_uid,
-                seq,
-                sold_total,
-                spawned,
-            }) => Ok(SojAnswer {
-                game_uid,
-                seq,
-                sold_total,
-                spawned,
-            }),
-            _ => Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "no Stone of Jordan answer from the hub",
-            )),
-        }
+        })
+        .is_ok()
     }
 
     /// Sends `frame` on the welcomed control stream; refused while fenced or unlinked.
@@ -611,7 +566,7 @@ impl RealmBackend for LinkBackend {
         Err(unsupported("a per-seat pair save"))
     }
 
-    /// The hub keys the ledger by game; use [`LinkBackend::soj_enroll_game`].
+    /// The hub keys the ledger by game; use [`LinkBackend::send_soj_enroll`].
     fn soj_enroll(&mut self, _: SojScope) -> io::Result<SojCursor> {
         Err(unsupported("a scope-keyed Stone of Jordan enroll"))
     }

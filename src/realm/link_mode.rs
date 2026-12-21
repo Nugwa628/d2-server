@@ -6,11 +6,13 @@ use std::{
     sync::atomic::AtomicBool,
 };
 
+use d2_bnet::mcp_client::char_flags;
 use d2_link::{
     LinkBundle,
     control::{CreateGameRequest, GameOpen},
     streams::{SaleBlock, SaveReason},
 };
+use d2_realm::control::{ControlPacket, GsControl, encode_gs_control};
 use d2_transport::ServerTrust;
 use sha2::{Digest, Sha256};
 
@@ -35,26 +37,55 @@ const DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
 const DRAIN_SLICE: Duration = Duration::from_millis(100);
 /// How long the goodbye gets to reach the hub before the endpoint closes.
 const GOODBYE_FLUSH: Duration = Duration::from_millis(1_500);
-/// How long a hub answer to a Stone of Jordan enroll or poll may take on the control thread.
-const SOJ_ANSWER_TIMEOUT: Duration = Duration::from_millis(250);
+/// The longest a Stone of Jordan enroll or poll may stay unanswered before the game asks again.
+const SOJ_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+/// The most Stone of Jordan requests in flight at once across the hosted games.
+const MAX_IN_FLIGHT_SOJ_POLLS: usize = 16;
 /// The most sale notices one poll answer turns into.
 const SOJ_PAGE_LIMIT: u64 = 64;
+/// The most notices kept for a game whose mailbox is full.
+const SOJ_READY_LIMIT: usize = 256;
 /// The least time between two polls of one game's Stone of Jordan ledger.
 const SOJ_POLL_INTERVAL: Duration = Duration::from_millis(250);
-/// Event captures the barrier keeps while the hub's queue is full; departures and sales always stay.
-const MAX_PENDING_EVENTS: usize = 4;
 /// Resolved save groups the receipt book remembers for a registration that arrives late.
 const RESOLVED_MEMORY: usize = 64;
-/// The pause between submission retries of a departure the hub's queue could not take yet.
-const PENDING_RETRY_PAUSE: Duration = Duration::from_millis(5);
-/// `Reply.payload` of a refused `CreateGame`.
-const CREATE_REFUSED: u8 = 1;
+/// How long a departure or sale waits at the barrier for the hub's save queue to free a slot.
+const DEPART_BACKPRESSURE_WAIT: Duration = Duration::from_millis(500);
+/// The pause between two tries of a departure or sale the hub's queue could not take yet.
+const BACKPRESSURE_STEP: Duration = Duration::from_millis(5);
+/// `GsControl::GameReply.result` of a `CreateGame` reply, as `d2-gateway` reads it.
+const CREATE_REFUSED: u32 = 1;
+const CREATE_NAME_TAKEN: u32 = 2;
+const CREATE_SERVER_FULL: u32 = 3;
+/// The D2CS <-> D2GS packet type of a create reply.
+const CREATE_REPLY_PACKET: u16 = 0x20;
 
-/// `CreateGameRequest.game_flags` and `GameOpen.game_flags`: bit 0 expansion, bit 1 hardcore, bit 2 ladder, bits 8..16 edition.
-pub(super) const GAME_FLAG_EXPANSION: u32 = 1;
-pub(super) const GAME_FLAG_HARDCORE: u32 = 1 << 1;
-pub(super) const GAME_FLAG_LADDER: u32 = 1 << 2;
-const GAME_FLAG_EDITION_SHIFT: u32 = 8;
+/// `game_flags` as `d2-gateway` packs them: `d2_bnet` character flags in bits 0..16, edition in 16..24, terror opt-in at 24.
+pub(super) const GAME_FLAG_EXPANSION: u32 = char_flags::EXPANSION as u32;
+pub(super) const GAME_FLAG_HARDCORE: u32 = char_flags::HARDCORE as u32;
+pub(super) const GAME_FLAG_LADDER: u32 = char_flags::LADDER as u32;
+const GAME_FLAG_EDITION_SHIFT: u32 = 16;
+pub(super) const GAME_FLAG_TERROR: u32 = 1 << 24;
+
+/// Why a `CreateGame` was not taken.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CreateRefusal {
+    Refused,
+    /// A game of that name is already open.
+    NameTaken,
+    /// This node cannot take another game now, so the gateway asks another one.
+    ServerFull,
+}
+
+impl CreateRefusal {
+    fn result(self) -> u32 {
+        match self {
+            Self::Refused => CREATE_REFUSED,
+            Self::NameTaken => CREATE_NAME_TAKEN,
+            Self::ServerFull => CREATE_SERVER_FULL,
+        }
+    }
+}
 
 /// What a ticket is checked against: a hosted game's settings.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -70,15 +101,35 @@ pub(super) struct HostedGameMeta {
 /// The games this node hosts, by the gateway-reserved `game_uid`.
 pub(super) type HostedGames = Arc<Mutex<BTreeMap<u64, HostedGameMeta>>>;
 
-pub(super) fn create_from_request(request: &CreateGameRequest) -> wire::Create {
-    let flags = request.game_flags;
-    let edition = (flags >> GAME_FLAG_EDITION_SHIFT) as u8;
-    wire::Create {
-        ladder: flags & GAME_FLAG_LADDER != 0,
+/// The settings a `game_flags` word carries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct UnpackedFlags {
+    pub expansion: bool,
+    pub hardcore: bool,
+    pub ladder: bool,
+    /// The native edition, `0` when the creator named none.
+    pub edition: u8,
+    pub terror: bool,
+}
+
+pub(super) fn unpack_game_flags(flags: u32) -> UnpackedFlags {
+    UnpackedFlags {
         expansion: flags & GAME_FLAG_EXPANSION != 0,
-        difficulty: request.difficulty,
         hardcore: flags & GAME_FLAG_HARDCORE != 0,
-        edition: if edition == 0 { LiveGameSettings::default_edition(flags & GAME_FLAG_EXPANSION != 0) } else { edition },
+        ladder: flags & GAME_FLAG_LADDER != 0,
+        edition: ((flags >> GAME_FLAG_EDITION_SHIFT) & 0xff) as u8,
+        terror: flags & GAME_FLAG_TERROR != 0,
+    }
+}
+
+pub(super) fn create_from_request(request: &CreateGameRequest) -> wire::Create {
+    let flags = unpack_game_flags(request.game_flags);
+    wire::Create {
+        ladder: flags.ladder,
+        expansion: flags.expansion,
+        difficulty: request.difficulty,
+        hardcore: flags.hardcore,
+        edition: if flags.edition == 0 { LiveGameSettings::default_edition(flags.expansion) } else { flags.edition },
         game_name: request.name.clone(),
         password: Vec::new(),
         description: Vec::new(),
@@ -125,8 +176,8 @@ pub(super) struct LinkHost {
     /// The hub asked this node to stop taking new games.
     pub(super) draining: bool,
     pub(super) exit: Option<LinkExit>,
-    /// What the frame threads share, by `game_uid`, until the game closes.
-    shared: BTreeMap<u64, Arc<LinkGameShared>>,
+    /// The receipts of every game the hub still knows, which outlive the frame thread until the hub closes or aborts it.
+    receipt_books: BTreeMap<u64, Arc<LinkGameShared>>,
     /// Games opened on the hub that neither closed nor aborted yet.
     open: BTreeSet<u64>,
     /// The hub's Stone of Jordan ledger position, by `game_uid`.
@@ -144,13 +195,26 @@ pub(super) enum Shutdown {
     Exited,
 }
 
-/// The ledger position of one game's Stone of Jordan sales on the hub.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// What the one request in flight to the hub is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SojRequest {
+    Enroll,
+    Poll,
+}
+
+/// The ledger position of one game's Stone of Jordan sales on the hub, and its request in flight.
+#[derive(Default)]
 struct SojProgress {
     since_seq: u64,
     sold: u64,
     epoch: u32,
     next_poll: Option<Instant>,
+    /// At most one enroll or poll is out at a time: the hub's answers carry no request id.
+    flight: Option<(SojRequest, Instant)>,
+    /// First players waiting for the enroll answer; each holds its game's entry until the walk epoch is known.
+    enrolling: Vec<super::soj::Occupied>,
+    /// Notices the hub counted that the game's mailbox has not taken yet.
+    ready: Vec<SojCursor>,
 }
 
 impl SojProgress {
@@ -174,6 +238,38 @@ impl SojProgress {
         }
         self.sold = self.sold.max(sold_total);
         page
+    }
+
+    /// Lets the waiting first players in at the position this node knows.
+    fn resolve_enrolling(&mut self) {
+        let cursor = self.cursor();
+        for entry in self.enrolling.drain(..) {
+            let _ = entry.resolve(|_| Ok(cursor));
+        }
+    }
+
+    /// The request in flight will not be answered (link lost, fenced or too slow): nobody waits for it any more.
+    fn abandon(&mut self) {
+        self.flight = None;
+        self.resolve_enrolling();
+    }
+
+    /// Takes the answer of the request in flight; an answer nobody waits for is dropped.
+    fn on_answer(&mut self, seq: u64, sold_total: u64, spawned: bool) {
+        match self.flight.take().map(|(request, _)| request) {
+            Some(SojRequest::Enroll) => {
+                self.since_seq = self.since_seq.max(seq);
+                self.sold = self.sold.max(sold_total);
+                self.resolve_enrolling();
+            }
+            Some(SojRequest::Poll) => {
+                let page = self.advance(seq, sold_total, spawned);
+                self.ready.extend(page);
+                let excess = self.ready.len().saturating_sub(SOJ_READY_LIMIT);
+                self.ready.drain(..excess);
+            }
+            None => {}
+        }
     }
 }
 
@@ -267,7 +363,7 @@ impl LinkHost {
             games,
             draining: false,
             exit: None,
-            shared: BTreeMap::new(),
+            receipt_books: BTreeMap::new(),
             open: BTreeSet::new(),
             soj: BTreeMap::new(),
         }
@@ -337,6 +433,9 @@ impl LinkHost {
                 break;
             }
         }
+        // Whatever receipt is still waiting now will never resolve.
+        self.retire_all_receipts();
+        self.clear();
         outcome
     }
 
@@ -364,49 +463,73 @@ impl LinkHost {
         }
     }
 
-    /// Follows a game the hub knows: its receipts reach `shared` until the game closes.
+    /// Follows a game the hub knows: its receipts reach the game's book until the hub closes or aborts the game.
     pub(super) fn track(&mut self, game_uid: u64, shared: Arc<LinkGameShared>) {
         self.open.insert(game_uid);
-        self.shared.insert(game_uid, shared);
+        self.receipt_books.insert(game_uid, shared);
         self.soj.entry(game_uid).or_default();
     }
 
-    /// The frame thread of this game has ended: no receipt can matter to it any more.
-    pub(super) fn untrack(&mut self, game_uid: u64) {
+    /// The frame thread ended: no ticket joins the game any more, its receipts stay until the hub closes it.
+    pub(super) fn close_admissions(&mut self, game_uid: u64) {
         self.unregister(game_uid);
         self.soj.remove(&game_uid);
-        if let Some(shared) = self.shared.remove(&game_uid) {
+        match self.backend.close_game(game_uid) {
+            Ok(()) => {}
+            // An aborted game is gone from the link already, with its queued saves.
+            Err(GameError::UnknownGame) => self.retire_receipts(game_uid),
+            Err(error) => {
+                eprintln!("realm link game close refused: {error}; aborting game {game_uid}");
+                self.backend.abort_game(game_uid, "game closed with attached seats");
+                self.retire_receipts(game_uid);
+            }
+        }
+    }
+
+    /// Forgets a game the hub finished with; a handle still waiting then fails.
+    fn retire_receipts(&mut self, game_uid: u64) {
+        self.open.remove(&game_uid);
+        if let Some(shared) = self.receipt_books.remove(&game_uid) {
             shared.fail_receipts();
         }
     }
 
-    fn fail_all_receipts(&mut self) {
-        for shared in self.shared.values() {
+    fn retire_all_receipts(&mut self) {
+        self.open.clear();
+        for shared in std::mem::take(&mut self.receipt_books).into_values() {
             shared.fail_receipts();
         }
+    }
+
+    fn abandon_soj_requests(&mut self) {
+        self.soj.values_mut().for_each(SojProgress::abandon);
     }
 
     /// Takes a link signal into account and says what the games must do about it.
     pub(super) fn apply(&mut self, signal: LinkSignal) -> SignalEffect {
         match signal {
             LinkSignal::GameAborted { game_uid, .. } => {
-                if let Some(shared) = self.shared.get(&game_uid) {
-                    shared.fail_receipts();
-                }
-                self.open.remove(&game_uid);
+                self.retire_receipts(game_uid);
+                self.soj.remove(&game_uid);
                 self.unregister(game_uid);
                 SignalEffect::HaltGame(game_uid)
             }
             LinkSignal::Fenced => {
-                self.fail_all_receipts();
+                self.abandon_soj_requests();
+                self.retire_all_receipts();
                 self.clear();
                 SignalEffect::HaltAll
             }
             LinkSignal::Exit(reason) => {
                 self.exit = Some(LinkExit::from_reason(&reason));
-                self.fail_all_receipts();
+                self.abandon_soj_requests();
+                self.retire_all_receipts();
                 self.clear();
                 SignalEffect::Exit
+            }
+            LinkSignal::LinkLost => {
+                self.abandon_soj_requests();
+                SignalEffect::None
             }
             LinkSignal::Drain { .. } => {
                 self.draining = true;
@@ -414,23 +537,30 @@ impl LinkHost {
             }
             LinkSignal::SeatLost { lease_id, .. } => SignalEffect::LoseSeat(lease_id),
             LinkSignal::SaveCommitted { game_uid, group_id } => {
-                if let Some(shared) = self.shared.get(&game_uid) {
+                if let Some(shared) = self.receipt_books.get(&game_uid) {
                     shared.on_save_committed(group_id);
                 }
                 SignalEffect::None
             }
             LinkSignal::SaveDiscarded { game_uid, group_id } => {
-                if let Some(shared) = self.shared.get(&game_uid) {
+                if let Some(shared) = self.receipt_books.get(&game_uid) {
                     shared.on_save_discarded(group_id);
                 }
                 SignalEffect::None
             }
             LinkSignal::GameClosed { game_uid } => {
-                self.open.remove(&game_uid);
+                self.retire_receipts(game_uid);
+                self.soj.remove(&game_uid);
+                SignalEffect::None
+            }
+            LinkSignal::SojAnswer { game_uid, seq, sold_total, spawned } => {
+                if let Some(progress) = self.soj.get_mut(&game_uid) {
+                    progress.on_answer(seq, sold_total, spawned);
+                    self.soj_step(game_uid, Instant::now());
+                }
                 SignalEffect::None
             }
             LinkSignal::Linked { .. }
-            | LinkSignal::LinkLost
             | LinkSignal::GameOpened { .. }
             | LinkSignal::SeatReleased { .. }
             | LinkSignal::SeatTakeActive { .. } => SignalEffect::None,
@@ -469,50 +599,74 @@ impl LinkHost {
         )
     }
 
-    pub(super) fn refuse_create(&self, request_id: u64) {
-        let _ = self
-            .backend
-            .put_link_reply(request_id, d2_link::control::REQUEST_KIND_CREATE_GAME, vec![CREATE_REFUSED]);
+    pub(super) fn refuse_create(&self, request_id: u64, refusal: CreateRefusal) {
+        let _ = self.backend.put_link_reply(
+            request_id,
+            d2_link::control::REQUEST_KIND_CREATE_GAME,
+            create_refusal_reply(request_id, refusal),
+        );
     }
 
-    /// The Stone of Jordan position of the hosted game `game_id` after its first player entered; never fails.
-    pub(super) fn soj_enroll(&mut self, game_id: u16) -> SojCursor {
-        let Some((game_uid, seat)) = self.soj_game(game_id) else {
-            return SojCursor { sold: 0, epoch: 0 };
+    /// Enrolls the hosted game `game_id` without waiting; `entry` resolves once the hub answered or the request was lost.
+    pub(super) fn soj_enroll(&mut self, game_id: u16, entry: super::soj::Occupied) -> io::Result<()> {
+        let progress = self.soj_game(game_id).and_then(|game_uid| self.soj.get_mut(&game_uid).map(|p| (game_uid, p)));
+        let Some((game_uid, progress)) = progress else {
+            return entry.resolve(|_| Ok(SojCursor { sold: 0, epoch: 0 }));
         };
-        let progress = self.soj.entry(game_uid).or_default();
-        if let Some((lease_id, lease_epoch)) = seat {
-            match self.backend.soj_enroll_game(lease_id, lease_epoch, game_uid, 0, SOJ_ANSWER_TIMEOUT) {
-                Ok(answer) => {
-                    progress.since_seq = progress.since_seq.max(answer.seq);
-                    progress.sold = progress.sold.max(answer.sold_total);
-                }
-                Err(error) => eprintln!("realm link Stone enroll failed: {error}"),
-            }
-        }
-        progress.cursor()
+        progress.enrolling.push(entry);
+        self.soj_step(game_uid, Instant::now());
+        Ok(())
     }
 
-    /// The hosted game's `game_uid` and the lease its first seat holds.
-    fn soj_game(&self, game_id: u16) -> Option<(u64, Option<(u64, u64)>)> {
-        let game_uid = self.games.lock().ok()?.iter().find(|(_, meta)| meta.local_game_id == game_id).map(|(uid, _)| *uid)?;
-        Some((game_uid, self.shared.get(&game_uid).and_then(|shared| shared.soj_seat())))
+    /// The hosted game's `game_uid`.
+    fn soj_game(&self, game_id: u16) -> Option<u64> {
+        self.games.lock().ok()?.iter().find(|(_, meta)| meta.local_game_id == game_id).map(|(uid, _)| *uid)
     }
 
-    /// The new sale notices of `game_uid` since its last poll; a down link yields none and is tried again later.
-    pub(super) fn soj_poll(&mut self, game_uid: u64, now: Instant) -> Vec<SojCursor> {
+    /// The notices the hub counted for `game_uid` since the last call.
+    pub(super) fn take_soj_notices(&mut self, game_uid: u64) -> Vec<SojCursor> {
+        self.soj.get_mut(&game_uid).map(|progress| std::mem::take(&mut progress.ready)).unwrap_or_default()
+    }
+
+    /// Sends what the game's Stone of Jordan ledger needs next, if anything is due; never waits for the hub.
+    pub(super) fn soj_step(&mut self, game_uid: u64, now: Instant) {
+        let seat = self.receipt_books.get(&game_uid).and_then(|shared| shared.soj_seat());
+        let in_flight = self.soj.values().filter(|progress| progress.flight.is_some()).count();
         let Some(progress) = self.soj.get_mut(&game_uid) else {
-            return Vec::new();
+            return;
         };
-        if progress.next_poll.is_some_and(|due| now < due) || !self.backend.fence_guard() {
-            return Vec::new();
+        if progress.flight.is_some_and(|(_, sent)| now.saturating_duration_since(sent) >= SOJ_REQUEST_TIMEOUT) {
+            progress.abandon();
+        }
+        if progress.flight.is_some() {
+            return;
+        }
+        if !progress.enrolling.is_empty() {
+            let sent = seat.is_some_and(|(lease_id, lease_epoch)| self.backend.send_soj_enroll(lease_id, lease_epoch, game_uid, 0));
+            if sent {
+                progress.flight = Some((SojRequest::Enroll, now));
+            } else {
+                progress.resolve_enrolling();
+            }
+            return;
+        }
+        if progress.next_poll.is_some_and(|due| now < due) || in_flight >= MAX_IN_FLIGHT_SOJ_POLLS {
+            return;
         }
         progress.next_poll = Some(now + SOJ_POLL_INTERVAL);
-        match self.backend.soj_poll_game(game_uid, progress.since_seq, SOJ_ANSWER_TIMEOUT) {
-            Ok(answer) => progress.advance(answer.seq, answer.sold_total, answer.spawned),
-            Err(_) => Vec::new(),
+        if self.backend.send_soj_poll(game_uid, progress.since_seq) {
+            progress.flight = Some((SojRequest::Poll, now));
         }
     }
+}
+
+/// The `GameReply` a refused `CreateGame` is answered with: the result `d2-gateway` decodes as a refusal.
+fn create_refusal_reply(request_id: u64, refusal: CreateRefusal) -> Vec<u8> {
+    encode_gs_control(&ControlPacket {
+        packet_type: CREATE_REPLY_PACKET,
+        seqno: u32::try_from(request_id).unwrap_or_default(),
+        body: GsControl::GameReply { result: refusal.result(), gameid: 0 },
+    })
 }
 
 /// The edition bits (`1 << (edition - 1)`) of the native editions this node hosts: classic, expansion and Reign of the Warlock.
@@ -861,30 +1015,42 @@ pub(super) struct LinkSeat {
     live: bool,
 }
 
-/// A whole-game capture the hub's queue could not take yet, with everything that must not be lost.
-pub(super) struct PendingCapture {
+/// One whole-game capture on its way into the hub's save queue.
+struct Capture {
     reason: SaveReason,
     sealed: Vec<Sealed>,
-    /// The leaving seat's lease: its final image stays here until the hub accepts it.
+    /// The leaving seat's lease: its image is final.
     depart: Option<u64>,
 }
 
-impl PendingCapture {
+impl Capture {
     fn fail(self) {
         self.sealed.into_iter().for_each(Sealed::fail);
     }
+
+    /// The capture did not enter the queue: its handles fail, except a periodic capture's, which just lapse.
+    fn lapse(self) {
+        if self.reason != SaveReason::Periodic {
+            self.fail();
+        }
+    }
+
+    /// A departure or a sale cannot be sealed again later, so it must enter the queue or give the game up.
+    fn must_enter(&self) -> bool {
+        self.depart.is_some() || self.sealed.iter().any(|s| s.sale.is_some())
+    }
 }
 
-/// The save-group barrier of one link game: what the frame thread knows of the hub's view of its seats.
+/// The save-group barrier of one link game; the hub's per-game queue is the only queue, so nothing is held back here.
 pub(super) struct LinkBarrier {
     pub(super) link: LinkBackend,
     pub(super) game_uid: u64,
     pub(super) shared: Arc<LinkGameShared>,
     pub(super) seats: [Option<LinkSeat>; MAX_REALM_SEATS],
-    /// Captures the link refused for a full queue, oldest first.
-    pending_captures: VecDeque<PendingCapture>,
-    /// A capture whose sealing failed: the next barrier seals again.
+    /// A capture whose sealing or queueing failed: the next barrier seals it again.
     retry_seal: Option<SaveReason>,
+    /// How long a departure or sale waits for a free slot in the hub's queue.
+    backpressure_wait: Duration,
 }
 
 /// A link game as its frame thread sees it.
@@ -929,8 +1095,8 @@ impl LinkBarrier {
             game_uid,
             shared,
             seats: [const { None }; MAX_REALM_SEATS],
-            pending_captures: VecDeque::new(),
             retry_seal: None,
+            backpressure_wait: DEPART_BACKPRESSURE_WAIT,
         }
     }
 }
@@ -939,19 +1105,21 @@ impl LinkBarrier {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Submit {
     Done,
-    /// The link fenced: the game stops and saves nothing more.
+    /// The link fenced or the game was given up: the game stops and saves nothing more.
     Stop,
 }
 
 /// How one attempt to hand a capture to the link ended.
 enum Attempt {
     Accepted,
-    /// The hub's queue is full: keep the capture and try again.
+    /// The hub's queue is full.
     Busy,
     Fenced,
-    /// Nothing to send any more: the game or the leaving seat is gone from the link.
-    Void,
-    /// The images did not fit the hub's seats and cannot be sent as they are.
+    /// The hub holds nothing this capture could be about: no game, no attached seat or no leaving seat.
+    Nothing,
+    /// An attached seat has no image in the capture.
+    Incomplete,
+    /// The hub refused the capture as it is.
     Refused(GameError),
 }
 
@@ -961,156 +1129,111 @@ impl LinkBarrier {
     }
 
     /// One whole-game capture of `sealed`; a dirty-only capture is skipped when nothing changed.
+    /// A departure or sale waits here for a queue slot and gives the game up if none frees; other captures never queue here.
     pub(super) fn submit(&mut self, reason: SaveReason, sealed: Vec<Sealed>, depart: Option<u64>, dirty_only: bool) -> Submit {
+        let mut capture = Capture { reason, sealed, depart };
         if self.halted() {
-            sealed.into_iter().for_each(Sealed::fail);
-            self.halt_pending();
+            capture.fail();
             return Submit::Done;
         }
-        if dirty_only && !sealed.iter().any(|s| s.dirty) {
-            return self.drain_pending();
+        if dirty_only && !capture.sealed.iter().any(|s| s.dirty) {
+            return Submit::Done;
         }
-        // A periodic capture behind a stuck one adds nothing: the next one carries more.
-        if reason == SaveReason::Periodic && !self.pending_captures.is_empty() {
-            return self.drain_pending();
-        }
-        let capture = PendingCapture { reason, sealed, depart };
-        if !self.pending_captures.is_empty() {
-            self.retain(capture);
-            return self.drain_pending();
-        }
-        self.send_or_retain(capture)
-    }
-
-    fn send_or_retain(&mut self, mut capture: PendingCapture) -> Submit {
-        match self.attempt(&mut capture, false) {
-            Attempt::Accepted | Attempt::Void => Submit::Done,
-            Attempt::Busy => {
-                self.retain(capture);
-                Submit::Done
-            }
-            Attempt::Fenced => {
-                capture.fail();
-                self.halt_pending();
-                Submit::Stop
-            }
-            Attempt::Refused(error) => {
-                self.refused(capture, &error);
-                Submit::Done
-            }
-        }
-    }
-
-    /// Keeps a refused capture for the next barrier: departures and sales always, other events up to a bound.
-    fn retain(&mut self, capture: PendingCapture) {
-        let must_keep = capture.depart.is_some() || capture.sealed.iter().any(|s| s.sale.is_some());
-        let events = self.pending_captures.iter().filter(|c| c.depart.is_none()).count();
-        if capture.reason == SaveReason::Periodic || (!must_keep && events >= MAX_PENDING_EVENTS) {
-            return;
-        }
-        self.pending_captures.push_back(capture);
-    }
-
-    /// A capture the hub cannot take as it is: its handles fail, and a departure that can never be retried aborts the game.
-    fn refused(&mut self, capture: PendingCapture, error: &GameError) {
-        eprintln!("realm link capture refused: {error}");
-        if capture.depart.is_some() {
-            self.link.abort_game(self.game_uid, "departure capture refused");
-            self.shared.abort();
-        }
-        capture.fail();
-    }
-
-    /// Hands the pending captures to the link in order, stopping at the first one the queue cannot take.
-    pub(super) fn drain_pending(&mut self) -> Submit {
-        while let Some(mut head) = self.pending_captures.pop_front() {
-            if self.halted() {
-                head.fail();
-                self.halt_pending();
-                return Submit::Done;
-            }
-            match self.attempt(&mut head, true) {
-                Attempt::Accepted | Attempt::Void => {}
+        let until = Instant::now() + self.backpressure_wait;
+        loop {
+            match self.attempt(&mut capture) {
+                Attempt::Accepted => return Submit::Done,
+                Attempt::Busy if capture.must_enter() => {
+                    if self.halted() || Instant::now() >= until {
+                        return self.give_up(capture, "capture could not enter the hub's save queue in time");
+                    }
+                    thread::sleep(BACKPRESSURE_STEP);
+                }
                 Attempt::Busy => {
-                    self.pending_captures.push_front(head);
+                    self.retry_event(capture);
                     return Submit::Done;
                 }
                 Attempt::Fenced => {
-                    head.fail();
-                    self.halt_pending();
+                    capture.fail();
+                    self.shared.abort();
                     return Submit::Stop;
                 }
-                Attempt::Refused(error) => self.refused(head, &error),
+                Attempt::Nothing if capture.must_enter() => return self.give_up(capture, "capture has no seat left on the link"),
+                Attempt::Incomplete if capture.must_enter() => return self.give_up(capture, "capture lacks an attached seat's image"),
+                Attempt::Refused(error) if capture.must_enter() => {
+                    eprintln!("realm link capture refused: {error}");
+                    return self.give_up(capture, "capture refused by the link");
+                }
+                Attempt::Nothing => {
+                    capture.lapse();
+                    return Submit::Done;
+                }
+                Attempt::Incomplete => {
+                    self.link.capture_failed(self.game_uid);
+                    self.retry_event(capture);
+                    return Submit::Done;
+                }
+                Attempt::Refused(error) => {
+                    eprintln!("realm link capture refused: {error}");
+                    capture.lapse();
+                    return Submit::Done;
+                }
             }
         }
-        Submit::Done
     }
 
-    /// The link is fenced or the game aborted: nothing pending will ever be sent.
-    fn halt_pending(&mut self) {
-        self.pending_captures.drain(..).for_each(PendingCapture::fail);
-    }
-
-    /// Whether a capture is still waiting for the hub's queue.
-    pub(super) fn has_pending(&self) -> bool {
-        !self.pending_captures.is_empty()
-    }
-
-    /// Keeps handing over the pending captures until the hub took them all; a deadline abort leaves no ghost lease.
-    pub(super) fn finish_pending(&mut self, deadline: Duration) {
-        let until = Instant::now() + deadline;
-        while self.has_pending() {
-            if self.drain_pending() == Submit::Stop || !self.has_pending() {
-                return;
+    /// A Stone sale's capture; one that cannot be taken gives the game up, so the changed inventory never persists without it.
+    pub(super) fn submit_sale(&mut self, sealed: io::Result<Vec<Sealed>>) -> Submit {
+        match sealed {
+            Ok(sealed) => self.submit(SaveReason::Sale, sealed, None, false),
+            Err(error) => {
+                eprintln!("realm link sale capture failed: {error}");
+                self.abort_game("stone sale capture failed");
+                Submit::Stop
             }
-            if Instant::now() >= until {
-                eprintln!("realm link: a queued capture was not accepted in time; aborting game {}", self.game_uid);
-                self.link.abort_game(self.game_uid, "pending capture not accepted before shutdown");
-                self.shared.abort();
-                self.halt_pending();
-                return;
-            }
-            thread::sleep(PENDING_RETRY_PAUSE);
         }
     }
 
-    /// Gives up the whole game on the link after a capture that can never be completed.
+    /// An event that did not enter the queue is sealed again at the next barrier.
+    fn retry_event(&mut self, capture: Capture) {
+        let reason = capture.reason;
+        capture.lapse();
+        if reason != SaveReason::Periodic {
+            self.retry_seal = Some(reason);
+        }
+    }
+
+    /// The capture can never enter the queue: its handles fail and the game is given up with no ghost lease.
+    fn give_up(&mut self, capture: Capture, why: &str) -> Submit {
+        eprintln!("realm link: {why}; aborting game {}", self.game_uid);
+        capture.fail();
+        self.abort_game(why);
+        Submit::Stop
+    }
+
+    /// Gives the whole game up on the link: no capture of it can run after this.
     pub(super) fn abort_game(&mut self, reason: &str) {
-        self.link.capture_failed(self.game_uid);
-        self.link.abort_game(self.game_uid, reason);
         self.shared.abort();
-        self.halt_pending();
+        self.link.abort_game(self.game_uid, reason);
     }
 
     /// Rolls a seat back whose attachment could not be completed on this side.
     pub(super) fn rollback_attach(&mut self) {
-        self.link.abort_game(self.game_uid, "post-attach installation failed");
-        self.shared.abort();
-        self.halt_pending();
+        self.abort_game("post-attach installation failed");
     }
 
-    fn attempt(&mut self, capture: &mut PendingCapture, refill: bool) -> Attempt {
+    fn attempt(&mut self, capture: &mut Capture) -> Attempt {
         let Some(view) = self.link.game_view(self.game_uid) else {
-            return Attempt::Void;
+            return Attempt::Nothing;
         };
         let required: Vec<u64> = view.seats.iter().filter(|s| s.pending_final.is_none()).map(|s| s.lease_id).collect();
         if required.is_empty() || capture.depart.is_some_and(|lease| !required.contains(&lease)) {
-            return Attempt::Void;
+            return Attempt::Nothing;
         }
+        // A seat that already departed is final on the hub: its image is no part of later groups.
         capture.sealed.retain(|s| required.contains(&s.lease_id));
-        for lease in &required {
-            if capture.sealed.iter().any(|s| s.lease_id == *lease) {
-                continue;
-            }
-            // A seat that attached while the capture waited is sealed at its last handed-over image.
-            let baseline = refill.then(|| self.seats.iter().flatten().find(|seat| seat.lease_id == *lease)).flatten();
-            match baseline {
-                Some(seat) => capture.sealed.push(Sealed::unchanged(seat)),
-                None => {
-                    self.link.capture_failed(self.game_uid);
-                    return Attempt::Void;
-                }
-            }
+        if required.iter().any(|lease| !capture.sealed.iter().any(|s| s.lease_id == *lease)) {
+            return Attempt::Incomplete;
         }
         let images = capture
             .sealed
@@ -1133,13 +1256,13 @@ impl LinkBarrier {
             }
             Err(GameError::QueueFull | GameError::TooManyQueuedBytes) => Attempt::Busy,
             Err(GameError::Fenced) => Attempt::Fenced,
-            Err(GameError::UnknownGame | GameError::NoSeats | GameError::UnknownSeat) => Attempt::Void,
+            Err(GameError::UnknownGame | GameError::NoSeats | GameError::UnknownSeat) => Attempt::Nothing,
             Err(error) => Attempt::Refused(error),
         }
     }
 
     /// The link queued the group: its images are the next baseline and its handles wait for the hub's receipt.
-    fn accepted(&mut self, group_id: [u8; 16], capture: &mut PendingCapture) {
+    fn accepted(&mut self, group_id: [u8; 16], capture: &mut Capture) {
         let mut receipts = Vec::new();
         for s in std::mem::take(&mut capture.sealed) {
             if let Some(seat) = self.seats.iter_mut().flatten().find(|seat| seat.lease_id == s.lease_id) {
@@ -1479,8 +1602,8 @@ impl RealmApplication<'_> {
         }
     }
 
-    /// A capture that can never complete (a departure): the game is given up so the hub holds no ghost lease.
-    fn link_abort_game(&mut self, why: &str) {
+    /// A capture that can never complete (a departure or a sale): the game is given up so the hub holds no ghost lease.
+    pub(super) fn link_abort_game(&mut self, why: &str) {
         if let Some(game) = self.link.as_mut() {
             game.barrier.abort_game(why);
         }
@@ -1510,30 +1633,31 @@ impl RealmApplication<'_> {
         if self.link_halted() {
             return Ok(());
         }
-        let sealed = self.link_seal_others(Some(index)).and_then(|mut sealed| {
-            let mut own = self.link_seal(index, false)?;
-            own.sale = Some((block, handle));
-            sealed.push(own);
-            Ok(sealed)
-        });
-        match sealed {
-            Ok(sealed) => self.link_submit(SaveReason::Sale, sealed, None, false),
-            Err(error) => {
-                // A sale cannot be sealed again later: dropping its handle makes the seller reload.
-                eprintln!("realm link sale capture failed: {error}");
-                self.link_capture_failed();
-                Ok(())
-            }
+        let sealed = match self.link_seal_others(Some(index)) {
+            Ok(mut sealed) => match self.link_seal(index, false) {
+                Ok(mut own) => {
+                    own.sale = Some((block, handle));
+                    sealed.push(own);
+                    Ok(sealed)
+                }
+                Err(error) => {
+                    sealed.into_iter().for_each(Sealed::fail);
+                    Err(error)
+                }
+            },
+            Err(error) => Err(error),
+        };
+        if let Some(game) = self.link.as_mut()
+            && game.barrier.submit_sale(sealed) == Submit::Stop
+        {
+            self.stop.request_stop();
         }
+        Ok(())
     }
 
-    /// The periodic frame hook: pending captures first, then a retried sealing, else a dirty-only capture on the cadence.
+    /// The periodic frame hook: a retried sealing first, else a dirty-only capture on the cadence.
     pub(super) fn link_checkpoint(&mut self, ordinary: bool) -> io::Result<()> {
         if self.link_halted() {
-            return Ok(());
-        }
-        if self.link.as_mut().is_some_and(|game| game.barrier.drain_pending() == Submit::Stop) {
-            self.stop.request_stop();
             return Ok(());
         }
         if let Some(reason) = self.link.as_mut().and_then(|game| game.barrier.retry_seal.take()) {
@@ -1587,13 +1711,19 @@ impl RealmApplication<'_> {
             return Ok(());
         }
         let reason = if self.stop.is_requested() { SaveReason::Shutdown } else { SaveReason::Leave };
-        let sealed = match survivors {
+        let survivors = match survivors {
             Some(sealed) => Ok(sealed),
             None => self.link_seal_others(Some(index)),
-        }
-        .and_then(|mut sealed| {
-            sealed.push(self.link_seal_leaver(leaver, index)?);
-            Ok(sealed)
+        };
+        let sealed = survivors.and_then(|mut sealed| match self.link_seal_leaver(leaver, index) {
+            Ok(own) => {
+                sealed.push(own);
+                Ok(sealed)
+            }
+            Err(error) => {
+                sealed.into_iter().for_each(Sealed::fail);
+                Err(error)
+            }
         });
         match sealed {
             Ok(sealed) => self.link_submit(reason, sealed, Some(lease_id), false),
@@ -1602,13 +1732,6 @@ impl RealmApplication<'_> {
                 self.link_abort_game("departure capture failed");
                 Ok(())
             }
-        }
-    }
-
-    /// The frame thread is ending: a departure the hub's queue refused is handed over before the thread exits.
-    pub(super) fn link_finish(&mut self) {
-        if let Some(game) = self.link.as_mut() {
-            game.barrier.finish_pending(DRAIN_TIMEOUT);
         }
     }
 }
@@ -1621,6 +1744,7 @@ mod tests {
             ControlFrame, SaveOutcome, SaveReceipt, SaveRejectReason, SeatClaimVerdict, SeatOffer, SeatTakeVerdict,
         },
     };
+    use d2_realm::control::{Dialect, decode_gs_control};
     use d2_tickets::{
         TICKET_TTL_MS, TicketBody, encode_character_name, encode_node_id, identity_ref_from_user_hash, nonce_hash,
     };
@@ -2074,64 +2198,214 @@ mod tests {
         (SaleHandle::new(receipt, participant.contribution(1).unwrap()), waiting)
     }
 
+    fn receipt_for(f: &mut Fixture, group_id: [u8; 16]) {
+        f.conn.send(&ControlFrame::SaveReceipt(SaveReceipt {
+            group_id,
+            outcome: SaveOutcome::Committed,
+            reject_reason: SaveRejectReason::None,
+            revisions: Vec::new(),
+        }));
+    }
+
+    /// Runs a barrier submission on its own thread while the hub commits its oldest unread group, which frees a slot.
+    fn submit_while_hub_commits_oldest(
+        f: &mut Fixture,
+        barrier: &mut LinkBarrier,
+        reason: SaveReason,
+        sealed: Vec<Sealed>,
+        depart: Option<u64>,
+    ) -> Submit {
+        std::thread::scope(|scope| {
+            let submitting = scope.spawn(move || barrier.submit(reason, sealed, depart, false));
+            let oldest = next_group(f);
+            receipt_for(f, oldest.group_id);
+            submitting.join().unwrap()
+        })
+    }
+
+    fn attached_leases(f: &Fixture) -> Vec<u64> {
+        let view = f.node.game_view(GAME).expect("the game is still on the link");
+        view.seats.iter().filter(|seat| seat.pending_final.is_none()).map(|seat| seat.lease_id).collect()
+    }
+
     #[test]
-    fn a_departure_the_full_queue_refuses_is_kept_and_commits_final_once_a_slot_frees() {
+    fn a_departure_waits_at_the_barrier_for_the_hub_queue_and_commits_with_exact_membership() {
         let mut f = linked();
         let mut barrier = two_seat_barrier(&mut f);
-        let mut host = LinkHost::new(f.node.clone(), Arc::clone(&f.games));
         fill_queue(&mut barrier);
 
-        // Seat 1 leaves while all eight slots are taken: its final image waits in the barrier.
+        // Seat 1 leaves while all eight slots are taken: it waits at the barrier, nothing is queued on the side.
         let stash = StashImage::probe(1);
         let mut leaver = sealed(1, &[0xAA; 32], true);
         leaver.stash_handle = Some(stash.clone());
         let leave = vec![leaver, sealed(2, &[2; 32], false)];
-        assert_eq!(barrier.submit(SaveReason::Leave, leave, Some(1), false), Submit::Done);
-        assert!(barrier.has_pending(), "the departure capture must not be lost");
-        let view = f.node.game_view(GAME).unwrap();
-        assert_eq!(view.queued, 8);
-        assert!(view.seats.iter().all(|seat| seat.pending_final.is_none()), "the hub still counts the seat attached");
-        // A periodic capture behind the stuck departure adds nothing.
-        let both = vec![sealed(1, &[1; 32], true), sealed(2, &[2; 32], true)];
-        assert_eq!(barrier.submit(SaveReason::Periodic, both, None, true), Submit::Done);
-        assert_eq!(barrier.pending_captures.len(), 1);
-
-        // Each committed group frees a slot; the departure goes in at the first barrier after that.
+        let submitted = submit_while_hub_commits_oldest(&mut f, &mut barrier, SaveReason::Leave, leave, Some(1));
+        assert_eq!(submitted, Submit::Done);
+        assert_eq!(f.node.game_view(GAME).unwrap().queued, 8, "the freed slot took the final group");
+        assert_eq!(attached_leases(&f), [2], "the hub counts exactly the surviving seat as attached");
         let final_group = loop {
             let group = next_group(&mut f);
             if group.reason == SaveReason::Leave {
                 break group;
             }
-            commit_group(&mut f, &mut host, group.group_id);
-            barrier.drain_pending();
+            receipt_for(&mut f, group.group_id);
         };
-        assert!(!barrier.has_pending());
         let finals: Vec<_> = final_group.seats.iter().map(|seat| (seat.lease_id, seat.is_final, seat.char_image[0])).collect();
         assert_eq!(finals, [(1, true, 0xAA), (2, false, 2)]);
         assert_eq!(stash.outcome(), (false, false), "queued is not durable");
+        assert!(!barrier.shared.is_aborted());
+    }
+
+    #[test]
+    fn overlapping_departure_attach_and_departure_through_a_full_queue_leave_no_ghost_lease() {
+        let mut f = linked();
+        let mut barrier = two_seat_barrier(&mut f);
+        let mut host = LinkHost::new(f.node.clone(), Arc::clone(&f.games));
+        host.track(GAME, Arc::clone(&barrier.shared));
+        fill_queue(&mut barrier);
+
+        // A departs into the full queue and enters it once the hub commits a group.
+        let a_stash = StashImage::probe(1);
+        let mut a = sealed(1, &[0xAA; 32], true);
+        a.stash_handle = Some(a_stash.clone());
+        let a_leaves = vec![a, sealed(2, &[2; 32], false)];
+        assert_eq!(submit_while_hub_commits_oldest(&mut f, &mut barrier, SaveReason::Leave, a_leaves, Some(1)), Submit::Done);
+        assert_eq!(attached_leases(&f), [2]);
+
+        // C attaches and A's seat state is retired, as the world does after the departure.
+        attach(&mut f, 3, "Cee");
+        barrier.seats[2] = Some(seat_state(3, &[3; 32]));
+        barrier.seats[0] = None;
+        assert_eq!(attached_leases(&f), [2, 3]);
+
+        // C departs into the full queue; the stale image of A is no part of the group.
+        let c_stash = StashImage::probe(2);
+        let mut c = sealed(3, &[0xCC; 32], true);
+        c.stash_handle = Some(c_stash.clone());
+        let c_leaves = vec![sealed(1, &[0xAA; 32], false), sealed(2, &[2; 32], false), c];
+        assert_eq!(submit_while_hub_commits_oldest(&mut f, &mut barrier, SaveReason::Leave, c_leaves, Some(3)), Submit::Done);
+        assert_eq!(attached_leases(&f), [2], "every departure the barrier saw is final on the hub, none is dropped");
+        assert!(!barrier.shared.is_aborted());
+        // The hub takes one group at a time: both departures arrive complete and in order behind the earlier groups.
+        let mut shapes: Vec<Vec<(u64, bool)>> = Vec::new();
+        while shapes.len() < 2 {
+            let group = next_group(&mut f);
+            if group.reason == SaveReason::Leave {
+                shapes.push(group.seats.iter().map(|s| (s.lease_id, s.is_final)).collect());
+            }
+            receipt_for(&mut f, group.group_id);
+        }
+        assert_eq!(shapes, [vec![(1, true), (2, false)], vec![(2, false), (3, true)]]);
+        assert_eq!((a_stash.outcome(), c_stash.outcome()), ((false, false), (false, false)));
     }
 
     #[test]
     fn a_departure_that_never_gets_a_slot_aborts_the_game_and_fails_its_handles() {
         let mut f = linked();
         let mut barrier = two_seat_barrier(&mut f);
+        barrier.backpressure_wait = Duration::from_millis(40);
         let mut host = LinkHost::new(f.node.clone(), Arc::clone(&f.games));
         host.track(GAME, Arc::clone(&barrier.shared));
         fill_queue(&mut barrier);
         let stash = StashImage::probe(1);
         let mut leaver = sealed(1, &[0xAA; 32], true);
         leaver.stash_handle = Some(stash.clone());
-        barrier.submit(SaveReason::Shutdown, vec![leaver, sealed(2, &[2; 32], false)], Some(1), false);
-        assert!(barrier.has_pending());
-
-        barrier.finish_pending(Duration::ZERO);
-        assert!(!barrier.has_pending());
+        let submitted = barrier.submit(SaveReason::Shutdown, vec![leaver, sealed(2, &[2; 32], false)], Some(1), false);
+        assert_eq!(submitted, Submit::Stop);
         assert!(barrier.shared.is_aborted());
         assert_eq!(f.node.game_view(GAME), None, "no ghost lease stays attached on the link");
         assert_eq!(stash.outcome(), (false, true));
         wait_for_signal(&f.node, &mut host, |signal| {
             matches!(signal, LinkSignal::GameAborted { reason: lb::GameAbortReason::Local(_), .. })
         });
+    }
+
+    #[test]
+    fn a_second_departure_into_a_queue_that_stays_full_aborts_cleanly() {
+        let mut f = linked();
+        let mut barrier = two_seat_barrier(&mut f);
+        fill_queue(&mut barrier);
+        let a_leaves = vec![sealed(1, &[0xAA; 32], true), sealed(2, &[2; 32], false)];
+        assert_eq!(submit_while_hub_commits_oldest(&mut f, &mut barrier, SaveReason::Leave, a_leaves, Some(1)), Submit::Done);
+        attach(&mut f, 3, "Cee");
+        barrier.seats[2] = Some(seat_state(3, &[3; 32]));
+        barrier.backpressure_wait = Duration::from_millis(40);
+
+        // The queue is full again and the hub frees nothing: C's departure gives the game up, never silently vanishes.
+        let stash = StashImage::probe(2);
+        let mut c = sealed(3, &[0xCC; 32], true);
+        c.stash_handle = Some(stash.clone());
+        let c_leaves = vec![sealed(2, &[2; 32], false), c];
+        assert_eq!(barrier.submit(SaveReason::Leave, c_leaves, Some(3), false), Submit::Stop);
+        assert!(barrier.shared.is_aborted());
+        assert_eq!(f.node.game_view(GAME), None, "the hub keeps no attached lease of an aborted game");
+        assert_eq!(stash.outcome(), (false, true));
+        // Nothing more can be captured for the aborted game.
+        assert_eq!(barrier.submit(SaveReason::Leave, vec![sealed(2, &[2; 32], true)], Some(2), false), Submit::Done);
+        assert!(!f.node.has_unresolved_saves());
+    }
+
+    #[test]
+    fn an_event_capture_the_full_queue_refuses_is_sealed_again_never_queued_on_the_side() {
+        let mut f = linked();
+        let mut barrier = two_seat_barrier(&mut f);
+        fill_queue(&mut barrier);
+        let stash = StashImage::probe(1);
+        let mut one = sealed(1, &[7; 32], true);
+        one.stash_handle = Some(stash.clone());
+        let both = vec![one, sealed(2, &[2; 32], true)];
+        assert_eq!(barrier.submit(SaveReason::Stash, both, None, false), Submit::Done);
+        assert_eq!(stash.outcome(), (false, true), "the stash action did not commit");
+        assert_eq!(barrier.retry_seal, Some(SaveReason::Stash));
+        assert_eq!(f.node.game_view(GAME).unwrap().queued, 8);
+
+        // A periodic capture is optional: it neither retries nor fails its handles.
+        let lapsing = StashImage::probe(2);
+        let mut periodic = sealed(1, &[8; 32], true);
+        periodic.stash_handle = Some(lapsing.clone());
+        barrier.retry_seal = None;
+        assert_eq!(barrier.submit(SaveReason::Periodic, vec![periodic, sealed(2, &[2; 32], true)], None, true), Submit::Done);
+        assert_eq!((barrier.retry_seal, lapsing.outcome()), (None, (false, false)));
+    }
+
+    #[test]
+    fn a_failed_stone_sale_capture_aborts_the_game_and_no_departure_captures_afterwards() {
+        let mut f = linked();
+        let mut barrier = two_seat_barrier(&mut f);
+        let mut host = LinkHost::new(f.node.clone(), Arc::clone(&f.games));
+        host.track(GAME, Arc::clone(&barrier.shared));
+
+        // The seller's inventory could not be sealed: the game is given up, not captured without the sale.
+        assert_eq!(barrier.submit_sale(Err(io::Error::other("seal failed"))), Submit::Stop);
+        assert!(barrier.shared.is_aborted());
+        assert_eq!(f.node.game_view(GAME), None);
+        wait_for_signal(&f.node, &mut host, |signal| {
+            matches!(signal, LinkSignal::GameAborted { reason: lb::GameAbortReason::Local(why), .. } if why == "stone sale capture failed")
+        });
+
+        // The seller's disconnect departs it afterwards: nothing is captured, so no inventory persists without its sale.
+        let leave = vec![sealed(1, &[9; 32], true), sealed(2, &[2; 32], false)];
+        assert_eq!(barrier.submit(SaveReason::Leave, leave, Some(1), false), Submit::Done);
+        assert!(!f.node.has_unresolved_saves());
+        assert_eq!(f.node.game_view(GAME), None);
+    }
+
+    #[test]
+    fn a_stone_sale_the_full_queue_never_takes_aborts_the_game_and_fails_the_sale() {
+        let mut f = linked();
+        let mut barrier = two_seat_barrier(&mut f);
+        barrier.backpressure_wait = Duration::from_millis(40);
+        fill_queue(&mut barrier);
+        let (stash, (sale, sold)) = (StashImage::probe(1), sale_handle());
+        let mut seller = sealed(1, &[3; 32], true);
+        seller.stash_handle = Some(stash.clone());
+        seller.sale = Some((SaleBlock { sale_id: [7; 16], count: 1 }, sale));
+        let sealed_all = Ok(vec![seller, sealed(2, &[2; 32], false)]);
+        assert_eq!(barrier.submit_sale(sealed_all), Submit::Stop);
+        assert!(barrier.shared.is_aborted());
+        assert_eq!(f.node.game_view(GAME), None);
+        assert_eq!(stash.outcome(), (false, true));
+        assert_eq!(sold.try_recv(), Err(TryRecvError::Disconnected));
     }
 
     #[test]
@@ -2383,29 +2657,237 @@ mod tests {
         assert_eq!(progress.advance(9, 4 + 1_000, false).len(), SOJ_PAGE_LIMIT as usize);
     }
 
+    fn soj_game_entry(host: &mut LinkHost, lease: (u64, u64)) -> (super::super::soj::Participant, Peer, super::super::soj::Occupied) {
+        let shared = Arc::new(LinkGameShared::default());
+        shared.note_seat(lease.0, lease.1);
+        host.track(GAME, shared);
+        let create = wire::Create {
+            ladder: false,
+            expansion: true,
+            difficulty: 2,
+            hardcore: false,
+            edition: 3,
+            game_name: "g".into(),
+            password: Vec::new(),
+            description: Vec::new(),
+            zone_creator: None,
+        };
+        let (_, mut participant) = super::super::soj::Relay::new(NonZeroU32::new(3).unwrap()).open(&create).unwrap();
+        let peer = Peer { identity: SEAT_IDENTITIES[0], connection: ConnectionId(1) };
+        let (lifecycle, events) = sync_channel(1);
+        participant.entered(&[peer], &lifecycle).unwrap();
+        let Lifecycle::SojOccupied(entry) = events.try_recv().unwrap() else { panic!("no occupancy event") };
+        (participant, peer, entry)
+    }
+
     #[test]
-    fn a_linked_game_enrolls_and_polls_the_hubs_stone_ledger() {
+    fn a_soj_request_never_blocks_and_its_answer_arrives_as_a_signal() {
+        let mut f = linked();
+        let started = Instant::now();
+        assert!(f.node.send_soj_poll(GAME, 3));
+        assert!(f.node.send_soj_enroll(5, 1, GAME, 0));
+        assert!(started.elapsed() < Duration::from_millis(200), "sending must not wait for the hub");
+        assert!(matches!(f.conn.next(), ControlFrame::SojPoll { game_uid: GAME, since_seq: 3 }));
+        assert!(matches!(f.conn.next(), ControlFrame::SojEnroll { lease_id: 5, lease_epoch: 1, game_uid: GAME, count: 0 }));
+        f.conn.send(&ControlFrame::SojAnswer { game_uid: GAME, seq: 4, sold_total: 3, spawned: true });
+        let mut answered = false;
+        for _ in 0..50 {
+            answered = f.node.wait_signals(Duration::from_millis(200)).into_iter().any(|signal| {
+                matches!(signal, LinkSignal::SojAnswer { game_uid: GAME, seq: 4, sold_total: 3, spawned: true })
+            });
+            if answered {
+                break;
+            }
+        }
+        assert!(answered);
+        // A fenced link refuses at once instead of waiting.
+        f.conn.conn.close(u32::from_be_bytes(*b"LBYE"), b"bye");
+        wait_for_signal(&f.node, &mut LinkHost::new(f.node.clone(), Arc::default()), |signal| matches!(signal, LinkSignal::LinkLost));
+        assert!(!f.node.send_soj_poll(GAME, 4));
+    }
+
+    #[test]
+    fn a_linked_game_enrolls_and_polls_the_hubs_stone_ledger_without_waiting() {
         let mut f = linked();
         let mut host = LinkHost::new(f.node.clone(), Arc::clone(&f.games));
-        let shared = Arc::new(LinkGameShared::default());
-        shared.note_seat(5, 1);
-        host.track(GAME, shared);
+        let (participant, peer, entry) = soj_game_entry(&mut host, (5, 1));
 
-        let hub = std::thread::scope(|scope| {
-            let enrolling = scope.spawn(|| host.soj_enroll(1));
-            assert!(matches!(f.conn.next(), ControlFrame::SojEnroll { lease_id: 5, lease_epoch: 1, game_uid: GAME, count: 0 }));
-            f.conn.send(&ControlFrame::SojAnswer { game_uid: GAME, seq: 3, sold_total: 2, spawned: false });
-            enrolling.join().unwrap()
-        });
-        assert_eq!(hub, SojCursor { sold: 2, epoch: 0 });
+        let started = Instant::now();
+        host.soj_enroll(1, entry).unwrap();
+        assert!(started.elapsed() < Duration::from_millis(100), "the control thread never waits for the hub");
+        assert!(participant.awaiting_entry(peer), "the first player waits for the hub's answer, not the control loop");
+        assert!(matches!(f.conn.next(), ControlFrame::SojEnroll { lease_id: 5, lease_epoch: 1, game_uid: GAME, count: 0 }));
+        f.conn.send(&ControlFrame::SojAnswer { game_uid: GAME, seq: 3, sold_total: 2, spawned: false });
+        wait_for_signal(&f.node, &mut host, |signal| matches!(signal, LinkSignal::SojAnswer { .. }));
+        assert!(!participant.awaiting_entry(peer));
+        assert!(host.take_soj_notices(GAME).is_empty(), "the enroll answer is only a baseline");
 
-        let page = std::thread::scope(|scope| {
-            let polling = scope.spawn(|| host.soj_poll(GAME, Instant::now()));
-            assert!(matches!(f.conn.next(), ControlFrame::SojPoll { game_uid: GAME, since_seq: 3 }));
-            f.conn.send(&ControlFrame::SojAnswer { game_uid: GAME, seq: 4, sold_total: 3, spawned: true });
-            polling.join().unwrap()
-        });
-        assert_eq!(page, [SojCursor { sold: 3, epoch: 1 }]);
+        // The answer lets the next poll go out at once, from the baseline the enroll set.
+        assert!(matches!(f.conn.next(), ControlFrame::SojPoll { game_uid: GAME, since_seq: 3 }));
+        f.conn.send(&ControlFrame::SojAnswer { game_uid: GAME, seq: 4, sold_total: 3, spawned: true });
+        wait_for_signal(&f.node, &mut host, |signal| matches!(signal, LinkSignal::SojAnswer { .. }));
+        assert_eq!(host.take_soj_notices(GAME), [SojCursor { sold: 3, epoch: 1 }]);
+        assert!(host.take_soj_notices(GAME).is_empty());
+    }
+
+    #[test]
+    fn a_stone_request_in_flight_blocks_the_next_one_until_it_is_answered_abandoned_or_times_out() {
+        let mut f = linked();
+        let mut host = LinkHost::new(f.node.clone(), Arc::clone(&f.games));
+        let (participant, peer, entry) = soj_game_entry(&mut host, (5, 1));
+        let now = Instant::now();
+        host.soj_step(GAME, now);
+        assert!(matches!(f.conn.next(), ControlFrame::SojPoll { game_uid: GAME, since_seq: 0 }));
+        // One request at a time: another step, even past the poll interval, sends nothing.
+        host.soj_step(GAME, now + SOJ_POLL_INTERVAL * 2);
+        assert!(host.soj[&GAME].flight.is_some_and(|(request, sent)| request == SojRequest::Poll && sent == now));
+        // A first player arriving meanwhile waits for the poll's answer, then enrolls.
+        host.soj_enroll(1, entry).unwrap();
+        assert!(participant.awaiting_entry(peer));
+        f.conn.send(&ControlFrame::SojAnswer { game_uid: GAME, seq: 1, sold_total: 0, spawned: false });
+        wait_for_signal(&f.node, &mut host, |signal| matches!(signal, LinkSignal::SojAnswer { .. }));
+        assert!(matches!(f.conn.next(), ControlFrame::SojEnroll { game_uid: GAME, .. }));
+
+        // The hub never answers the enroll: after the timeout the player enters at the known position.
+        host.soj_step(GAME, Instant::now() + SOJ_REQUEST_TIMEOUT + Duration::from_secs(1));
+        assert!(!participant.awaiting_entry(peer));
+        assert!(matches!(f.conn.next(), ControlFrame::SojPoll { game_uid: GAME, .. }), "polling resumes after the lost answer");
+    }
+
+    #[test]
+    fn the_pool_never_has_more_stone_polls_in_flight_than_the_bound() {
+        let f = linked();
+        let mut host = LinkHost::new(f.node.clone(), Arc::clone(&f.games));
+        host.track(GAME, Arc::default());
+        let now = Instant::now();
+        for uid in 1_000..1_000 + MAX_IN_FLIGHT_SOJ_POLLS as u64 {
+            host.soj.insert(uid, SojProgress { flight: Some((SojRequest::Poll, now)), ..SojProgress::default() });
+        }
+        host.soj_step(GAME, now);
+        assert!(host.soj[&GAME].flight.is_none(), "the pool is at its bound");
+        host.soj.remove(&1_000);
+        host.soj_step(GAME, now);
+        assert!(host.soj[&GAME].flight.is_some());
+    }
+
+    #[test]
+    fn a_lost_link_abandons_stone_requests_and_lets_waiting_players_in() {
+        let f = linked();
+        let mut host = LinkHost::new(f.node.clone(), Arc::clone(&f.games));
+        let (participant, peer, entry) = soj_game_entry(&mut host, (5, 1));
+        host.soj_enroll(1, entry).unwrap();
+        assert!(participant.awaiting_entry(peer));
+        assert_eq!(host.apply(LinkSignal::LinkLost), SignalEffect::None);
+        assert!(!participant.awaiting_entry(peer));
+        assert!(host.soj[&GAME].flight.is_none());
+    }
+
+    #[test]
+    fn closing_admissions_keeps_the_final_receipts_until_the_hub_commits_and_closes_the_game() {
+        let mut f = linked();
+        let mut barrier = two_seat_barrier(&mut f);
+        let mut host = LinkHost::new(f.node.clone(), Arc::clone(&f.games));
+        host.track(GAME, Arc::clone(&barrier.shared));
+        let stash = StashImage::probe(1);
+        let mut first = sealed(1, &[0xAA; 32], true);
+        first.stash_handle = Some(stash.clone());
+        assert_eq!(barrier.submit(SaveReason::Leave, vec![first, sealed(2, &[2; 32], false)], Some(1), false), Submit::Done);
+        let last_stash = StashImage::probe(2);
+        let mut last = sealed(2, &[0xBB; 32], true);
+        last.stash_handle = Some(last_stash.clone());
+        assert_eq!(barrier.submit(SaveReason::Leave, vec![last], Some(2), false), Submit::Done);
+
+        // The world worker exited with both final captures still on their way to the hub.
+        host.close_admissions(GAME);
+        assert!(host.games.lock().unwrap().is_empty(), "no new ticket joins a closing game");
+        assert!(host.receipt_books.contains_key(&GAME));
+        assert_eq!((stash.outcome(), last_stash.outcome()), ((false, false), (false, false)), "still pending, not failed");
+
+        let one = next_group(&mut f);
+        commit_group(&mut f, &mut host, one.group_id);
+        assert_eq!((stash.outcome(), last_stash.outcome()), ((true, false), (false, false)));
+        let two = next_group(&mut f);
+        commit_group(&mut f, &mut host, two.group_id);
+        assert_eq!(last_stash.outcome(), (true, false), "the final departure group confirmed its handle");
+        wait_for_signal(&f.node, &mut host, |signal| matches!(signal, LinkSignal::GameClosed { game_uid: GAME }));
+        assert!(host.receipt_books.is_empty());
+        assert!(!host.open.contains(&GAME));
+    }
+
+    #[test]
+    fn an_abort_or_fence_after_closing_admissions_fails_the_waiting_receipts() {
+        for fence in [false, true] {
+            let mut f = linked();
+            let mut barrier = two_seat_barrier(&mut f);
+            let mut host = LinkHost::new(f.node.clone(), Arc::clone(&f.games));
+            host.track(GAME, Arc::clone(&barrier.shared));
+            let stash = StashImage::probe(1);
+            let mut first = sealed(1, &[0xAA; 32], true);
+            first.stash_handle = Some(stash.clone());
+            barrier.submit(SaveReason::Leave, vec![first, sealed(2, &[2; 32], false)], Some(1), false);
+            barrier.submit(SaveReason::Leave, vec![sealed(2, &[2; 32], true)], Some(2), false);
+            host.close_admissions(GAME);
+            assert_eq!(stash.outcome(), (false, false));
+            if fence {
+                host.apply(LinkSignal::Fenced);
+            } else {
+                f.node.abort_game(GAME, "test");
+                wait_for_signal(&f.node, &mut host, |signal| matches!(signal, LinkSignal::GameAborted { .. }));
+            }
+            assert_eq!(stash.outcome(), (false, true));
+            assert!(host.receipt_books.is_empty());
+        }
+    }
+
+    #[test]
+    fn game_flags_follow_the_gateways_bit_layout() {
+        use d2_bnet::mcp_client::char_flags;
+
+        // `d2-gateway` packs the character flags in bits 0..16, the edition from bit 16 and the terror opt-in at bit 24.
+        let packed = |flags: u16, edition: u8, terror: bool| {
+            u32::from(flags) | u32::from(edition) << 16 | if terror { 1 << 24 } else { 0 }
+        };
+        assert_eq!((GAME_FLAG_HARDCORE, GAME_FLAG_EXPANSION, GAME_FLAG_LADDER), (0x0004, 0x0020, 0x0040));
+        let request = |game_flags| CreateGameRequest {
+            game_uid: GAME,
+            name: "g".into(),
+            difficulty: 2,
+            game_flags,
+            creator_level: 1,
+            level_difference: 0,
+            max_players: 8,
+            password_present: false,
+        };
+        let all = packed(char_flags::HARDCORE | char_flags::LADDER | char_flags::EXPANSION, 3, true);
+        let unpacked = unpack_game_flags(all);
+        assert_eq!(unpacked, UnpackedFlags { expansion: true, hardcore: true, ladder: true, edition: 3, terror: true });
+        let create = create_from_request(&request(all));
+        assert_eq!((create.expansion, create.hardcore, create.ladder, create.edition), (true, true, true, 3));
+        // No edition named: the default of the game's kind. Classic-era bits 1 and 2 are not flags any more.
+        let plain = create_from_request(&request(packed(char_flags::EXPANSION, 0, false)));
+        assert_eq!((plain.expansion, plain.edition), (true, LiveGameSettings::default_edition(true)));
+        let classic = create_from_request(&request(packed(0, 1, false)));
+        assert_eq!((classic.expansion, classic.hardcore, classic.ladder, classic.edition), (false, false, false, 1));
+        let old_layout = create_from_request(&request(0b011 | 3 << 8));
+        assert_eq!((old_layout.hardcore, old_layout.ladder, old_layout.edition), (false, false, 1));
+        assert!(!unpack_game_flags(packed(char_flags::EXPANSION, 2, false)).terror);
+    }
+
+    #[test]
+    fn a_refused_create_is_a_game_reply_the_gateway_reads_as_a_refusal() {
+        let mut f = linked();
+        let host = LinkHost::new(f.node.clone(), Arc::clone(&f.games));
+        for (refusal, result) in [
+            (CreateRefusal::ServerFull, 3),
+            (CreateRefusal::NameTaken, 2),
+            (CreateRefusal::Refused, 1),
+        ] {
+            host.refuse_create(9, refusal);
+            let ControlFrame::Reply(reply) = f.conn.next() else { panic!("no reply") };
+            assert_eq!((reply.request_id, reply.kind), (9, d2_link::control::REQUEST_KIND_CREATE_GAME));
+            let packet = decode_gs_control(&reply.payload, false, Dialect::Realmd).unwrap();
+            assert!(matches!(packet.body, GsControl::GameReply { result: got, .. } if got == result), "{refusal:?}");
+        }
     }
 
     fn check_start_config() -> Config {

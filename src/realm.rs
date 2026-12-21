@@ -489,6 +489,9 @@ pub(crate) const PRELOADED_EDITION: u8 = 3;
 enum RealmZones {
     Off,
     Pending(RealmIdentity),
+    /// A link game whose creator opted in: the hub names no founder, so the first seat to attach becomes it.
+    #[cfg(feature = "quic")]
+    FirstSeat,
     Bound(ConnectionId),
 }
 
@@ -496,8 +499,11 @@ impl RealmZones {
     fn claim(&mut self, identity: &RealmIdentity, connection: ConnectionId) {
         // Use the store keys vouched by the realm. A matching display name on
         // another account must not consume the choice or open the rotation.
-        if matches!(self, Self::Pending(expected) if expected == identity) {
-            *self = Self::Bound(connection);
+        match self {
+            #[cfg(feature = "quic")]
+            Self::FirstSeat => *self = Self::Bound(connection),
+            Self::Pending(expected) if expected == identity => *self = Self::Bound(connection),
+            _ => {}
         }
     }
 
@@ -505,6 +511,8 @@ impl RealmZones {
         match self {
             Self::Off => (false, None),
             Self::Pending(_) => (true, None),
+            #[cfg(feature = "quic")]
+            Self::FirstSeat => (true, None),
             Self::Bound(id) => (true, Some(*id)),
         }
     }
@@ -2154,8 +2162,7 @@ impl HostedGame {
             Lifecycle::SojOccupied(entry) => {
                 #[cfg(feature = "quic")]
                 if let Some(host) = control.link.as_mut() {
-                    let game_id = self.game_id;
-                    return entry.resolve(|_| Ok(host.soj_enroll(game_id)));
+                    return host.soj_enroll(self.game_id, entry);
                 }
                 return entry.resolve(|scope| soj::retry(|| control.backend.soj_enroll(scope)));
             }
@@ -2935,6 +2942,11 @@ impl MultiPeerApplication for RealmApplication<'_> {
                             // persist the inventory change in a separate terminal save.
                             seller.saves = None;
                             eprintln!("realm could not submit a Stone sale: {error}");
+                            // Only a halted game stops the seller's departure from capturing the changed inventory.
+                            #[cfg(feature = "quic")]
+                            if linked {
+                                self.link_abort_game("stone sale could not be captured");
+                            }
                         }
                     }
                 }
