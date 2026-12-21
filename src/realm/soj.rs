@@ -55,6 +55,21 @@ pub(super) struct Subscription {
     notices: SyncSender<Page>,
 }
 
+impl Subscription {
+    /// Hands the game one page of notices; false (nothing consumed) while its mailbox is full.
+    #[cfg(feature = "quic")]
+    pub(super) fn offer(&mut self, page: Vec<SojCursor>) -> bool {
+        let Some(&last) = page.last() else {
+            return true;
+        };
+        if self.notices.try_send(page.into()).is_err() {
+            return false;
+        }
+        self.after = last;
+        true
+    }
+}
+
 /// The frame thread never contacts the store or waits for the control thread.
 pub(super) struct Participant {
     scope: SojScope,
@@ -100,6 +115,20 @@ impl Relay {
         store: &mut dyn RealmBackend,
         create: &Create,
     ) -> io::Result<(Subscription, Participant)> {
+        self.start(create, |scope| retry(|| store.soj_enroll(scope)))
+    }
+
+    /// A game whose ledger the hub keeps: it starts at an empty position and follows the hub's polls.
+    #[cfg(feature = "quic")]
+    pub(super) fn open(&self, create: &Create) -> io::Result<(Subscription, Participant)> {
+        self.start(create, |_| Ok(SojCursor { sold: 0, epoch: 0 }))
+    }
+
+    fn start(
+        &self,
+        create: &Create,
+        head: impl FnOnce(SojScope) -> io::Result<SojCursor>,
+    ) -> io::Result<(Subscription, Participant)> {
         let scope = SojScope {
             expansion: create.expansion,
             ladder: create.ladder,
@@ -107,8 +136,7 @@ impl Relay {
         };
         let incarnation = getrandom::u64()
             .map_err(|error| io::Error::other(format!("realm sale ID unavailable: {error}")))?;
-        let head = retry(|| store.soj_enroll(scope))?;
-        Ok(self.subscribe(scope, create.difficulty, incarnation, head))
+        Ok(self.subscribe(scope, create.difficulty, incarnation, head(scope)?))
     }
 
     fn subscribe(

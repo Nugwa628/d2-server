@@ -15,6 +15,8 @@ use std::{
 };
 
 use crate::multi_peer::RealmLogon;
+#[cfg(feature = "quic")]
+use super::link_mode::SignalEffect;
 use d2_transport::PeerListener;
 
 use super::*;
@@ -40,10 +42,17 @@ struct LiveGame<'scope> {
     events: Receiver<Lifecycle>,
     worker: ScopedJoinHandle<'scope, io::Result<()>>,
     subscription: Option<soj::Subscription>,
+    /// The hub link's view of this game, in link mode.
+    #[cfg(feature = "quic")]
+    link: Option<link_mode::GameLink>,
+    /// Stone of Jordan notices the game's full mailbox has not taken yet.
+    #[cfg(feature = "quic")]
+    soj_backlog: Vec<super::backend::SojCursor>,
 }
 
 struct LivePool<'scope, 'env> {
     scope: &'scope Scope<'scope, 'env>,
+    tables: &'env Tables,
     games: Vec<Option<LiveGame<'scope>>>,
     routes: &'env LogonRoutes,
     account_caps: Arc<crate::realm_proof::AccountCaps>,
@@ -92,9 +101,13 @@ pub(super) fn serve(
     let router_stop = StopHandle::default();
     let router_stop = &router_stop;
     let catalogue = control.catalogue.as_ref().map(Catalogue::reader);
+    #[cfg(feature = "quic")]
+    let ticket_gate: Option<Arc<dyn multi_peer::TicketAdmissionGate>> =
+        control.link.as_ref().map(|link| link.gate() as Arc<dyn multi_peer::TicketAdmissionGate>);
     thread::scope(|scope| {
         let mut pool = LivePool {
             scope,
+            tables,
             games: (0..slots).map(|_| None).collect(),
             routes,
             account_caps: Arc::default(),
@@ -113,6 +126,26 @@ pub(super) fn serve(
                 // Each game's own admission limit, for every game at once.
                 let limit = multi_peer::realm_pending_limit(slots * capacity);
                 let mut route = |logon| route_logon(routes, logon);
+                #[cfg(feature = "quic")]
+                if let Some(ticket_gate) = ticket_gate {
+                    let (Some(profile), Some(realm_proof)) = (profile, realm_proof) else {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "link mode requires a realm proof profile",
+                        ));
+                    };
+                    return multi_peer::route_realm_logons_with_ticket_gate(
+                        router_listener,
+                        compression,
+                        catalogue,
+                        limit,
+                        router_stop,
+                        profile,
+                        realm_proof,
+                        ticket_gate,
+                        &mut route,
+                    );
+                }
                 if profile.is_some() || realm_proof.is_some() {
                     multi_peer::route_realm_logons_with_proof(
                         router_listener,
@@ -150,6 +183,129 @@ pub(super) fn serve(
     })
 }
 
+#[cfg(feature = "quic")]
+impl<'scope, 'env> LivePool<'scope, 'env> {
+    /// Applies the link's signals and creates the games the hub reserved. True once the process must exit.
+    fn poll_link(&mut self, control: &mut Control) -> io::Result<bool> {
+        let Some(host) = control.link.as_mut() else {
+            return Ok(false);
+        };
+        let backend = host.backend.clone();
+        for signal in backend.poll_signals() {
+            match host.apply(signal) {
+                SignalEffect::None => {}
+                SignalEffect::HaltGame(game_uid) => self.halt_link_games(Some(game_uid)),
+                SignalEffect::HaltAll => self.halt_link_games(None),
+                SignalEffect::LoseSeat(lease_id) => {
+                    for link in self.games.iter().flatten().filter_map(|game| game.link.as_ref()) {
+                        link.shared.lose(lease_id);
+                    }
+                }
+                SignalEffect::Exit => {
+                    self.halt_link_games(None);
+                    return Ok(true);
+                }
+            }
+        }
+        while let Some((request_id, parsed)) = backend.pop_create_game() {
+            self.create_link_game(control, request_id, parsed)?;
+        }
+        Ok(false)
+    }
+
+    /// Hands each linked game the sales the hub counted since its last poll.
+    fn poll_link_soj(&mut self, control: &mut Control) {
+        const BACKLOG_LIMIT: usize = 256;
+        let (Some(host), true) = (control.link.as_mut(), self.soj.is_some()) else {
+            return;
+        };
+        let now = Instant::now();
+        for game in self.games.iter_mut().flatten() {
+            let (Some(link), Some(subscription)) = (&game.link, game.subscription.as_mut()) else {
+                continue;
+            };
+            if link.shared.soj_seat().is_none() {
+                continue;
+            }
+            if !game.soj_backlog.is_empty() {
+                if !subscription.offer(game.soj_backlog.clone()) {
+                    continue;
+                }
+                game.soj_backlog.clear();
+            }
+            let page = host.soj_poll(link.game_uid, now);
+            if !page.is_empty() && !subscription.offer(page.clone()) {
+                game.soj_backlog.extend(page);
+                let excess = game.soj_backlog.len().saturating_sub(BACKLOG_LIMIT);
+                game.soj_backlog.drain(..excess);
+            }
+        }
+    }
+
+    /// Stops the frame thread of one link game, or of every one, without a save.
+    fn halt_link_games(&self, game_uid: Option<u64>) {
+        for game in self.games.iter().flatten() {
+            if let Some(link) = &game.link
+                && game_uid.is_none_or(|uid| uid == link.game_uid)
+            {
+                link.shared.abort();
+                game.shared.stop.request_stop();
+            }
+        }
+    }
+
+    /// Creates the game for a gateway-reserved `game_uid` and tells the hub it is open.
+    fn create_link_game(
+        &mut self,
+        control: &mut Control,
+        request_id: u64,
+        parsed: io::Result<d2_link::control::CreateGameRequest>,
+    ) -> io::Result<()> {
+        let Some(host) = control.link.as_ref() else {
+            return Ok(());
+        };
+        let slot = self.games.iter().position(Option::is_none);
+        let request = match parsed {
+            Ok(request) if !host.draining && host.backend.fence_guard() && slot.is_some() => request,
+            _ => {
+                host.refuse_create(request_id);
+                return Ok(());
+            }
+        };
+        let (Some(slot), Some(game_id)) = (slot, self.ids.next()) else {
+            host.refuse_create(request_id);
+            return Ok(());
+        };
+        let create = link_mode::create_from_request(&request);
+        let meta = link_mode::HostedGameMeta {
+            local_game_id: game_id,
+            edition: create.edition,
+            hardcore: create.hardcore,
+            ladder: create.ladder,
+            password_present: request.password_present,
+        };
+        let game = self.create(game_id, &create, control, Some(request.game_uid))?;
+        // Record the game before telling the hub: cleanup still closes it.
+        self.games[slot] = Some(game);
+        let Some(host) = control.link.as_ref() else {
+            return Ok(());
+        };
+        host.register(request.game_uid, meta);
+        if let Err(error) = host.open_game(request.game_uid, game_id, &request) {
+            eprintln!("realm link game open refused: {error}");
+            host.unregister(request.game_uid);
+            host.refuse_create(request_id);
+            self.halt_link_games(Some(request.game_uid));
+        } else if let Some(shared) = self.games[slot].as_ref().and_then(|game| game.link.as_ref()).map(|link| Arc::clone(&link.shared)) {
+            if let Some(host) = control.link.as_mut() {
+                host.track(request.game_uid, shared);
+            }
+        }
+        self.update_heartbeat(control);
+        control.publish()
+    }
+}
+
 fn route_logon(routes: &LogonRoutes, logon: RealmLogon) -> Result<(), RealmLogon> {
     let Ok(routes) = routes.lock() else {
         return Err(logon);
@@ -179,11 +335,19 @@ impl<'scope, 'env> LivePool<'scope, 'env> {
             if should_stop() || self.maintain(control)? {
                 return Ok(());
             }
+            #[cfg(feature = "quic")]
+            if self.poll_link(control)? {
+                return Ok(());
+            }
             if Instant::now() >= next_heartbeat {
                 control.publish()?;
                 next_heartbeat = Instant::now() + HEARTBEAT_INTERVAL;
             }
-            if let Some(relay) = &mut self.soj {
+            #[cfg(feature = "quic")]
+            if control.is_linked() {
+                self.poll_link_soj(control);
+            }
+            if let Some(relay) = self.soj.as_mut().filter(|_| !control.is_linked()) {
                 let games = self
                     .games
                     .iter_mut()
@@ -214,6 +378,10 @@ impl<'scope, 'env> LivePool<'scope, 'env> {
             return Ok(());
         };
         match &request.kind {
+            // A link host creates games only for the hub's gateway-reserved `game_uid`.
+            RequestKind::Create(_) if control.is_linked() => control
+                .backend
+                .put_reply(request.seqno, &request.reply(SERVER_FULL, 0)),
             RequestKind::Create(create) => {
                 // A second game of the same name lost the realm's create race; the realm
                 // turns the refusal into a join of the first.
@@ -234,7 +402,7 @@ impl<'scope, 'env> LivePool<'scope, 'env> {
                         .backend
                         .put_reply(request.seqno, &request.reply(SERVER_FULL, 0));
                 };
-                let game = self.create(game_id, create, control)?;
+                let game = self.create(game_id, create, control, None)?;
                 // Record the game before a reply whose result might be lost: cleanup still
                 // closes it.
                 self.games[slot] = Some(game);
@@ -268,15 +436,34 @@ impl<'scope, 'env> LivePool<'scope, 'env> {
         game_id: u16,
         create: &wire::Create,
         control: &mut Control,
+        #[cfg(feature = "quic")] link_uid: Option<u64>,
+        #[cfg(not(feature = "quic"))] _link_uid: Option<u64>,
     ) -> io::Result<LiveGame<'scope>> {
         // Establish the game's starting count before publishing it, even for a spare world.
+        #[cfg(feature = "quic")]
+        let linked = link_uid.is_some();
+        #[cfg(not(feature = "quic"))]
+        let linked = false;
         let (subscription, participant) = self
             .soj
             .as_ref()
-            .map(|relay| relay.enroll(control.backend.as_mut(), create))
+            .map(|relay| {
+                #[cfg(feature = "quic")]
+                if linked {
+                    return relay.open(create);
+                }
+                let _ = linked;
+                relay.enroll(control.backend.as_mut(), create)
+            })
             .transpose()?
             .unzip();
         let catalogue = control.catalogue.clone();
+        let periodic_save_frames = control.periodic_save_frames;
+        #[cfg(feature = "quic")]
+        let link_game = link_uid.zip(control.link.as_ref()).map(|(game_uid, host)| {
+            let shared = Arc::new(link_mode::LinkGameShared::default());
+            (host.backend.clone(), game_uid, shared, control.shared_stash)
+        });
         let mut bank = SeatBank::new(self.capacity);
         let window = Arc::clone(&bank.initial_frame_window);
         let mut hosted = HostedGame::new(game_id, 0);
@@ -308,6 +495,17 @@ impl<'scope, 'env> LivePool<'scope, 'env> {
             let capacity = self.capacity;
             let compression = self.compression;
             let game_edition = create.edition;
+            let tables = self.tables;
+            #[cfg(feature = "quic")]
+            let link_state = link_game.clone();
+            let settings = Game {
+                name: create.game_name.clone(),
+                expansion: create.expansion,
+                hardcore: create.hardcore,
+                difficulty: create.difficulty,
+                ladder: create.ladder,
+                edition: create.edition,
+            };
             thread::Builder::new()
                 .name("d2r-realm-game".into())
                 .spawn_scoped(self.scope, move || {
@@ -323,17 +521,27 @@ impl<'scope, 'env> LivePool<'scope, 'env> {
                         lifecycle,
                         stop: &shared.stop,
                         window: &shared.window,
-                        frames: AnnouncedRealmFrames::default(),
+                        frames: AnnouncedRealmFrames::every(periodic_save_frames),
                         live: Some(live),
                         soj: participant,
+                        #[cfg(feature = "quic")]
+                        link: link_state.map(|(backend, game_uid, shared, shared_stash)| {
+                            link_mode::LinkGame::new(backend, game_uid, tables, settings, shared_stash, shared)
+                        }),
                     };
-                    multi_peer::run_realm_routed(
+                    #[cfg(not(feature = "quic"))]
+                    let _ = (tables, settings);
+                    let served = multi_peer::run_realm_routed(
                         logons,
                         compression,
                         &SEAT_IDENTITIES[..capacity],
                         &mut application,
                         &shared.stop,
-                    )
+                    );
+                    // A departure the hub's queue refused must reach it before this thread ends.
+                    #[cfg(feature = "quic")]
+                    application.link_finish();
+                    served
                 })?
         };
         self.routes
@@ -346,6 +554,10 @@ impl<'scope, 'env> LivePool<'scope, 'env> {
             events,
             worker,
             subscription,
+            #[cfg(feature = "quic")]
+            link: link_game.map(|(_, game_uid, shared, _)| link_mode::GameLink { game_uid, shared }),
+            #[cfg(feature = "quic")]
+            soj_backlog: Vec::new(),
         })
     }
 
@@ -509,6 +721,10 @@ fn close_game(control: &mut Control, routes: &LogonRoutes, game: LiveGame<'_>) -
         events,
         worker,
         subscription: _,
+        #[cfg(feature = "quic")]
+        link,
+        #[cfg(feature = "quic")]
+            soj_backlog: _,
     } = game;
     if let Some(catalogue) = &control.catalogue {
         catalogue.withdraw(shared.game_id);
@@ -524,6 +740,16 @@ fn close_game(control: &mut Control, routes: &LogonRoutes, game: LiveGame<'_>) -
         .map_err(|_| io::Error::other("realm game frame thread panicked"))
         .and_then(|result| result);
     let membership = hosted.finish_membership(control, &shared.seats(&events));
+    #[cfg(feature = "quic")]
+    if let (Some(host), Some(link)) = (control.link.as_mut(), &link) {
+        host.untrack(link.game_uid);
+        // Every seat has departed with its final capture; the game closes once those commit.
+        match host.backend.close_game(link.game_uid) {
+            // An aborted game is gone from the link already.
+            Ok(()) | Err(super::link_backend::GameError::UnknownGame) => {}
+            Err(error) => eprintln!("realm link game close refused: {error}"),
+        }
+    }
     let close = hosted.close(control);
     unrouted.and(data_result).and(membership).and(close)
 }

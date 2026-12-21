@@ -42,6 +42,10 @@ use crate::tick::TickGate;
 
 mod backend;
 mod catalogue;
+#[cfg(feature = "quic")]
+pub(crate) mod link_backend;
+#[cfg(feature = "quic")]
+mod link_mode;
 mod live_pool;
 mod membership;
 mod pool;
@@ -84,7 +88,8 @@ pub struct Config {
     /// `--data-dir` and `--data`: the installed data every world of this host loads.
     pub data_root: DataRoot,
     pub runtime_profile: RuntimeProfile,
-    pub store_addr: SocketAddr,
+    /// The realm store; a link-mode host (`link_bundle`) talks to the hub instead and has none.
+    pub store_addr: Option<SocketAddr>,
     pub listen: SocketAddr,
     pub transport: Transport,
     pub gsid: u32,
@@ -105,15 +110,32 @@ pub struct Config {
     pub game_seed: Option<u32>,
     /// Sales per realm walk. Absent keeps the realm's vendor trigger disabled.
     pub soj_threshold: Option<NonZeroU32>,
+    /// Frames between periodic saves of every seat.
+    pub periodic_save_frames: NonZeroU32,
+    /// `--link-bundle`: the multi-node `d2-node/1` link to the hub replaces the realm store.
+    pub link_bundle: Option<PathBuf>,
 }
 
+/// The periodic save cadence of a link-mode host: a whole-game group about every 60 seconds.
+pub const LINK_PERIODIC_SAVE_FRAMES: NonZeroU32 = NonZeroU32::new(1_500).unwrap();
+
 impl Config {
-    /// Phase 1 of `--quic-only` talks to the realm store only over loopback.
+    /// The periodic save cadence of single-host realms.
+    pub const DEFAULT_PERIODIC_SAVE_FRAMES: NonZeroU32 = NonZeroU32::new(multi_peer::PERIODIC_SAVE_FRAMES).unwrap();
+
+    /// Phase 1 of `--quic-only` talks to the realm store only over loopback; link mode has no store.
     pub fn check_quic_store(&self) -> io::Result<()> {
-        if matches!(self.transport, Transport::QuicOnly(_)) && !self.store_addr.ip().to_canonical().is_loopback() {
-            return Err(invalid_input("--quic-only requires a loopback --store address"));
+        match (self.link_bundle.is_some(), self.store_addr) {
+            (true, Some(_)) => Err(invalid_input("--link-bundle cannot be combined with --store")),
+            (true, None) => Ok(()),
+            (false, None) => Err(invalid_input("a realm host needs a --store address")),
+            (false, Some(store)) => {
+                if matches!(self.transport, Transport::QuicOnly(_)) && !store.ip().to_canonical().is_loopback() {
+                    return Err(invalid_input("--quic-only requires a loopback --store address"));
+                }
+                Ok(())
+            }
         }
-        Ok(())
     }
 }
 
@@ -233,12 +255,19 @@ struct InitialFrameClock {
     vacancy: EmptyGameAge,
 }
 
-#[derive(Default)]
 struct AnnouncedRealmFrames {
     age: Option<u32>,
     checkpoint: bool,
     last_vacancy_dispatch: u32,
     vacancy: EmptyGameAge,
+    /// Frames between periodic checkpoints.
+    period: u32,
+}
+
+impl Default for AnnouncedRealmFrames {
+    fn default() -> Self {
+        Self::every(Config::DEFAULT_PERIODIC_SAVE_FRAMES)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -418,6 +447,9 @@ struct RealmApplication<'a> {
     frames: AnnouncedRealmFrames,
     live: Option<LiveRealm>,
     soj: Option<soj::Participant>,
+    /// Set when the hub link, not the realm store, owns this game's saves.
+    #[cfg(feature = "quic")]
+    link: Option<link_mode::LinkGame<'a>>,
 }
 
 /// Build the live world off the frame thread. Frames run without a world until
@@ -757,6 +789,11 @@ struct Control {
     live_world: Option<(DataRoot, RuntimeProfile, u32)>,
     /// The current live-world game's builder, which the create request starts.
     live_create: Option<SyncSender<LiveGameSettings>>,
+    /// Frames between the periodic saves of every game.
+    periodic_save_frames: NonZeroU32,
+    /// The hub link of a multi-node host.
+    #[cfg(feature = "quic")]
+    link: Option<link_mode::LinkHost>,
 }
 
 struct HostedGame {
@@ -772,21 +809,44 @@ fn lifecycle_capacity(seats: usize) -> usize {
 }
 
 pub fn serve(config: Config) -> io::Result<()> {
-    serve_with_options(config, false, None)
+    serve_with_options(config, false, None).map(drop)
 }
 
 /// Serve an explicitly negotiated 3.4 private realm with paired account storage.
 pub fn serve_with_stash(config: Config, shared_stash: bool) -> io::Result<()> {
-    serve_with_options(config, shared_stash, None)
+    serve_with_options(config, shared_stash, None).map(drop)
+}
+
+#[cfg(feature = "quic")]
+pub use link_mode::LinkExit;
+
+/// Why a host that has no link never reports an exit status.
+#[cfg(not(feature = "quic"))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LinkExit {
+    pub code: i32,
+    pub reason: String,
+}
+
+/// The hex SHA-256 of the node's certificate, for `d2-server node-identity --print-fp`; creates the identity if absent.
+#[cfg(feature = "quic")]
+pub fn node_identity_fingerprint(identity_base: &Path) -> io::Result<String> {
+    link_backend::node_identity_fingerprint(identity_base)
 }
 
 /// Serve a private realm with optional shared storage and an optional TLS 1.3 + `bnet-crypt-vm`
-/// realm proof gate (`CAP_REALM_PROOF`).
+/// realm proof gate (`CAP_REALM_PROOF`). A link-mode host returns the exit status its hub link demands.
 pub fn serve_with_options(
     config: Config,
     shared_stash: bool,
     realm_proof: Option<Arc<crate::realm_proof::RealmProofGate>>,
-) -> io::Result<()> {
+) -> io::Result<Option<LinkExit>> {
+    if config.link_bundle.is_some() {
+        #[cfg(feature = "quic")]
+        link_mode::check_start(&config, realm_proof.is_some())?;
+        #[cfg(not(feature = "quic"))]
+        return Err(link_unavailable());
+    }
     if matches!(config.transport, Transport::QuicOnly(_)) {
         if !cfg!(feature = "quic") {
             return Err(quic_unavailable());
@@ -798,6 +858,9 @@ pub fn serve_with_options(
     }
     let runtime_profile = config.runtime_profile;
     let data_root = config.data_root.with_data_profile(runtime_profile.data_profile)?;
+    if config.link_bundle.is_some() && !data_root.is_native_d2r() {
+        return Err(invalid_input("link mode requires a native D2R realm proof profile"));
+    }
     if shared_stash && (!data_root.is_native_d2r() || !config.live_world || !config.write_saves) {
         return Err(invalid_input("shared stash requires a writable native realm"));
     }
@@ -830,6 +893,7 @@ pub fn serve_with_options(
         }));
     }
     let mut archives = data_root.open(true).map_err(io::Error::other)?;
+    let data_build = archives.data_build().map_err(io::Error::other)?;
     let (tables, profile) = if data_root.is_native_d2r() {
         if !config.live_world {
             return Err(invalid_input("native realm requires a live world"));
@@ -854,6 +918,9 @@ pub fn serve_with_options(
         (Tables::Classic(tables), profile)
     };
     drop(archives);
+    if config.link_bundle.is_some() && !profile.as_ref().is_some_and(|p| p.supports(d2_gs::d2r::CAP_REALM_PROOF)) {
+        return Err(invalid_input("link mode requires a realm proof profile"));
+    }
 
     let Bound { listener, heartbeat_addr, endpoint, quic } = Bound::bind(config.listen, &config.transport)?;
     let heartbeat = GsRecord {
@@ -864,14 +931,36 @@ pub fn serve_with_options(
         full: 0,
         labels: config.labels.into_bytes(),
     };
+    #[cfg(feature = "quic")]
+    let link = match (&config.link_bundle, &quic.endpoint, &endpoint) {
+        (Some(bundle), Some(game_endpoint), Some(record)) => Some(link_mode::LinkHost::start(
+            config.gsid,
+            &config.transport,
+            config.game_slots * config.seats,
+            bundle,
+            Arc::clone(game_endpoint),
+            record,
+            link_mode::data_hash(data_build, runtime_profile),
+        )?),
+        (Some(_), ..) => return Err(invalid_input("link mode requires the QUIC game endpoint")),
+        (None, ..) => None,
+    };
+    #[cfg(not(feature = "quic"))]
+    let _ = data_build;
+    #[cfg(feature = "quic")]
+    let backend: Box<dyn RealmBackend> = match &link {
+        Some(link) => Box::new(link.backend.clone()),
+        None => resp_backend(config.store_addr, &data_root)?,
+    };
+    #[cfg(not(feature = "quic"))]
+    let backend = resp_backend(config.store_addr, &data_root)?;
     let mut control = Control {
         endpoint,
         shared_stash,
-        backend: Box::new(if data_root.is_native_d2r() {
-            RespRealmBackend::new_native(config.store_addr)
-        } else {
-            RespRealmBackend::new(config.store_addr)
-        }),
+        backend,
+        periodic_save_frames: config.periodic_save_frames,
+        #[cfg(feature = "quic")]
+        link,
         gsid: config.gsid,
         heartbeat,
         event_sequence: 0,
@@ -923,8 +1012,17 @@ pub fn serve_with_options(
             config.game_id..=last_id,
             config.soj_threshold,
         );
-        quic.close();
-        return served;
+        // The hub link shares the game endpoint: it drains its final saves and says goodbye before the endpoint closes.
+        #[cfg(feature = "quic")]
+        {
+            let (drained, exit) = link_mode::shutdown(control.link.as_mut(), || quic.close());
+            return link_mode::settle(served, drained, exit);
+        }
+        #[cfg(not(feature = "quic"))]
+        {
+            quic.close();
+            return served.map(|()| None);
+        }
     }
     if config.game_slots == MAX_GAME_SLOTS {
         return pool::serve(
@@ -935,7 +1033,8 @@ pub fn serve_with_options(
             config.seats,
             stop_at,
             config.game_id..=last_id,
-        );
+        )
+        .map(|()| None);
     }
 
     let listener = listener
@@ -946,7 +1045,7 @@ pub fn serve_with_options(
         let first_game = game_id == config.game_id;
         if !first_game {
             if stop_at.due(Instant::now()) {
-                return control.finish(&mut game);
+                return control.finish(&mut game).map(|()| None);
             }
             // The previous game is closed and all of its workers have joined.
             control.heartbeat.live = 0;
@@ -966,7 +1065,25 @@ pub fn serve_with_options(
             break;
         }
     }
-    Ok(())
+    Ok(None)
+}
+
+fn resp_backend(store_addr: Option<SocketAddr>, data_root: &DataRoot) -> io::Result<Box<dyn RealmBackend>> {
+    let store = store_addr
+        .ok_or_else(|| invalid_input("a realm host needs a --store address"))?;
+    Ok(Box::new(if data_root.is_native_d2r() {
+        RespRealmBackend::new_native(store)
+    } else {
+        RespRealmBackend::new(store)
+    }))
+}
+
+#[cfg(not(feature = "quic"))]
+fn link_unavailable() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::Unsupported,
+        "--link-bundle needs a build with the quic feature",
+    )
 }
 
 #[cfg(feature = "quic")]
@@ -1189,6 +1306,7 @@ fn serve_game(
     let catalogue = control.catalogue.clone();
     let game_id = game.game_id;
     let live_world = control.live_world.clone();
+    let periodic_save_frames = control.periodic_save_frames;
     // The live world's data tables and act generation load on the data worker, and its
     // world builds from them on the game's world builder; the control publishes the game
     // only after both: no join waits on the archives or the world build inside the frame
@@ -1250,9 +1368,11 @@ fn serve_game(
                         lifecycle,
                         stop,
                         window: frame_window,
-                        frames: AnnouncedRealmFrames::default(),
+                        frames: AnnouncedRealmFrames::every(periodic_save_frames),
                         live: live_world.map(|_| LiveRealm::new(live_building)),
                         soj: None,
+                        #[cfg(feature = "quic")]
+                        link: None,
                     };
                     multi_peer::run_realm_with_compression(
                         data_listener,
@@ -1650,6 +1770,14 @@ fn save_for_offer(lookup: io::Result<Option<LoadedCharacter>>) -> Option<LoadedC
 }
 
 impl Control {
+    /// Whether a hub link owns this host's games and saves.
+    fn is_linked(&self) -> bool {
+        #[cfg(feature = "quic")]
+        return self.link.is_some();
+        #[cfg(not(feature = "quic"))]
+        false
+    }
+
     fn poll(
         &mut self,
         game: &mut HostedGame,
@@ -1792,7 +1920,17 @@ impl Control {
             return Ok(());
         }
         let packets: Vec<&[u8]> = packets.iter().map(Vec::as_slice).collect();
-        self.backend.push_events(&packets)
+        let pushed = self.backend.push_events(&packets);
+        self.tolerate_link_down(pushed)
+    }
+
+    /// A hub link that is down or fenced drops realm events: the hub reconciles the games from the snapshot on reconnect.
+    fn tolerate_link_down(&self, result: io::Result<()>) -> io::Result<()> {
+        #[cfg(feature = "quic")]
+        if self.link.is_some() && result.as_ref().is_err_and(link_mode::is_link_down) {
+            return Ok(());
+        }
+        result
     }
 
     /// Holds the events of the exit path until [`Control::end_exit`].
@@ -1807,8 +1945,10 @@ impl Control {
         let held = self.exit_events.take().unwrap_or_default();
         let packets: Vec<&[u8]> = held.iter().map(Vec::as_slice).collect();
         let heartbeat = wire::encode_heartbeat(&self.heartbeat)?;
-        self.backend
-            .push_events_and_heartbeat(&packets, self.gsid, &heartbeat, self.endpoint.as_deref())
+        let pushed = self
+            .backend
+            .push_events_and_heartbeat(&packets, self.gsid, &heartbeat, self.endpoint.as_deref());
+        self.tolerate_link_down(pushed)
     }
 
     fn finish(&mut self, game: &mut HostedGame) -> io::Result<()> {
@@ -2012,6 +2152,11 @@ impl HostedGame {
                     .map(|_| ());
             }
             Lifecycle::SojOccupied(entry) => {
+                #[cfg(feature = "quic")]
+                if let Some(host) = control.link.as_mut() {
+                    let game_id = self.game_id;
+                    return entry.resolve(|_| Ok(host.soj_enroll(game_id)));
+                }
                 return entry.resolve(|scope| soj::retry(|| control.backend.soj_enroll(scope)));
             }
             Lifecycle::Retired(peer) => {
@@ -2285,11 +2430,21 @@ impl InitialFrameClock {
 }
 
 impl AnnouncedRealmFrames {
+    fn every(period: NonZeroU32) -> Self {
+        Self {
+            age: None,
+            checkpoint: false,
+            last_vacancy_dispatch: 0,
+            vacancy: EmptyGameAge::default(),
+            period: period.get(),
+        }
+    }
+
     fn begin(&mut self, window: &InitialFrameWindow) {
         if window.is_published() {
             let age = self.age.unwrap_or_default().wrapping_add(1);
             self.age = Some(age);
-            self.checkpoint = age.is_multiple_of(multi_peer::PERIODIC_SAVE_FRAMES);
+            self.checkpoint = age.is_multiple_of(self.period);
         }
     }
 
@@ -2655,8 +2810,9 @@ impl MultiPeerApplication for RealmApplication<'_> {
     }
 
     fn stash_request(&mut self, peer: Peer, request: d2_gs::stash::Request) -> io::Result<()> {
+        let linked = self.linked(peer);
         let hero = self.attached[seat_index(peer.identity)?].as_mut()
-            .filter(|c| c.peer == peer && c.saves.is_some() && c.sale.is_none())
+            .filter(|c| c.peer == peer && (c.saves.is_some() || linked) && c.sale.is_none())
             .ok_or_else(|| io::Error::other("missing writable realm character"))?;
         let world = self.live.as_mut().and_then(LiveRealm::installed)
             .ok_or_else(|| io::Error::other("no live realm world"))?;
@@ -2664,6 +2820,10 @@ impl MultiPeerApplication for RealmApplication<'_> {
             // The controller must commit the exact accepted inventory, even if an
             // earlier periodic checkpoint is waiting. Defer this peer until then.
             hero.application.set_live_save(world.save_state(peer));
+            #[cfg(feature = "quic")]
+            if linked {
+                return self.link_event_capture(d2_link::streams::SaveReason::Stash);
+            }
             let image = hero.application.realm_save_image()
                 .ok_or_else(|| io::Error::other("missing paired account save"))?;
             let capture = hero.saves.as_ref().expect("checked realm save fence");
@@ -2702,6 +2862,8 @@ impl MultiPeerApplication for RealmApplication<'_> {
     }
 
     fn begin_announced_frame(&mut self) -> io::Result<()> {
+        #[cfg(feature = "quic")]
+        self.link_halted();
         self.frames.begin(self.window);
         if let Some(soj) = &mut self.soj {
             soj.deliver(self.live.as_mut().and_then(LiveRealm::installed));
@@ -2738,6 +2900,8 @@ impl MultiPeerApplication for RealmApplication<'_> {
             self.character_mut(input.peer)?
                 .application
                 .apply_command(&input.message);
+            #[cfg(feature = "quic")]
+            let mut link_sale = None;
             if let Some(world) = self.live.as_mut().and_then(|live| live.world.as_mut()) {
                 world.apply(input.peer, &input.frame);
                 if let Some(soj) = &self.soj {
@@ -2752,11 +2916,18 @@ impl MultiPeerApplication for RealmApplication<'_> {
                             _ => Err(io::Error::other("ambiguous Stone sale")),
                         };
                         let lifecycle = self.lifecycle.clone();
+                        #[cfg(feature = "quic")]
+                        let linked = self.linked(input.peer);
                         let seller = self.character_mut(input.peer)?;
                         let (receipt, waiting) = sync_channel(1);
                         seller.sale = Some(waiting);
                         let result = snapshot.and_then(|(contribution, save)| {
                             seller.application.set_live_save(save);
+                            #[cfg(feature = "quic")]
+                            if linked {
+                                link_sale = Some((contribution, receipt));
+                                return Ok(());
+                            }
                             seller.record_sale(&lifecycle, contribution, receipt)
                         });
                         if let Err(error) = result {
@@ -2767,6 +2938,15 @@ impl MultiPeerApplication for RealmApplication<'_> {
                         }
                     }
                 }
+            }
+            // A linked sale rides the whole game's save group; it confirms when the hub commits it.
+            #[cfg(feature = "quic")]
+            if let Some((contribution, receipt)) = link_sale {
+                let block = d2_link::streams::SaleBlock {
+                    sale_id: contribution.sale.id.to_le_bytes(),
+                    count: contribution.sale.weight,
+                };
+                self.link_sale_capture(input.peer, block, link_mode::SaleHandle::new(receipt, contribution))?;
             }
         }
         Ok(Vec::new())
@@ -2874,6 +3054,8 @@ impl MultiPeerApplication for RealmApplication<'_> {
                 return Err(error);
             }
         }
+        #[cfg(feature = "quic")]
+        self.link_seat_live(peer, true);
         Ok(())
     }
 
@@ -2886,6 +3068,20 @@ impl MultiPeerApplication for RealmApplication<'_> {
     }
 
     fn live_remove(&mut self, peer: Peer, departure: multi_peer::LiveDeparture) {
+        #[cfg(feature = "quic")]
+        if self.linked(peer) {
+            // The survivors are sealed before the leaver's cleanup changes them; the leaver's
+            // final capture follows its removal, and its terminal save has then been taken.
+            let survivors = self.link_survivors(peer);
+            if let Some(world) = self.live.as_mut().and_then(|live| live.world.as_mut()) {
+                world.depart(peer, departure);
+            }
+            let result = self.link_depart(peer, survivors);
+            if let Ok(character) = self.character_mut(peer) {
+                character.cleanup_result = Some(result);
+            }
+            return;
+        }
         // A leave can remove the player before the terminal write is acknowledged.
         // Capture the others before trade, party and quest cleanup changes them.
         let survivors = self.cleanup_candidates(peer);
@@ -2928,6 +3124,8 @@ impl MultiPeerApplication for RealmApplication<'_> {
                 requests.push((seller.peer, multi_peer::DISCONNECT_TIMED_OUT));
             }
         }
+        #[cfg(feature = "quic")]
+        requests.extend(self.link_lost_peers());
         requests
     }
 
@@ -2955,8 +3153,24 @@ impl MultiPeerApplication for RealmApplication<'_> {
         }
         // Save the character immediately after processing the player's death,
         // without coalescing into an in-flight periodic checkpoint.
-        let saves: Vec<_> = world
-            .take_death_saves()
+        let deaths = world.take_death_saves();
+        let (traded, moved) = world.take_link_capture_triggers();
+        #[cfg(feature = "quic")]
+        if self.link.is_some() {
+            use d2_link::streams::SaveReason;
+            if !deaths.is_empty() {
+                self.link_event_capture(SaveReason::Death)?;
+            }
+            if traded {
+                self.link_event_capture(SaveReason::Trade)?;
+            }
+            if moved {
+                self.link_event_capture(SaveReason::ItemMove)?;
+            }
+            return Ok(entered);
+        }
+        let _ = (traded, moved);
+        let saves: Vec<_> = deaths
             .into_iter()
             .map(|peer| (peer, world.save_state(peer)))
             .collect();
@@ -2997,6 +3211,17 @@ impl MultiPeerApplication for RealmApplication<'_> {
         watchdog_expiries: &[Peer],
     ) -> io::Result<()> {
         let ordinary = self.frames.take_checkpoint(!watchdog_expiries.is_empty());
+        #[cfg(feature = "quic")]
+        if self.link.is_some() {
+            if ordinary || frame.is_multiple_of(crate::shared_stash::INTERVAL) {
+                for peer in survivors {
+                    if self.character(peer)?.application.stash().is_some() {
+                        self.character_mut(peer)?.application.stash_mut()?.checkpoint();
+                    }
+                }
+            }
+            return self.link_checkpoint(ordinary);
+        }
         if ordinary || frame.is_multiple_of(crate::shared_stash::INTERVAL) {
             for peer in survivors {
                 if self.character(peer)?.application.stash().is_some() {
@@ -3023,6 +3248,8 @@ impl MultiPeerApplication for RealmApplication<'_> {
             return Err(io::Error::other("realm retired an unknown character"));
         }
         *slot = None;
+        #[cfg(feature = "quic")]
+        self.link_retire(peer);
         let remaining = self.attached.iter().flatten().count();
         if remaining == 0 {
             // Order the last data owner's retirement against ACK start without the bank.
@@ -3057,9 +3284,37 @@ impl MultiPeerApplication for RealmApplication<'_> {
     ) -> io::Result<RealmClaim> {
         self.claim_realm_at(connection, request, available, login, Instant::now)
     }
+
+    #[cfg(feature = "quic")]
+    fn claim_realm_with_lease(
+        &mut self,
+        connection: ConnectionId,
+        request: &JoinGame,
+        available: &[PeerIdentity],
+        login: Option<&crate::realm_proof::VerifiedLogin>,
+        lease: &mut Option<multi_peer::TakenLease>,
+    ) -> io::Result<RealmClaim> {
+        // A host without a link never holds a ticket seat: leaving the lease aborts it.
+        if self.link.is_some() {
+            self.link_claim(connection, request, available, login, lease)
+        } else {
+            self.claim_realm_verified(connection, request, available, login)
+        }
+    }
 }
 
 impl RealmApplication<'_> {
+    /// Whether the hub link owns this seat's saves.
+    fn linked(&self, peer: Peer) -> bool {
+        #[cfg(feature = "quic")]
+        return self.has_link_seat(peer);
+        #[cfg(not(feature = "quic"))]
+        {
+            let _ = peer;
+            false
+        }
+    }
+
     fn claim_realm_at(
         &mut self,
         connection: ConnectionId,
@@ -3115,8 +3370,24 @@ impl RealmApplication<'_> {
         let claim = bank
             .attach(index, connection, request, now)
             .expect("realm seat matches under the claim lock");
-        let identity = SEAT_IDENTITIES[index];
         drop(bank);
+        let verified_entitlements = login.map(|l| l.entitlements);
+        self.install_claim(index, connection, claim, verified_entitlements, now, account_slot, unit_id)
+    }
+
+    /// Announces a seat the bank attached and installs its character.
+    #[allow(clippy::too_many_arguments)]
+    fn install_claim(
+        &mut self,
+        index: usize,
+        connection: ConnectionId,
+        claim: ClaimedCharacter<Admission>,
+        verified_entitlements: Option<u32>,
+        now: Instant,
+        account_slot: crate::realm_proof::AccountSlot,
+        unit_id: NonZeroU32,
+    ) -> io::Result<RealmClaim> {
+        let identity = SEAT_IDENTITIES[index];
         let peer = Peer {
             identity,
             connection,
@@ -3125,7 +3396,6 @@ impl RealmApplication<'_> {
             live.zones.claim(&claim.fence.identity, connection);
         }
         let account = claim.fence.identity.account.clone();
-        let verified_entitlements = login.map(|l| l.entitlements);
         let (ticket, application, saves) =
             claim.announce(&self.lifecycle, peer, now, verified_entitlements)?;
         self.next_unit_id
@@ -3244,6 +3514,10 @@ impl RealmApplication<'_> {
     fn finish_save(&mut self, peer: Peer, survivors: Vec<CapturedSave>) -> io::Result<()> {
         if let Some(result) = self.character_mut(peer)?.cleanup_result.take() {
             return result;
+        }
+        #[cfg(feature = "quic")]
+        if self.linked(peer) {
+            return self.link_depart(peer, None);
         }
         let lifecycle = self.lifecycle.clone();
         if let Some(world) = self.live.as_mut().and_then(LiveRealm::installed) {
@@ -4123,7 +4397,81 @@ mod tests {
             exit_events: None,
             live_world: None,
             live_create: None,
+            periodic_save_frames: Config::DEFAULT_PERIODIC_SAVE_FRAMES,
+            #[cfg(feature = "quic")]
+            link: None,
         }
+    }
+
+    #[cfg(feature = "quic")]
+    #[test]
+    fn a_down_hub_link_drops_membership_events_and_the_hosted_game_survives_the_reconnect() {
+        use super::link_backend::live_tests::{HubConn, hub_for, start_node, wait_unfenced};
+        use d2_link::control::{ControlFrame, GameOpen};
+
+        let identity = d2_transport::quic::Identity::generate_self_signed(&["node.test".to_owned()]).unwrap();
+        let hub = hub_for(&identity);
+        let node = start_node(&hub, &identity);
+        let (mut conn, hello) = HubConn::accept(&hub);
+        conn.welcome(&hello, 1);
+        assert!(matches!(conn.next_raw(), ControlFrame::GamesSnapshot { games } if games.is_empty()));
+        conn.ack_first_heartbeat();
+        wait_unfenced(&node);
+        node.open_game(
+            GameOpen {
+                game_uid: 77,
+                local_id: 1,
+                mgen: 0,
+                name: "g".into(),
+                difficulty: 0,
+                game_flags: 1,
+                creator_level: 1,
+                level_difference: 0,
+                max_players: 8,
+            },
+            [0; 32],
+        )
+        .unwrap();
+        assert!(matches!(conn.next(), ControlFrame::GameOpen(g) if g.game_uid == 77));
+        let mut control = offline_control();
+        control.backend = Box::new(node.clone());
+        control.link = Some(link_mode::LinkHost::new(node.clone(), Default::default()));
+        let event = || membership::Event {
+            kind: wire::Membership::Enter,
+            players: 1,
+            member: membership::Member {
+                peer: Peer { identity: SEAT_IDENTITIES[0], connection: ConnectionId(1) },
+                account: "Acct".into(),
+                character: "Hero".into(),
+                level: 1,
+                class: 0,
+            },
+        };
+        control.publish_membership(1, event()).unwrap();
+        assert!(matches!(conn.next(), ControlFrame::Events { .. }));
+
+        // The hub drops the link: the membership event is dropped, no error reaches `maintain`.
+        conn.conn.close(u32::from_be_bytes(*b"LBYE"), b"bye");
+        let mut lost = false;
+        for _ in 0..50 {
+            lost = node.wait_signals(Duration::from_millis(200)).iter().any(|s| matches!(s, link_backend::LinkSignal::LinkLost));
+            if lost {
+                break;
+            }
+        }
+        assert!(lost, "the link never went down");
+        control.publish_membership(1, event()).unwrap();
+        control.begin_exit();
+        control.push_events(vec![vec![1, 2, 3]]).unwrap();
+        control.end_exit().unwrap();
+        // Only a real fault still fails: an event larger than a control frame is not a link problem.
+        assert!(control.push_events(vec![vec![0; 64 * 1024]]).is_err());
+        assert!(node.game_view(77).is_some(), "the hosted game outlives the transient disconnect");
+
+        let (mut again, hello) = HubConn::accept(&hub);
+        again.welcome(&hello, 2);
+        let ControlFrame::GamesSnapshot { games } = again.next_raw() else { panic!("no snapshot") };
+        assert_eq!(games.iter().map(|game| game.game_uid).collect::<Vec<_>>(), [77]);
     }
 
     #[test]
@@ -4296,6 +4644,21 @@ mod tests {
             assert!(bank.closed);
             assert!(bank.plan_offer(&join, now).is_none());
         }
+    }
+
+    #[test]
+    fn the_periodic_checkpoint_follows_the_configured_cadence() {
+        for (period, expected) in [(Config::DEFAULT_PERIODIC_SAVE_FRAMES, 8_192), (LINK_PERIODIC_SAVE_FRAMES, 1_500)] {
+            assert_eq!(period.get(), expected);
+            let window = InitialFrameWindow::default();
+            window.arm();
+            let mut frames = AnnouncedRealmFrames::every(period);
+            for frame in 1..=expected {
+                frames.begin(&window);
+                assert_eq!(frames.take_checkpoint(false), frame == expected, "frame {frame} of {expected}");
+            }
+        }
+        assert_eq!(AnnouncedRealmFrames::default().period, 8_192);
     }
 
     #[test]
@@ -4825,6 +5188,8 @@ mod tests {
                 frames: AnnouncedRealmFrames::default(),
                 live: None,
                 soj: None,
+                #[cfg(feature = "quic")]
+                link: None,
             }
         }
 
@@ -5624,7 +5989,7 @@ mod quic_binding_tests {
         Config {
             data_root: DataRoot::legacy("a data directory that does not exist"),
             runtime_profile: RuntimeProfile::legacy_114d(),
-            store_addr,
+            store_addr: Some(store_addr),
             listen: address("127.0.0.1:0"),
             transport: Transport::QuicOnly(quic_config(Vec::new())),
             gsid: 7,
@@ -5641,6 +6006,8 @@ mod quic_binding_tests {
             live_world: true,
             game_seed: None,
             soj_threshold: None,
+            periodic_save_frames: Config::DEFAULT_PERIODIC_SAVE_FRAMES,
+            link_bundle: None,
         }
     }
 
@@ -5668,6 +6035,29 @@ mod quic_binding_tests {
         let mut tcp = quic_only_config(outside[0]);
         tcp.transport = Transport::Tcp { advertised: None };
         tcp.check_quic_store().unwrap();
+    }
+
+    #[test]
+    fn a_link_host_has_no_store_and_never_starts_without_a_realm_proof() {
+        let mut link = quic_only_config(address("127.0.0.1:1"));
+        link.store_addr = None;
+        link.write_saves = true;
+        link.link_bundle = Some(PathBuf::from("hub.bundle"));
+        link.check_quic_store().unwrap();
+        // R3(a): programmatic callers get the same refusal as the command line, before anything loads or binds.
+        let error = serve_with_options(link, false, None).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(error.to_string(), "link mode requires a realm proof profile");
+
+        let mut with_store = quic_only_config(address("127.0.0.1:1"));
+        with_store.link_bundle = Some(PathBuf::from("hub.bundle"));
+        assert_eq!(
+            with_store.check_quic_store().unwrap_err().to_string(),
+            "--link-bundle cannot be combined with --store"
+        );
+        let mut neither = quic_only_config(address("127.0.0.1:1"));
+        neither.store_addr = None;
+        assert_eq!(neither.check_quic_store().unwrap_err().to_string(), "a realm host needs a --store address");
     }
 
     #[test]

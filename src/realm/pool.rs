@@ -40,6 +40,8 @@ struct PoolApplication<'a> {
     attached: [Option<PoolPeer>; MAX_POOL_SEATS],
     progress: [GameProgress; MAX_GAME_SLOTS],
     last_vacancy_dispatch: u32,
+    /// Frames between periodic checkpoints.
+    periodic_save_frames: NonZeroU32,
 }
 
 struct PoolPeer {
@@ -77,12 +79,14 @@ pub(super) fn serve(
         capacity,
     };
     let catalogue = control.catalogue.clone();
+    let periodic_save_frames = control.periodic_save_frames;
     thread::scope(|scope| {
         let worker = thread::Builder::new()
             .name("d2r-realm-pool-data".into())
             .spawn_scoped(scope, move || {
                 let mut application = PoolApplication::new(claims);
                 application.catalogue = catalogue;
+                application.periodic_save_frames = periodic_save_frames;
                 let identities: Vec<_> = (0..MAX_GAME_SLOTS)
                     .flat_map(|slot| {
                         (0..capacity).map(move |index| {
@@ -433,7 +437,7 @@ impl MultiPeerApplication for PoolApplication<'_> {
         // A CREATE published after this snapshot starts on the next accepted frame.
         let claims = self.claims.lock().map_err(|_| registry_error())?.clone();
         for (progress, claim) in self.progress.iter_mut().zip(&claims) {
-            progress.start_frame(claim.as_ref());
+            progress.start_frame(claim.as_ref(), self.periodic_save_frames);
         }
         Ok(())
     }
@@ -534,6 +538,7 @@ impl<'a> PoolApplication<'a> {
             attached: [const { None }; MAX_POOL_SEATS],
             progress: Default::default(),
             last_vacancy_dispatch: 0,
+            periodic_save_frames: Config::DEFAULT_PERIODIC_SAVE_FRAMES,
         }
     }
 
@@ -568,14 +573,14 @@ impl GameProgress {
         }
     }
 
-    fn start_frame(&mut self, claim: Option<&Arc<ClaimSlot>>) {
+    fn start_frame(&mut self, claim: Option<&Arc<ClaimSlot>>, period: NonZeroU32) {
         let Some(claim) = claim else {
             *self = Self::default();
             return;
         };
         self.select_claim(claim);
         self.frame = self.frame.wrapping_add(1);
-        self.checkpoint = self.frame.is_multiple_of(multi_peer::PERIODIC_SAVE_FRAMES);
+        self.checkpoint = self.frame.is_multiple_of(period.get());
     }
 
     fn matches_claim(&self, game: &ClaimSlot) -> bool {
@@ -893,7 +898,7 @@ mod tests {
                         frame: if periodic { cadence - 1 } else { 40 },
                         ..GameProgress::default()
                     };
-                    progress.start_frame(Some(&game.claim));
+                    progress.start_frame(Some(&game.claim), Config::DEFAULT_PERIODIC_SAVE_FRAMES);
                     progress
                 });
             let selected = [&first, &second].map(|game| {

@@ -1,0 +1,2368 @@
+//! Deterministic tests of the link core on a virtual fence clock against a scripted hub.
+
+use std::sync::Arc;
+
+use d2_link::control::{
+    ControlFrame, GameOpen, Heartbeat, HeartbeatAck, HeartbeatSeat, HeartbeatVerdict,
+    HeartbeatVerdictKind, Hello, LocalSeatState, Refused, SaveOutcome, SaveReceipt,
+    SaveRejectReason, SeatClaimVerdict, SeatOffer, SeatTakeVerdict, Welcome, WelcomeVerdict,
+    WelcomeVerdictKind,
+};
+use d2_link::streams::SaveReason;
+use d2_link::{SaveGroup, SeatRecord, VirtualFenceClock, ZERO_GROUP_ID};
+use d2_realm::GsEndpoint;
+use d2_tickets::{
+    KeyState, PublicKeyEntry, SigningKeyPair, TICKET_TTL_MS, TicketBody, TicketError,
+    encode_character_name, encode_node_id, identity_ref_from_user_hash, nonce_hash,
+};
+use sha2::{Digest, Sha256};
+
+use super::fsm::{
+    CODE_LREV, CODE_LSUP, Effect, ExitReason, GameAbortReason, IdSource, LinkConfig, LinkCore,
+    LinkSignal, LinkState, SeatLostReason, SeatOutcome,
+};
+use super::groups::{GameError, SeatImage};
+use super::tickets::{
+    ClaimStatus, StageBError, TakeStatus, TargetGame, TicketReject, abort_reason,
+};
+
+const WALL0: u64 = 1_700_000_000_000;
+const CERT: [u8; 32] = [0x22; 32];
+const MANIFEST: [u8; 32] = [0x33; 32];
+const USER_HASH: [u8; 32] = [0x55; 32];
+const INCARNATION: [u8; 16] = [0x44; 16];
+const GAME: u64 = 100;
+const OTHER_GAME: u64 = 200;
+
+struct SeqIds(u64);
+
+impl SeqIds {
+    fn next(&mut self, tag: u8) -> [u8; 16] {
+        self.0 += 1;
+        let mut id = [tag; 16];
+        id[8..].copy_from_slice(&self.0.to_le_bytes());
+        id
+    }
+}
+
+impl IdSource for SeqIds {
+    fn hello_nonce(&mut self) -> [u8; 16] {
+        self.next(0xA0)
+    }
+    fn group_id(&mut self) -> [u8; 16] {
+        self.next(0xB0)
+    }
+    fn attempt_id(&mut self) -> [u8; 16] {
+        self.next(0xC0)
+    }
+}
+
+fn endpoint() -> GsEndpoint {
+    GsEndpoint {
+        player_hosted: false,
+        candidates: vec!["127.0.0.1:4000".parse().unwrap()],
+        node_cert_sha256: CERT,
+    }
+}
+
+fn signer(key_id: u8) -> SigningKeyPair {
+    SigningKeyPair::from_seed(key_id, &[key_id; 32])
+}
+
+fn key_entry(key_id: u8, state: KeyState) -> PublicKeyEntry {
+    signer(key_id).public_entry(state)
+}
+
+fn sha(bytes: &[u8]) -> [u8; 32] {
+    Sha256::digest(bytes).into()
+}
+
+/// Everything the core asked for during one step.
+struct Fx(Vec<Effect>);
+
+impl Fx {
+    fn frames(&self) -> Vec<&ControlFrame> {
+        self.0
+            .iter()
+            .filter_map(|e| {
+                if let Effect::Send { frame, .. } = e {
+                    Some(frame)
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+    fn heartbeats(&self) -> Vec<&Heartbeat> {
+        self.frames()
+            .into_iter()
+            .filter_map(|f| {
+                if let ControlFrame::Heartbeat(h) = f {
+                    Some(h)
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+    fn groups(&self) -> Vec<Arc<SaveGroup>> {
+        self.0
+            .iter()
+            .filter_map(|e| {
+                if let Effect::SendGroup { group, .. } = e {
+                    Some(Arc::clone(group))
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+    fn signals(&self) -> Vec<&LinkSignal> {
+        self.0
+            .iter()
+            .filter_map(|e| {
+                if let Effect::Signal(s) = e {
+                    Some(s)
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+    fn dials(&self) -> usize {
+        self.0
+            .iter()
+            .filter(|e| matches!(e, Effect::Dial { .. }))
+            .count()
+    }
+    fn closes(&self) -> usize {
+        self.0
+            .iter()
+            .filter(|e| matches!(e, Effect::Close { .. }))
+            .count()
+    }
+    fn has_frame(&self, pred: impl Fn(&ControlFrame) -> bool) -> bool {
+        self.frames().into_iter().any(pred)
+    }
+    fn aborted_games(&self) -> Vec<(u64, GameAbortReason)> {
+        self.signals()
+            .into_iter()
+            .filter_map(|s| match s {
+                LinkSignal::GameAborted {
+                    game_uid, reason, ..
+                } => Some((*game_uid, reason.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
+struct Rig {
+    core: LinkCore<VirtualFenceClock>,
+    clock: VirtualFenceClock,
+    next_gen: u64,
+}
+
+impl Rig {
+    fn new() -> Self {
+        Self::with(false)
+    }
+
+    fn with(local_hub: bool) -> Self {
+        let clock = VirtualFenceClock::new(1_000);
+        let wall_clock = clock.clone();
+        let wall = Arc::new(move || {
+            use d2_link::FenceClock;
+            WALL0 + wall_clock.now_ms()
+        });
+        let cfg = LinkConfig {
+            node_id: "node-a".into(),
+            build: "test".into(),
+            protocol: 1,
+            data_hash: [1; 32],
+            manifest: MANIFEST,
+            edition_mask: 0b11,
+            max_seats: 8,
+            endpoint: endpoint(),
+            boot_id: [9; 16],
+            gsid: 7,
+            local_hub,
+        };
+        let core = LinkCore::new(clock.clone(), wall, Box::new(SeqIds(0)), cfg).unwrap();
+        Self {
+            core,
+            clock,
+            next_gen: 1,
+        }
+    }
+
+    fn now(&self) -> u64 {
+        self.core.now_ms()
+    }
+
+    fn fx(&mut self) -> Fx {
+        Fx(self.core.take_effects())
+    }
+
+    fn advance(&mut self, ms: u64) -> Fx {
+        self.clock.advance_ms(ms);
+        self.core.tick();
+        self.fx()
+    }
+
+    fn recv(&mut self, conn: u64, frame: ControlFrame) -> Fx {
+        self.core.on_frame(conn, frame);
+        self.fx()
+    }
+
+    /// Ticks until the core dials, completes the dial and returns the connection and its `Hello`.
+    fn dial(&mut self) -> (u64, Hello) {
+        self.core.tick();
+        let fx = self.fx();
+        let conn =
+            fx.0.iter()
+                .find_map(|e| {
+                    if let Effect::Dial { conn_id, .. } = e {
+                        Some(*conn_id)
+                    } else {
+                        None
+                    }
+                })
+                .expect("a dial");
+        self.core.on_connected(conn);
+        let fx = self.fx();
+        let hello = fx
+            .frames()
+            .into_iter()
+            .find_map(|f| {
+                if let ControlFrame::Hello(h) = f {
+                    Some(h.clone())
+                } else {
+                    None
+                }
+            })
+            .expect("a hello");
+        (conn, hello)
+    }
+
+    fn welcome_frame(
+        &mut self,
+        hello: &Hello,
+        gen_: u64,
+        verdicts: Vec<WelcomeVerdict>,
+    ) -> ControlFrame {
+        ControlFrame::Welcome(Welcome {
+            hello_nonce: hello.hello_nonce,
+            attempt_no: hello.attempt_no,
+            gen_,
+            incarnation: INCARNATION,
+            hub_unix_ms: WALL0 + self.now(),
+            heartbeat_ms: 2_000,
+            ttl_ms: 30_000,
+            margin_ms: 5_000,
+            keys: vec![key_entry(1, KeyState::Active)],
+            verdicts,
+        })
+    }
+
+    fn kept(hello: &Hello) -> Vec<WelcomeVerdict> {
+        hello
+            .held
+            .iter()
+            .map(|h| WelcomeVerdict {
+                lease_id: h.lease_id,
+                verdict: WelcomeVerdictKind::Kept,
+            })
+            .collect()
+    }
+
+    /// Welcomes `hello` with the next generation, keeping every held lease.
+    fn welcome(&mut self, conn: u64, hello: &Hello) -> Fx {
+        let gen_ = self.next_gen;
+        self.next_gen += 1;
+        let frame = self.welcome_frame(hello, gen_, Self::kept(hello));
+        self.recv(conn, frame)
+    }
+
+    fn ack_frame(
+        &self,
+        hb: &Heartbeat,
+        verdict: impl Fn(&HeartbeatSeat) -> HeartbeatVerdictKind,
+    ) -> ControlFrame {
+        ControlFrame::HeartbeatAck(HeartbeatAck {
+            hb_seq: hb.hb_seq,
+            hub_unix_ms: WALL0 + self.now(),
+            granted_ttl_ms: 30_000,
+            verdicts: hb
+                .seats
+                .iter()
+                .map(|s| HeartbeatVerdict {
+                    lease_id: s.lease_id,
+                    verdict: verdict(s),
+                })
+                .collect(),
+        })
+    }
+
+    /// Acks every heartbeat in `fx` as renewed (or active/admitting for taking seats).
+    fn ack(&mut self, conn: u64, fx: &Fx) -> Fx {
+        let mut out = Vec::new();
+        for hb in fx.heartbeats() {
+            let frame = self.ack_frame(hb, |_| HeartbeatVerdictKind::Renewed);
+            out.extend(self.recv(conn, frame).0);
+        }
+        Fx(out)
+    }
+
+    /// Dials, welcomes and acks the first heartbeat: the node is linked and unfenced.
+    fn link_up(&mut self) -> u64 {
+        let (conn, hello) = self.dial();
+        let fx = self.welcome(conn, &hello);
+        self.ack(conn, &fx);
+        assert!(self.core.fence_guard());
+        conn
+    }
+
+    /// Plays the hub for `total` ms: completes dials with a welcome and acks heartbeats; receipts are left to the test.
+    fn run(&mut self, total: u64, step: u64) -> Fx {
+        let mut all = Vec::new();
+        let mut left = total;
+        while left > 0 {
+            let s = step.min(left);
+            left -= s;
+            self.clock.advance_ms(s);
+            self.core.tick();
+            loop {
+                let fx = self.core.take_effects();
+                if fx.is_empty() {
+                    break;
+                }
+                for effect in &fx {
+                    match effect {
+                        Effect::Dial { conn_id, .. } => self.core.on_connected(*conn_id),
+                        Effect::Send {
+                            conn_id,
+                            frame: ControlFrame::Hello(h),
+                        } => {
+                            let gen_ = self.next_gen;
+                            self.next_gen += 1;
+                            let frame = self.welcome_frame(h, gen_, Self::kept(h));
+                            self.core.on_frame(*conn_id, frame);
+                        }
+                        Effect::Send {
+                            conn_id,
+                            frame: ControlFrame::Heartbeat(hb),
+                        } => {
+                            let frame = self.ack_frame(hb, |_| HeartbeatVerdictKind::Renewed);
+                            self.core.on_frame(*conn_id, frame);
+                        }
+                        _ => {}
+                    }
+                }
+                all.extend(fx);
+            }
+        }
+        Fx(all)
+    }
+
+    fn game_open(uid: u64, local_id: u16) -> GameOpen {
+        GameOpen {
+            game_uid: uid,
+            local_id,
+            mgen: 0,
+            name: format!("game{uid}"),
+            difficulty: 0,
+            game_flags: 1,
+            creator_level: 1,
+            level_difference: 0,
+            max_players: 8,
+        }
+    }
+
+    fn open(&mut self, uid: u64, local_id: u16) {
+        self.core
+            .open_game(Self::game_open(uid, local_id), [0; 32])
+            .unwrap();
+        self.fx();
+    }
+
+    fn target(game_uid: u64) -> TargetGame {
+        TargetGame {
+            game_uid,
+            edition: 1,
+            hardcore: false,
+            ladder: false,
+        }
+    }
+
+    /// Delivers a seat offer and its record; returns the ticket for it.
+    fn offer(&mut self, conn: u64, game_uid: u64, lease: u64, key_id: u8, stash: bool) -> Vec<u8> {
+        let hub_now = WALL0 + self.now();
+        let nonce = [lease as u8; 16];
+        let identity_ref = identity_ref_from_user_hash(&USER_HASH);
+        let account_ref = [lease as u8; 16];
+        let body = TicketBody {
+            hardcore: false,
+            ladder: false,
+            edition: 1,
+            issued_ms: hub_now,
+            ttl_ms: TICKET_TTL_MS,
+            nonce,
+            lease_id: lease,
+            lease_epoch: 1,
+            node_id: encode_node_id("node-a").unwrap(),
+            node_cert_sha256: CERT,
+            gsid: 7,
+            game_uid,
+            request_id: 5,
+            account_ref,
+            character: encode_character_name("Hero").unwrap(),
+            mod_manifest_sha256: MANIFEST,
+            incarnation: INCARNATION,
+            identity_ref,
+        };
+        let ticket = signer(key_id).sign(&body).unwrap().to_vec();
+        let offer = SeatOffer {
+            lease_id: lease,
+            lease_epoch: 1,
+            game_uid,
+            request_id: 5,
+            offer_expires_hub_ms: hub_now + 30_000,
+            account_ref,
+            identity_ref,
+            account: format!("Acct{lease}"),
+            character: "Hero".into(),
+            edition: 1,
+            mode_flags: 0,
+            requires_stash: stash,
+            ticket_nonce_hash: nonce_hash(&nonce),
+        };
+        let image = vec![0xEE; 32];
+        let record = SeatRecord {
+            lease_id: lease,
+            lease_epoch: 1,
+            game_uid,
+            char_rev: 10,
+            char_sha256: sha(&image),
+            char_image: image,
+            stash: stash.then(|| (20, sha(&[0xDD; 16]), vec![0xDD; 16])),
+        };
+        let fx = self.recv(conn, ControlFrame::SeatOffer(offer));
+        assert!(fx.frames().is_empty(), "the offer waits for its record");
+        self.core.on_seat_record(conn, record);
+        let fx = self.fx();
+        assert!(fx.has_frame(|f| matches!(f, ControlFrame::SeatOfferAck { ok: true, .. })));
+        ticket
+    }
+
+    /// Stage A, the claim ack and stage B: the seat is admitting with its proof verified.
+    fn claim(&mut self, conn: u64, game_uid: u64, lease: u64, ticket: &[u8]) -> [u8; 16] {
+        let handle = self
+            .core
+            .claim_ticket(ticket, Self::target(game_uid))
+            .unwrap();
+        let fx = self.fx();
+        assert!(fx.has_frame(|f| matches!(f, ControlFrame::SeatClaim { attempt_id, .. } if *attempt_id == handle.attempt_id)));
+        assert_eq!(self.core.claim_status(&handle), ClaimStatus::Pending);
+        self.recv(
+            conn,
+            ControlFrame::SeatClaimAck {
+                lease_id: lease,
+                lease_epoch: 1,
+                attempt_id: handle.attempt_id,
+                verdict: SeatClaimVerdict::Admitting,
+            },
+        );
+        assert!(matches!(
+            self.core.claim_status(&handle),
+            ClaimStatus::Admitting(_)
+        ));
+        self.core
+            .verify_stage_b(lease, 1, MANIFEST, USER_HASH, 4, 4)
+            .unwrap();
+        handle.attempt_id
+    }
+
+    fn take(&mut self, lease: u64) {
+        self.core
+            .take_seat(lease, 1, USER_HASH, 4, MANIFEST)
+            .unwrap();
+    }
+
+    fn take_ack(
+        &mut self,
+        conn: u64,
+        lease: u64,
+        attempt_id: [u8; 16],
+        verdict: SeatTakeVerdict,
+    ) -> Fx {
+        self.recv(
+            conn,
+            ControlFrame::SeatTakeAck {
+                lease_id: lease,
+                lease_epoch: 1,
+                attempt_id,
+                verdict,
+            },
+        )
+    }
+
+    /// The whole join of one seat up to its attach barrier; returns the seat's `attached_mgen`.
+    fn join(&mut self, conn: u64, game_uid: u64, lease: u64, stash: bool) -> u64 {
+        let ticket = self.offer(conn, game_uid, lease, 1, stash);
+        let attempt = self.claim(conn, game_uid, lease, &ticket);
+        self.take(lease);
+        self.take_ack(conn, lease, attempt, SeatTakeVerdict::Active);
+        let mgen = self.core.attach_seat(game_uid, lease, 1).unwrap();
+        self.fx();
+        mgen
+    }
+
+    fn images(leases: &[u64], tag: u8) -> Vec<SeatImage> {
+        leases
+            .iter()
+            .map(|&lease| SeatImage {
+                lease_id: lease,
+                char_image: vec![tag, lease as u8, 1, 2, 3],
+                stash_image: None,
+                sale: None,
+            })
+            .collect()
+    }
+
+    fn capture(&mut self, game: u64, reason: SaveReason, leases: &[u64], tag: u8) -> [u8; 16] {
+        self.core
+            .capture(game, reason, Self::images(leases, tag))
+            .unwrap()
+    }
+
+    fn receipt(&mut self, conn: u64, group_id: [u8; 16], outcome: SaveOutcome) -> Fx {
+        let reject_reason = if matches!(outcome, SaveOutcome::Stale | SaveOutcome::Rejected) {
+            SaveRejectReason::Order
+        } else {
+            SaveRejectReason::None
+        };
+        self.recv(
+            conn,
+            ControlFrame::SaveReceipt(SaveReceipt {
+                group_id,
+                outcome,
+                reject_reason,
+                revisions: Vec::new(),
+            }),
+        )
+    }
+}
+
+// ---- link state machine ----
+
+#[test]
+fn a_fresh_boot_says_hello_with_zero_generation_and_links_on_welcome() {
+    let mut rig = Rig::new();
+    assert_eq!(rig.core.state(), LinkState::Connecting);
+    let (conn, hello) = rig.dial();
+    assert_eq!(rig.core.state(), LinkState::AwaitWelcome);
+    assert_eq!(
+        (hello.resume_gen, hello.incarnation, hello.attempt_no),
+        (0, [0; 16], 1)
+    );
+    assert_eq!(hello.boot_id, [9; 16]);
+    assert_ne!(hello.hello_nonce, [0; 16]);
+    assert!(hello.held.is_empty());
+    assert!(!rig.core.fence_guard());
+
+    let fx = rig.welcome(conn, &hello);
+    assert_eq!(rig.core.state(), LinkState::Linked);
+    assert_eq!((rig.core.gen_(), rig.core.incarnation()), (1, INCARNATION));
+    assert!(fx.has_frame(|f| matches!(f, ControlFrame::GamesSnapshot { .. })));
+    assert_eq!(fx.heartbeats().len(), 1);
+    assert!(
+        !rig.core.fence_guard(),
+        "unfenced only by the first heartbeat ack"
+    );
+    rig.ack(conn, &fx);
+    assert!(rig.core.fence_guard());
+}
+
+#[test]
+fn reconnects_back_off_100ms_doubling_to_a_4s_cap_with_25_percent_jitter() {
+    let mut rig = Rig::new();
+    let dial_of = |fx: &Fx| {
+        fx.0.iter().find_map(|e| {
+            if let Effect::Dial { conn_id, .. } = e {
+                Some(*conn_id)
+            } else {
+                None
+            }
+        })
+    };
+    rig.core.tick();
+    let mut conn = dial_of(&rig.fx()).expect("the first dial is immediate");
+    let mut delays = Vec::new();
+    for _ in 0..9 {
+        rig.core.on_dial_failed(conn);
+        rig.fx();
+        let mut waited = 0u64;
+        conn = loop {
+            rig.clock.advance_ms(1);
+            waited += 1;
+            rig.core.tick();
+            if let Some(next) = dial_of(&rig.fx()) {
+                break next;
+            }
+            assert!(waited < 6_000);
+        };
+        delays.push(waited);
+    }
+    for (step, delay) in delays.iter().enumerate() {
+        let base = (100u64 << step).min(4_000);
+        assert!(
+            *delay >= base * 75 / 100 && *delay <= base * 125 / 100,
+            "step {step}: {delay} vs {base}: {delays:?}"
+        );
+    }
+}
+
+#[test]
+fn hello_nonce_survives_retries_until_a_welcome_then_a_new_sequence_gets_a_new_one() {
+    let mut rig = Rig::new();
+    let (conn1, first) = rig.dial();
+    rig.core.on_conn_closed(conn1, None);
+    rig.fx();
+    rig.clock.advance_ms(200);
+    let (conn2, retry) = rig.dial();
+    assert_eq!(
+        retry.hello_nonce, first.hello_nonce,
+        "R5(e): a lost-Welcome retry reuses the nonce"
+    );
+    assert_eq!(
+        (retry.attempt_no, retry.resume_gen, retry.incarnation),
+        (2, 0, [0; 16])
+    );
+
+    // A Welcome for the abandoned attempt or on the abandoned connection is ignored.
+    let stale = rig.welcome_frame(&first, 9, vec![]);
+    assert!(rig.recv(conn2, stale.clone()).signals().is_empty());
+    assert!(rig.recv(conn1, stale).signals().is_empty());
+    assert_eq!(rig.core.state(), LinkState::AwaitWelcome);
+
+    rig.welcome(conn2, &retry);
+    assert_eq!(rig.core.state(), LinkState::Linked);
+
+    // Link lost: a new sequence, a new nonce, and the adopted generation.
+    rig.core.on_conn_closed(conn2, None);
+    rig.fx();
+    rig.clock.advance_ms(200);
+    let (conn3, next) = rig.dial();
+    assert_ne!(next.hello_nonce, first.hello_nonce);
+    assert_eq!(
+        (next.resume_gen, next.incarnation, next.attempt_no),
+        (1, INCARNATION, 3)
+    );
+    // R5(b): the retry of a Hello whose Welcome was lost carries the same nonce and generation.
+    rig.core.on_conn_closed(conn3, None);
+    rig.fx();
+    rig.clock.advance_ms(400);
+    let (_, retry) = rig.dial();
+    assert_eq!(
+        (retry.hello_nonce, retry.resume_gen, retry.attempt_no),
+        (next.hello_nonce, 1, 4)
+    );
+}
+
+#[test]
+fn an_ordinary_hub_restart_resumes_the_same_boot_without_exiting() {
+    let mut rig = Rig::new();
+    let conn = rig.link_up();
+    rig.core.on_conn_closed(conn, None);
+    let fx = rig.fx();
+    assert!(
+        fx.signals()
+            .iter()
+            .any(|s| matches!(s, LinkSignal::LinkLost))
+    );
+    assert_eq!(rig.core.state(), LinkState::Connecting);
+    rig.clock.advance_ms(300);
+    let (conn2, hello) = rig.dial();
+    assert_eq!((hello.boot_id, hello.resume_gen), ([9; 16], 1));
+    rig.welcome(conn2, &hello);
+    assert_eq!(rig.core.state(), LinkState::Linked);
+    assert_eq!(rig.core.gen_(), 2);
+    assert!(rig.core.exit_reason().is_none());
+}
+
+#[test]
+fn a_tagged_refused_lsup_exits_75_after_fencing_but_a_mismatched_tag_does_not() {
+    let mut rig = Rig::new();
+    let (conn, hello) = rig.dial();
+    let refused = |nonce, attempt_no| {
+        ControlFrame::Refused(Refused {
+            hello_nonce: nonce,
+            attempt_no,
+            code: CODE_LSUP,
+            reason: "superseded".into(),
+        })
+    };
+    assert!(rig.recv(conn, refused([1; 16], 1)).signals().is_empty());
+    assert!(
+        rig.recv(conn, refused(hello.hello_nonce, 99))
+            .signals()
+            .is_empty()
+    );
+    assert!(rig.core.exit_reason().is_none());
+    let fx = rig.recv(conn, refused(hello.hello_nonce, hello.attempt_no));
+    assert_eq!(rig.core.exit_reason(), Some(&ExitReason::Superseded));
+    assert_eq!(rig.core.state(), LinkState::Superseded);
+    assert_eq!(ExitReason::Superseded.code(), 75);
+    assert!(fx.signals().iter().any(|s| matches!(s, LinkSignal::Fenced)));
+    assert!(
+        fx.signals()
+            .iter()
+            .any(|s| matches!(s, LinkSignal::Exit(ExitReason::Superseded)))
+    );
+    assert!(!rig.core.fence_guard());
+    assert!(
+        rig.advance(60_000).dials() == 0,
+        "an exited node never dials again"
+    );
+}
+
+#[test]
+fn a_late_lsup_close_on_an_obsolete_connection_is_ignored_but_one_on_the_current_welcomed_connection_exits()
+ {
+    let mut rig = Rig::new();
+    let (old, hello) = rig.dial();
+    rig.welcome(old, &hello);
+    rig.core.on_conn_closed(old, None);
+    rig.fx();
+    rig.clock.advance_ms(300);
+    let (new, hello) = rig.dial();
+    rig.welcome(new, &hello);
+    assert_eq!(rig.core.state(), LinkState::Linked);
+
+    // R5(g): the obsolete object's LSUP close arrives after the replacement is welcomed.
+    rig.core.on_conn_closed(old, Some(CODE_LSUP));
+    assert_eq!(rig.core.state(), LinkState::Linked);
+    rig.core.on_frame(old, ControlFrame::GoodbyeAck);
+    assert!(rig.core.exit_reason().is_none());
+
+    rig.core.on_conn_closed(new, Some(CODE_LREV));
+    assert_eq!(rig.core.exit_reason(), Some(&ExitReason::Superseded));
+}
+
+#[test]
+fn an_lsup_close_before_the_welcome_is_only_a_lost_link() {
+    let mut rig = Rig::new();
+    let (conn, _) = rig.dial();
+    rig.core.on_conn_closed(conn, Some(CODE_LSUP));
+    assert!(rig.core.exit_reason().is_none());
+    assert_eq!(rig.core.state(), LinkState::Connecting);
+}
+
+#[test]
+fn a_fresh_hello_that_gets_no_welcome_for_60s_exits_76_and_never_sends_zero_again() {
+    let mut rig = Rig::new();
+    let mut hellos = 0;
+    for _ in 0..59 {
+        let fx = rig.advance(1_000);
+        for effect in &fx.0 {
+            if let Effect::Dial { conn_id, .. } = effect {
+                rig.core.on_connected(*conn_id);
+                hellos += 1;
+                rig.core.on_dial_failed(*conn_id);
+            }
+        }
+        rig.fx();
+    }
+    assert!(hellos > 3);
+    assert!(rig.core.exit_reason().is_none());
+    let fx = rig.advance(2_000);
+    assert_eq!(rig.core.exit_reason(), Some(&ExitReason::FreshHelloExpired));
+    assert_eq!(rig.core.state(), LinkState::FreshHelloExpired);
+    assert_eq!(ExitReason::FreshHelloExpired.code(), 76);
+    assert!(
+        fx.signals()
+            .iter()
+            .any(|s| matches!(s, LinkSignal::Exit(ExitReason::FreshHelloExpired)))
+    );
+    assert_eq!(rig.advance(10_000).dials(), 0);
+}
+
+#[test]
+fn after_any_welcome_the_resume_generation_is_never_zero_even_past_60s() {
+    let mut rig = Rig::new();
+    let conn = rig.link_up();
+    rig.core.on_conn_closed(conn, None);
+    rig.fx();
+    rig.clock.advance_ms(120_000);
+    let (_, hello) = rig.dial();
+    assert_eq!(hello.resume_gen, 1);
+    assert!(rig.core.exit_reason().is_none());
+}
+
+#[test]
+fn a_refused_protocol_version_exits_with_the_reason() {
+    let mut rig = Rig::new();
+    let (conn, hello) = rig.dial();
+    rig.recv(
+        conn,
+        ControlFrame::Refused(Refused {
+            hello_nonce: hello.hello_nonce,
+            attempt_no: hello.attempt_no,
+            code: u32::from_be_bytes(*b"LPRO"),
+            reason: "protocol 1 is not supported".into(),
+        }),
+    );
+    assert_eq!(rig.core.state(), LinkState::VersionRefused);
+    assert_eq!(
+        rig.core.exit_reason(),
+        Some(&ExitReason::VersionRefused(
+            "protocol 1 is not supported".into()
+        ))
+    );
+}
+
+#[test]
+fn missing_acks_degrade_the_link_after_the_remote_or_local_window_and_a_new_ack_restores_it() {
+    for (local, degraded_at) in [(false, 10_000u64), (true, 4_000)] {
+        let mut rig = Rig::with(local);
+        let conn = rig.link_up();
+        assert_eq!(rig.core.state(), LinkState::Linked);
+        let beats = rig.advance(degraded_at - 100);
+        assert_eq!(rig.core.state(), LinkState::Linked, "local={local}");
+        rig.advance(100);
+        assert_eq!(rig.core.state(), LinkState::Degraded, "local={local}");
+        rig.ack(conn, &beats);
+        assert_eq!(rig.core.state(), LinkState::Linked, "local={local}");
+    }
+}
+
+#[test]
+fn the_fence_deadline_is_the_send_time_plus_ttl_minus_margin() {
+    let mut rig = Rig::new();
+    rig.link_up();
+    // The first heartbeat was sent and acked at link-up: the deadline is that send time + 30 s - 5 s.
+    rig.advance(24_900);
+    assert!(rig.core.fence_guard());
+    let fx = rig.advance(200);
+    assert!(!rig.core.fence_guard());
+    assert_eq!(rig.core.state(), LinkState::Fenced);
+    assert!(fx.signals().iter().any(|s| matches!(s, LinkSignal::Fenced)));
+}
+
+#[test]
+fn a_new_ack_after_a_fence_lifts_it_and_a_suspend_jump_trips_the_guard_at_once() {
+    let mut rig = Rig::new();
+    let conn = rig.link_up();
+    rig.open(GAME, 1);
+    assert!(rig.core.game_view(GAME).is_some());
+    // The machine slept for an hour: the suspend-inclusive clock jumps, with no tick in between.
+    rig.clock.advance_ms(3_600_000);
+    assert!(!rig.core.fence_guard());
+    assert!(matches!(
+        rig.core.open_game(Rig::game_open(OTHER_GAME, 2), [0; 32]),
+        Err(GameError::Fenced)
+    ));
+    let fx = rig.advance(0);
+    assert!(fx.signals().iter().any(|s| matches!(s, LinkSignal::Fenced)));
+    assert_eq!(fx.aborted_games(), vec![(GAME, GameAbortReason::Fenced)]);
+    assert_eq!(rig.core.state(), LinkState::Fenced);
+    // The pre-sleep heartbeat's late ack cannot unfence; a heartbeat sent after resuming can.
+    let fx = rig.advance(2_000);
+    rig.ack(conn, &fx);
+    assert!(rig.core.fence_guard());
+    assert_eq!(rig.core.state(), LinkState::Linked);
+}
+
+// ---- heartbeat verdicts ----
+
+#[test]
+fn a_missing_heartbeat_verdict_counts_as_revoked_and_aborts_the_whole_game() {
+    let mut rig = Rig::new();
+    let conn = rig.link_up();
+    rig.open(GAME, 1);
+    rig.join(conn, GAME, 1, false);
+    rig.join(conn, GAME, 2, false);
+    let fx = rig.advance(2_000);
+    let hb = fx.heartbeats()[0].clone();
+    assert_eq!(hb.games.len(), 1);
+    assert_eq!(hb.games[0].mgen, 2);
+    assert_eq!(hb.seats.len(), 2);
+    assert!(
+        hb.seats
+            .iter()
+            .all(|s| s.local == LocalSeatState::Attached && s.attached_mgen >= 1)
+    );
+    let ack = ControlFrame::HeartbeatAck(HeartbeatAck {
+        hb_seq: hb.hb_seq,
+        hub_unix_ms: WALL0 + rig.now(),
+        granted_ttl_ms: 30_000,
+        verdicts: vec![HeartbeatVerdict {
+            lease_id: 1,
+            verdict: HeartbeatVerdictKind::Renewed,
+        }],
+    });
+    let fx = rig.recv(conn, ack);
+    assert_eq!(
+        fx.aborted_games(),
+        vec![(GAME, GameAbortReason::LeaseLost(2))]
+    );
+    assert!(fx.has_frame(|f| matches!(f, ControlFrame::GameAbort { game_uid: GAME })));
+    assert!(rig.core.game_view(GAME).is_none());
+}
+
+#[test]
+fn revoked_expired_and_unknown_verdicts_are_lost_but_admitting_is_fine_only_for_a_taking_seat() {
+    for verdict in [
+        HeartbeatVerdictKind::Revoked,
+        HeartbeatVerdictKind::Expired,
+        HeartbeatVerdictKind::Unknown,
+        HeartbeatVerdictKind::Admitting,
+    ] {
+        let mut rig = Rig::new();
+        let conn = rig.link_up();
+        rig.open(GAME, 1);
+        rig.join(conn, GAME, 1, false);
+        let fx = rig.advance(2_000);
+        let ack = rig.ack_frame(fx.heartbeats()[0], |_| verdict);
+        let fx = rig.recv(conn, ack);
+        assert_eq!(fx.aborted_games().len(), 1, "{verdict:?}");
+    }
+}
+
+// ---- save groups ----
+
+#[test]
+fn r1a_a_stale_first_group_discards_the_queued_second_and_aborts_the_game_without_sending_it() {
+    let mut rig = Rig::new();
+    let conn = rig.link_up();
+    rig.open(GAME, 1);
+    rig.join(conn, GAME, 1, false);
+    rig.join(conn, GAME, 2, false);
+    let g1 = rig.capture(GAME, SaveReason::Trade, &[1, 2], 1);
+    let fx = rig.fx();
+    assert_eq!(fx.groups().len(), 1, "one group in flight");
+    assert_eq!(fx.groups()[0].group_id, g1);
+    let g2 = rig.capture(GAME, SaveReason::Leave, &[1, 2], 2);
+    assert!(
+        rig.fx().groups().is_empty(),
+        "the second capture only queues"
+    );
+    assert_eq!(rig.core.queued_group_ids(GAME), vec![g1, g2]);
+
+    let fx = rig.receipt(conn, g1, SaveOutcome::Stale);
+    assert_eq!(
+        fx.aborted_games(),
+        vec![(GAME, GameAbortReason::HubRejected(SaveOutcome::Stale))]
+    );
+    assert!(fx.groups().is_empty(), "G2 is never sent");
+    assert!(
+        !fx.has_frame(|f| matches!(f, ControlFrame::GameAbort { .. })),
+        "the hub aborted it already"
+    );
+    assert!(rig.core.game_view(GAME).is_none());
+    assert!(rig.core.queued_group_ids(GAME).is_empty());
+    assert!(rig.advance(60_000).groups().is_empty());
+}
+
+#[test]
+fn rejected_also_aborts_the_game() {
+    let mut rig = Rig::new();
+    let conn = rig.link_up();
+    rig.open(GAME, 1);
+    rig.join(conn, GAME, 1, false);
+    let g1 = rig.capture(GAME, SaveReason::Periodic, &[1], 1);
+    let fx = rig.receipt(conn, g1, SaveOutcome::Rejected);
+    assert_eq!(
+        fx.aborted_games(),
+        vec![(GAME, GameAbortReason::HubRejected(SaveOutcome::Rejected))]
+    );
+}
+
+#[test]
+fn r1b_a_delayed_group_times_out_reconnects_and_resends_the_same_group_id_which_commits_once() {
+    let mut rig = Rig::new();
+    let conn = rig.link_up();
+    rig.open(GAME, 1);
+    rig.open(OTHER_GAME, 2);
+    rig.join(conn, GAME, 1, false);
+    rig.join(conn, OTHER_GAME, 9, false);
+    let g1 = rig.capture(GAME, SaveReason::Periodic, &[1], 1);
+    let first = rig.fx().groups();
+    assert_eq!(first.len(), 1);
+
+    // Heartbeats keep flowing and being acked; the stream never answers.
+    let fx = rig.run(19_000, 500);
+    assert!(
+        fx.groups().is_empty() && fx.closes() == 0,
+        "no timeout before 20 s"
+    );
+    assert_eq!(rig.core.state(), LinkState::Linked);
+    let fx = rig.run(2_000, 500);
+    assert_eq!(
+        fx.closes(),
+        1,
+        "V-NET-7: the receipt timeout closes the connection"
+    );
+    let resent = fx.groups();
+    assert_eq!(
+        resent.len(),
+        1,
+        "and resends exactly once after the reconnect"
+    );
+    assert_eq!(resent[0].group_id, g1);
+    assert_eq!(*resent[0], *first[0], "unchanged");
+    assert!(rig.core.exit_reason().is_none());
+
+    let conn = rig.core.current_conn_id().unwrap();
+    let fx = rig.receipt(conn, g1, SaveOutcome::Committed);
+    assert!(fx.aborted_games().is_empty());
+    assert!(rig.core.queued_group_ids(GAME).is_empty());
+
+    // The idle game is never aborted by dirty exhaustion, however long it idles.
+    let fx = rig.run(400_000, 2_000);
+    assert!(fx.aborted_games().is_empty());
+    assert!(rig.core.game_view(OTHER_GAME).is_some());
+}
+
+#[test]
+fn the_local_hub_receipt_timeout_is_10s() {
+    let mut rig = Rig::with(true);
+    let conn = rig.link_up();
+    rig.open(GAME, 1);
+    rig.join(conn, GAME, 1, false);
+    rig.capture(GAME, SaveReason::Periodic, &[1], 1);
+    rig.fx();
+    assert_eq!(rig.run(9_000, 500).closes(), 0);
+    assert_eq!(rig.run(1_500, 500).closes(), 1);
+}
+
+#[test]
+fn r1c_a_hub_crash_between_commit_and_receipt_resends_and_the_duplicate_pops_g1_then_g2_goes_out() {
+    let mut rig = Rig::new();
+    let conn = rig.link_up();
+    rig.open(GAME, 1);
+    rig.join(conn, GAME, 1, false);
+    let g1 = rig.capture(GAME, SaveReason::Trade, &[1], 1);
+    let g2 = rig.capture(GAME, SaveReason::Leave, &[1], 2);
+    rig.fx();
+    rig.core.on_conn_closed(conn, None);
+    rig.fx();
+    let fx = rig.run(1_000, 100);
+    let resent = fx.groups();
+    assert_eq!(resent.len(), 1);
+    assert_eq!(resent[0].group_id, g1);
+    let conn = rig.core.current_conn_id().unwrap();
+    let fx = rig.receipt(conn, g1, SaveOutcome::DuplicateOfCommitted);
+    let next = fx.groups();
+    assert_eq!(next.len(), 1);
+    assert_eq!(next[0].group_id, g2);
+    assert!(fx.aborted_games().is_empty());
+}
+
+#[test]
+fn a_late_duplicate_receipt_for_a_popped_group_is_ignored() {
+    let mut rig = Rig::new();
+    let conn = rig.link_up();
+    rig.open(GAME, 1);
+    rig.join(conn, GAME, 1, false);
+    let g1 = rig.capture(GAME, SaveReason::Trade, &[1], 1);
+    let g2 = rig.capture(GAME, SaveReason::Leave, &[1], 2);
+    rig.fx();
+    assert_eq!(
+        rig.receipt(conn, g1, SaveOutcome::Committed).groups()[0].group_id,
+        g2
+    );
+    let fx = rig.receipt(conn, g1, SaveOutcome::DuplicateOfCommitted);
+    assert!(fx.groups().is_empty() && fx.aborted_games().is_empty());
+    assert_eq!(rig.core.queued_group_ids(GAME), vec![g2]);
+}
+
+#[test]
+fn r1d_a_seat_attaching_during_an_upload_is_not_in_that_group_but_in_the_next() {
+    let mut rig = Rig::new();
+    let conn = rig.link_up();
+    rig.open(GAME, 1);
+    assert_eq!(rig.join(conn, GAME, 1, false), 1);
+    assert_eq!(rig.join(conn, GAME, 2, false), 2);
+    let g1 = rig.capture(GAME, SaveReason::Periodic, &[1, 2], 1);
+    let sent = rig.fx().groups();
+    assert_eq!((sent[0].mgen, sent[0].seats.len()), (2, 2));
+
+    assert_eq!(
+        rig.join(conn, GAME, 3, false),
+        3,
+        "C attaches at mgen k+1 while G1 uploads"
+    );
+    let fx = rig.advance(2_000);
+    let hb = fx.heartbeats()[0];
+    assert_eq!(hb.games[0].mgen, 3);
+    assert!(
+        hb.seats
+            .iter()
+            .any(|s| s.lease_id == 3 && s.attached_mgen == 3)
+    );
+    rig.ack(conn, &fx);
+
+    assert!(
+        rig.receipt(conn, g1, SaveOutcome::Committed)
+            .aborted_games()
+            .is_empty()
+    );
+    rig.capture(GAME, SaveReason::Periodic, &[1, 2, 3], 2);
+    let g2 = rig.fx().groups();
+    assert_eq!(g2[0].mgen, 3);
+    assert!(
+        g2[0]
+            .seats
+            .iter()
+            .any(|s| s.lease_id == 3 && s.attached_mgen == 3 && !s.is_final)
+    );
+    assert!(g2[0].seats.iter().all(|s| s.attached_mgen <= g2[0].mgen));
+}
+
+#[test]
+fn r1e_a_departed_seat_stays_pending_final_across_heartbeats_and_a_reconnect_until_its_final_group_commits()
+ {
+    let mut rig = Rig::new();
+    let conn = rig.link_up();
+    rig.open(GAME, 1);
+    rig.join(conn, GAME, 1, false);
+    rig.join(conn, GAME, 2, false);
+    let g1 = rig.capture(GAME, SaveReason::Periodic, &[1, 2], 1);
+    rig.fx();
+    let g2 = rig
+        .core
+        .depart_seat(GAME, 1, SaveReason::Leave, Rig::images(&[1, 2], 2))
+        .unwrap();
+    assert!(
+        rig.fx().groups().is_empty(),
+        "G2 queues behind the in-flight G1"
+    );
+    let view = rig.core.game_view(GAME).unwrap();
+    assert_eq!(view.mgen, 3);
+    let seat = view.seats.iter().find(|s| s.lease_id == 1).unwrap();
+    assert_eq!((seat.attached_mgen, seat.pending_final), (1, Some(g2)));
+
+    let fx = rig.run(10_000, 2_000);
+    let beats = fx.heartbeats();
+    assert!(beats.len() >= 5);
+    for hb in &beats {
+        let a = hb.seats.iter().find(|s| s.lease_id == 1).unwrap();
+        assert_eq!(
+            (a.local, a.attached_mgen, a.final_group_id),
+            (LocalSeatState::PendingFinal, 1, g2)
+        );
+    }
+    assert!(fx.aborted_games().is_empty());
+
+    // R1: the reconnect carries the pending_final seat in Hello.Held.
+    let conn = rig.core.current_conn_id().unwrap();
+    rig.core.on_conn_closed(conn, None);
+    rig.fx();
+    rig.clock.advance_ms(300);
+    let (conn, hello) = rig.dial();
+    let held = hello.held.iter().find(|h| h.lease_id == 1).unwrap();
+    assert_eq!(
+        (held.local, held.attached_mgen, held.final_group_id),
+        (LocalSeatState::PendingFinal, 1, g2)
+    );
+    let fx = rig.welcome(conn, &hello);
+    assert_eq!(fx.groups().len(), 1);
+    assert_eq!(fx.groups()[0].group_id, g1, "G1 is resent first");
+    assert!(
+        rig.core
+            .game_view(GAME)
+            .unwrap()
+            .seats
+            .iter()
+            .any(|s| s.lease_id == 1)
+    );
+
+    let fx = rig.receipt(conn, g1, SaveOutcome::Committed);
+    assert_eq!(fx.groups()[0].group_id, g2);
+    assert!(
+        rig.core
+            .game_view(GAME)
+            .unwrap()
+            .seats
+            .iter()
+            .any(|s| s.lease_id == 1),
+        "still held after G1"
+    );
+    let fx = rig.receipt(conn, g2, SaveOutcome::Committed);
+    assert!(
+        fx.signals()
+            .iter()
+            .any(|s| matches!(s, LinkSignal::SeatReleased { lease_id: 1, .. }))
+    );
+    assert!(
+        !rig.core
+            .game_view(GAME)
+            .unwrap()
+            .seats
+            .iter()
+            .any(|s| s.lease_id == 1)
+    );
+    assert!(
+        rig.core
+            .game_view(GAME)
+            .unwrap()
+            .seats
+            .iter()
+            .any(|s| s.lease_id == 2)
+    );
+}
+
+fn r1f_setup(rig: &mut Rig) -> (u64, [u8; 16]) {
+    let conn = rig.link_up();
+    rig.open(GAME, 1);
+    rig.join(conn, GAME, 1, false);
+    let k = rig.join(conn, GAME, 3, false);
+    let g = rig
+        .core
+        .depart_seat(GAME, 3, SaveReason::Leave, Rig::images(&[1, 3], 1))
+        .unwrap();
+    assert_eq!(k, 2);
+    rig.fx();
+    // No heartbeat has been sent since C attached and departed; the link drops now.
+    rig.core.on_conn_closed(conn, None);
+    rig.fx();
+    rig.clock.advance_ms(300);
+    (k, g)
+}
+
+#[test]
+fn r1f_attach_and_depart_before_any_heartbeat_then_replay_commits_without_aborting() {
+    let mut rig = Rig::new();
+    let (k, g) = r1f_setup(&mut rig);
+    let (conn, hello) = rig.dial();
+    let held = hello.held.iter().find(|h| h.lease_id == 3).unwrap();
+    assert_eq!(
+        (held.local, held.attached_mgen, held.final_group_id),
+        (LocalSeatState::PendingFinal, k, g)
+    );
+    assert_ne!(
+        held.attached_mgen, 0,
+        "attached_mgen is never zero on a pending_final lease"
+    );
+    let fx = rig.welcome(conn, &hello);
+    assert_eq!(fx.groups()[0].group_id, g);
+    let fx = rig.receipt(conn, g, SaveOutcome::Committed);
+    assert!(fx.aborted_games().is_empty());
+    assert!(
+        fx.signals()
+            .iter()
+            .any(|s| matches!(s, LinkSignal::SeatReleased { lease_id: 3, .. }))
+    );
+    assert!(rig.core.game_view(GAME).is_some());
+}
+
+#[test]
+fn r1f_a_lost_final_receipt_is_a_released_by_final_welcome_verdict_not_a_revocation() {
+    let mut rig = Rig::new();
+    let (k, g) = r1f_setup(&mut rig);
+    let (conn, hello) = rig.dial();
+    let verdicts = hello
+        .held
+        .iter()
+        .map(|h| WelcomeVerdict {
+            lease_id: h.lease_id,
+            verdict: if h.lease_id == 3 {
+                WelcomeVerdictKind::ReleasedByFinal
+            } else {
+                WelcomeVerdictKind::Kept
+            },
+        })
+        .collect();
+    assert_eq!(
+        hello
+            .held
+            .iter()
+            .find(|h| h.lease_id == 3)
+            .unwrap()
+            .attached_mgen,
+        k
+    );
+    let frame = rig.welcome_frame(&hello, 2, verdicts);
+    let fx = rig.recv(conn, frame);
+    assert!(fx.aborted_games().is_empty(), "the game is never aborted");
+    assert!(
+        fx.signals()
+            .iter()
+            .any(|s| matches!(s, LinkSignal::SeatReleased { lease_id: 3, .. }))
+    );
+    assert!(fx.groups().is_empty(), "G is popped, not resent");
+    assert!(rig.core.queued_group_ids(GAME).is_empty());
+    assert!(
+        !rig.core
+            .game_view(GAME)
+            .unwrap()
+            .seats
+            .iter()
+            .any(|s| s.lease_id == 3)
+    );
+    let _ = g;
+}
+
+#[test]
+fn a_released_by_final_heartbeat_verdict_releases_the_seat_without_aborting() {
+    let mut rig = Rig::new();
+    let conn = rig.link_up();
+    rig.open(GAME, 1);
+    rig.join(conn, GAME, 1, false);
+    rig.join(conn, GAME, 2, false);
+    rig.core
+        .depart_seat(GAME, 2, SaveReason::Leave, Rig::images(&[1, 2], 1))
+        .unwrap();
+    rig.fx();
+    let fx = rig.advance(2_000);
+    let ack = rig.ack_frame(fx.heartbeats()[0], |s| {
+        if s.local == LocalSeatState::PendingFinal {
+            HeartbeatVerdictKind::ReleasedByFinal
+        } else {
+            HeartbeatVerdictKind::Renewed
+        }
+    });
+    let fx = rig.recv(conn, ack);
+    assert!(fx.aborted_games().is_empty());
+    assert!(
+        fx.signals()
+            .iter()
+            .any(|s| matches!(s, LinkSignal::SeatReleased { lease_id: 2, .. }))
+    );
+    assert!(rig.core.queued_group_ids(GAME).is_empty());
+}
+
+#[test]
+fn busy_retries_the_exact_same_group_after_1_2_then_4_seconds() {
+    let mut rig = Rig::new();
+    let conn = rig.link_up();
+    rig.open(GAME, 1);
+    rig.join(conn, GAME, 1, false);
+    let g1 = rig.capture(GAME, SaveReason::Periodic, &[1], 1);
+    rig.fx();
+    for wait in [1_000u64, 2_000, 4_000, 4_000] {
+        let fx = rig.receipt(conn, g1, SaveOutcome::Busy);
+        assert!(fx.groups().is_empty());
+        let fx = rig.run(wait - 100, 100);
+        assert!(fx.groups().is_empty(), "wait {wait}");
+        let fx = rig.run(100, 100);
+        assert_eq!(fx.groups().len(), 1, "wait {wait}");
+        assert_eq!(fx.groups()[0].group_id, g1);
+    }
+}
+
+#[test]
+fn dirty_exhaustion_counts_from_the_oldest_unresolved_capture_and_spares_an_idle_game() {
+    let mut rig = Rig::new();
+    let conn = rig.link_up();
+    rig.open(GAME, 1);
+    rig.open(OTHER_GAME, 2);
+    rig.join(conn, GAME, 1, false);
+    rig.join(conn, OTHER_GAME, 9, false);
+    rig.capture(GAME, SaveReason::Periodic, &[1], 1);
+    rig.fx();
+    let fx = rig.run(299_000, 1_000);
+    assert!(fx.aborted_games().is_empty());
+    let fx = rig.run(2_000, 500);
+    assert_eq!(
+        fx.aborted_games(),
+        vec![(GAME, GameAbortReason::DirtyExhaustion)]
+    );
+    assert!(fx.has_frame(|f| matches!(f, ControlFrame::GameAbort { game_uid: GAME })));
+    assert!(rig.core.game_view(OTHER_GAME).is_some());
+}
+
+#[test]
+fn group_chaining_starts_at_the_zero_genesis_and_revisions_follow_the_predecessor() {
+    let mut rig = Rig::new();
+    let conn = rig.link_up();
+    rig.open(GAME, 1);
+    rig.join(conn, GAME, 1, true);
+    let image0 = vec![0xEE; 32];
+    let mut ids = Vec::new();
+    for tag in 1..=3u8 {
+        let images = vec![SeatImage {
+            lease_id: 1,
+            char_image: vec![tag; 8],
+            stash_image: Some(vec![tag; 4]),
+            sale: None,
+        }];
+        ids.push(
+            rig.core
+                .capture(GAME, SaveReason::Periodic, images)
+                .unwrap(),
+        );
+    }
+    let fx = rig.fx();
+    let first = fx.groups();
+    assert_eq!(first.len(), 1, "only the head is on the wire");
+    let g1 = &first[0];
+    assert_eq!((g1.group_seq, g1.prev_group_id), (1, ZERO_GROUP_ID));
+    assert_ne!(g1.group_id, ZERO_GROUP_ID);
+    let s1 = &g1.seats[0];
+    assert_eq!(
+        (s1.save_seq, s1.base_char_rev, s1.base_char_sha256),
+        (1, 10, sha(&image0))
+    );
+    let stash1 = s1.stash.as_ref().unwrap();
+    assert_eq!(
+        (stash1.base_rev, stash1.base_sha256),
+        (20, sha(&[0xDD; 16]))
+    );
+
+    let mut prev = g1.clone();
+    for (i, id) in ids.iter().enumerate().skip(1) {
+        let fx = rig.receipt(conn, prev.group_id, SaveOutcome::Committed);
+        let next = fx.groups().pop().unwrap();
+        assert_eq!(next.group_id, *id);
+        assert_eq!(
+            (next.group_seq, next.prev_group_id),
+            (i as u64 + 1, prev.group_id)
+        );
+        let (p, n) = (&prev.seats[0], &next.seats[0]);
+        assert_eq!(
+            (n.save_seq, n.base_char_rev, n.base_char_sha256),
+            (p.save_seq + 1, p.base_char_rev + 1, sha(&p.char_image))
+        );
+        let (ps, ns) = (p.stash.as_ref().unwrap(), n.stash.as_ref().unwrap());
+        assert_eq!(
+            (ns.base_rev, ns.base_sha256),
+            (ps.base_rev + 1, sha(&ps.image))
+        );
+        prev = next;
+    }
+}
+
+#[test]
+fn a_capture_must_cover_exactly_the_required_seats_and_three_failures_abort_the_game() {
+    let mut rig = Rig::new();
+    let conn = rig.link_up();
+    rig.open(GAME, 1);
+    rig.join(conn, GAME, 1, false);
+    rig.join(conn, GAME, 2, false);
+    let err = rig
+        .core
+        .capture(GAME, SaveReason::Periodic, Rig::images(&[1], 1))
+        .unwrap_err();
+    assert_eq!(err, GameError::SeatSetMismatch);
+    assert!(
+        rig.core.queued_group_ids(GAME).is_empty(),
+        "a seat is never omitted"
+    );
+    rig.core.capture_failed(GAME);
+    assert!(rig.fx().aborted_games().is_empty());
+    // A good capture resets the counter.
+    rig.capture(GAME, SaveReason::Periodic, &[1, 2], 1);
+    rig.fx();
+    rig.core.capture_failed(GAME);
+    rig.core.capture_failed(GAME);
+    assert!(rig.fx().aborted_games().is_empty());
+    rig.core.capture_failed(GAME);
+    let fx = rig.fx();
+    assert_eq!(
+        fx.aborted_games(),
+        vec![(GAME, GameAbortReason::CaptureFailed)]
+    );
+    assert!(fx.has_frame(|f| matches!(f, ControlFrame::GameAbort { game_uid: GAME })));
+}
+
+#[test]
+fn at_most_eight_captures_queue_per_game() {
+    let mut rig = Rig::new();
+    let conn = rig.link_up();
+    rig.open(GAME, 1);
+    rig.join(conn, GAME, 1, false);
+    for tag in 0..8 {
+        rig.capture(GAME, SaveReason::Periodic, &[1], tag);
+    }
+    let err = rig
+        .core
+        .capture(GAME, SaveReason::Periodic, Rig::images(&[1], 9))
+        .unwrap_err();
+    assert_eq!(err, GameError::QueueFull);
+    assert_eq!(rig.core.queued_group_ids(GAME).len(), 8);
+}
+
+#[test]
+fn captures_queue_while_the_link_is_down_and_send_after_the_welcome() {
+    let mut rig = Rig::new();
+    let conn = rig.link_up();
+    rig.open(GAME, 1);
+    rig.join(conn, GAME, 1, false);
+    rig.core.on_conn_closed(conn, None);
+    rig.fx();
+    let g1 = rig.capture(GAME, SaveReason::Death, &[1], 1);
+    assert!(rig.fx().groups().is_empty());
+    rig.clock.advance_ms(300);
+    let (conn, hello) = rig.dial();
+    let fx = rig.welcome(conn, &hello);
+    assert_eq!(
+        fx.groups().iter().map(|g| g.group_id).collect::<Vec<_>>(),
+        vec![g1]
+    );
+}
+
+#[test]
+fn a_game_closes_only_after_every_capture_resolved_and_sends_game_closed() {
+    let mut rig = Rig::new();
+    let conn = rig.link_up();
+    rig.open(GAME, 1);
+    rig.join(conn, GAME, 1, false);
+    assert_eq!(
+        rig.core.close_game(GAME),
+        Err(GameError::SeatsStillAttached)
+    );
+    let g = rig
+        .core
+        .depart_seat(GAME, 1, SaveReason::Close, Rig::images(&[1], 1))
+        .unwrap();
+    rig.fx();
+    rig.core.close_game(GAME).unwrap();
+    assert!(
+        !rig.fx()
+            .has_frame(|f| matches!(f, ControlFrame::GameClosed { .. }))
+    );
+    let fx = rig.receipt(conn, g, SaveOutcome::Committed);
+    assert!(fx.has_frame(|f| matches!(f, ControlFrame::GameClosed { game_uid: GAME })));
+    assert!(rig.core.game_view(GAME).is_none());
+}
+
+// ---- tickets, claims, takes ----
+
+#[test]
+fn stage_a_checks_the_game_flags_the_offer_and_single_use() {
+    let mut rig = Rig::new();
+    let conn = rig.link_up();
+    rig.open(GAME, 1);
+    let ticket = rig.offer(conn, GAME, 1, 1, false);
+    let wrong_edition = TargetGame {
+        edition: 2,
+        ..Rig::target(GAME)
+    };
+    assert_eq!(
+        rig.core.claim_ticket(&ticket, wrong_edition),
+        Err(TicketReject::Ticket(TicketError::WrongEdition))
+    );
+    let hardcore = TargetGame {
+        hardcore: true,
+        ..Rig::target(GAME)
+    };
+    assert_eq!(
+        rig.core.claim_ticket(&ticket, hardcore),
+        Err(TicketReject::Ticket(TicketError::WrongHardcore))
+    );
+    let ladder = TargetGame {
+        ladder: true,
+        ..Rig::target(GAME)
+    };
+    assert_eq!(
+        rig.core.claim_ticket(&ticket, ladder),
+        Err(TicketReject::Ticket(TicketError::WrongLadder))
+    );
+    assert_eq!(
+        rig.core.claim_ticket(&ticket, Rig::target(OTHER_GAME)),
+        Err(TicketReject::Ticket(TicketError::WrongGameUid))
+    );
+    assert!(rig.fx().frames().is_empty(), "refused before any SeatClaim");
+    assert_eq!(
+        rig.core.claim_ticket(&ticket[..100], Rig::target(GAME)),
+        Err(TicketReject::Ticket(TicketError::BadLength))
+    );
+
+    let handle = rig.core.claim_ticket(&ticket, Rig::target(GAME)).unwrap();
+    assert_eq!(rig.core.claim_status(&handle), ClaimStatus::Pending);
+    assert_eq!(
+        rig.core.claim_ticket(&ticket, Rig::target(GAME)),
+        Err(TicketReject::NoMatchingOffer),
+        "single use"
+    );
+
+    let mut bad = ticket.clone();
+    bad[100] ^= 1;
+    assert!(matches!(
+        rig.core.claim_ticket(&bad, Rig::target(GAME)),
+        Err(TicketReject::Ticket(_))
+    ));
+}
+
+#[test]
+fn a_ticket_without_a_matching_offer_is_refused() {
+    let mut rig = Rig::new();
+    let conn = rig.link_up();
+    let ticket = rig.offer(conn, GAME, 1, 1, false);
+    rig.core.on_frame(
+        conn,
+        ControlFrame::LeaseRevoked {
+            lease_id: 1,
+            lease_epoch: 1,
+            reason: 0,
+        },
+    );
+    assert_eq!(
+        rig.core.claim_ticket(&ticket, Rig::target(GAME)),
+        Err(TicketReject::NoMatchingOffer)
+    );
+}
+
+#[test]
+fn a_lost_claim_ends_the_admission_and_stage_b_checks_manifest_identity_and_entitlements() {
+    let mut rig = Rig::new();
+    let conn = rig.link_up();
+    let ticket = rig.offer(conn, GAME, 1, 1, false);
+    let handle = rig.core.claim_ticket(&ticket, Rig::target(GAME)).unwrap();
+    rig.recv(
+        conn,
+        ControlFrame::SeatClaimAck {
+            lease_id: 1,
+            lease_epoch: 1,
+            attempt_id: handle.attempt_id,
+            verdict: SeatClaimVerdict::Lost,
+        },
+    );
+    assert_eq!(
+        rig.core.claim_status(&handle),
+        ClaimStatus::Failed(Some(SeatOutcome::ClaimLost))
+    );
+
+    let ticket = rig.offer(conn, GAME, 2, 1, false);
+    rig.claim(conn, GAME, 2, &ticket);
+    assert_eq!(
+        rig.core.verify_stage_b(2, 1, [0xFF; 32], USER_HASH, 4, 4),
+        Err(StageBError::Manifest)
+    );
+    assert_eq!(
+        rig.core.verify_stage_b(2, 1, MANIFEST, [0xAA; 32], 4, 4),
+        Err(StageBError::Identity)
+    );
+    assert_eq!(
+        rig.core.verify_stage_b(2, 1, MANIFEST, USER_HASH, 0, 4),
+        Err(StageBError::Entitlements)
+    );
+    assert_eq!(
+        rig.core.verify_stage_b(9, 1, MANIFEST, USER_HASH, 4, 4),
+        Err(StageBError::UnknownSeat)
+    );
+}
+
+#[test]
+fn r4_a_take_marks_the_seat_taking_in_heartbeats_and_a_duplicate_take_resends_the_same_attempt() {
+    let mut rig = Rig::new();
+    let conn = rig.link_up();
+    rig.open(GAME, 1);
+    let ticket = rig.offer(conn, GAME, 1, 1, false);
+    let attempt = rig.claim(conn, GAME, 1, &ticket);
+    assert_eq!(
+        rig.core.take_seat(1, 1, [0; 32], 0, MANIFEST),
+        Ok(()),
+        "stage B already verified; the take itself is idempotent"
+    );
+    rig.fx();
+    rig.take(1);
+    let fx = rig.fx();
+    let takes: Vec<_> = fx
+        .frames()
+        .into_iter()
+        .filter(|f| matches!(f, ControlFrame::SeatTake { .. }))
+        .collect();
+    assert_eq!(takes.len(), 1);
+    assert!(
+        matches!(takes[0], ControlFrame::SeatTake { attempt_id, .. } if *attempt_id == attempt)
+    );
+    assert_eq!(rig.core.take_status(1, 1), TakeStatus::Pending);
+
+    let fx = rig.advance(2_000);
+    let seat = fx.heartbeats()[0]
+        .seats
+        .iter()
+        .find(|s| s.lease_id == 1)
+        .copied()
+        .unwrap();
+    assert_eq!(
+        (seat.local, seat.attached_mgen),
+        (LocalSeatState::Taking, 0)
+    );
+
+    // The hub re-acks the same attempt twice; a different attempt is stale.
+    assert!(
+        rig.take_ack(conn, 1, attempt, SeatTakeVerdict::Active)
+            .signals()
+            .iter()
+            .any(|s| matches!(s, LinkSignal::SeatTakeActive { .. }))
+    );
+    assert!(
+        rig.take_ack(conn, 1, attempt, SeatTakeVerdict::Active)
+            .signals()
+            .is_empty()
+    );
+    rig.take_ack(conn, 1, [0xEE; 16], SeatTakeVerdict::Lost);
+    assert_eq!(rig.core.take_status(1, 1), TakeStatus::Active);
+    assert_eq!(rig.core.attach_seat(GAME, 1, 1), Ok(1));
+}
+
+#[test]
+fn r4g_a_take_ack_delayed_past_6s_aborts_the_seat_and_the_late_ack_never_attaches_it() {
+    let mut rig = Rig::new();
+    let conn = rig.link_up();
+    rig.open(GAME, 1);
+    let ticket = rig.offer(conn, GAME, 1, 1, false);
+    let attempt = rig.claim(conn, GAME, 1, &ticket);
+    rig.take(1);
+    rig.fx();
+
+    // Heartbeats list the seat as taking and the hub answers admitting, so nothing is revoked before 6 s.
+    let mut aborts = 0;
+    for _ in 0..2 {
+        let fx = rig.advance(2_000);
+        let hb = fx.heartbeats()[0];
+        assert_eq!(hb.seats[0].local, LocalSeatState::Taking);
+        let ack = rig.ack_frame(hb, |_| HeartbeatVerdictKind::Admitting);
+        assert!(rig.recv(conn, ack).aborted_games().is_empty());
+        aborts += fx
+            .frames()
+            .iter()
+            .filter(|f| matches!(f, ControlFrame::SeatAbort { .. }))
+            .count();
+    }
+    assert_eq!(aborts, 0);
+    assert_eq!(rig.core.take_status(1, 1), TakeStatus::Pending);
+
+    let fx = rig.advance(2_000);
+    let abort: Vec<_> = fx
+        .frames()
+        .into_iter()
+        .filter(|f| matches!(f, ControlFrame::SeatAbort { .. }))
+        .collect();
+    assert_eq!(abort.len(), 1);
+    assert!(
+        matches!(abort[0], ControlFrame::SeatAbort { attempt_id, reason, .. }
+        if *attempt_id == attempt && *reason == abort_reason::TIMEOUT)
+    );
+    assert_eq!(
+        rig.core.take_status(1, 1),
+        TakeStatus::Failed(Some(SeatOutcome::TimedOut))
+    );
+    assert!(fx.signals().iter().any(|s| matches!(
+        s,
+        LinkSignal::SeatLost {
+            reason: SeatLostReason::Timeout,
+            ..
+        }
+    )));
+
+    let fx = rig.advance(1_000);
+    assert!(
+        !fx.signals()
+            .iter()
+            .any(|s| matches!(s, LinkSignal::SeatTakeActive { .. }))
+    );
+    let late = rig.take_ack(conn, 1, attempt, SeatTakeVerdict::Active);
+    assert!(late.signals().is_empty());
+    assert_eq!(
+        rig.core.attach_seat(GAME, 1, 1),
+        Err(GameError::SeatNotReady)
+    );
+    assert!(rig.core.game_view(GAME).unwrap().seats.is_empty());
+}
+
+#[test]
+fn r4e_a_link_drop_after_the_take_lists_the_seat_aborting_in_the_next_hello_and_it_is_dropped_after_the_welcome()
+ {
+    let mut rig = Rig::new();
+    let conn = rig.link_up();
+    rig.open(GAME, 1);
+    let ticket = rig.offer(conn, GAME, 1, 1, false);
+    let attempt = rig.claim(conn, GAME, 1, &ticket);
+    rig.take(1);
+    rig.fx();
+    rig.core.on_conn_closed(conn, None);
+    let fx = rig.fx();
+    assert!(fx.signals().iter().any(|s| matches!(
+        s,
+        LinkSignal::SeatLost {
+            reason: SeatLostReason::LinkLost,
+            ..
+        }
+    )));
+    assert_eq!(
+        rig.core.take_status(1, 1),
+        TakeStatus::Failed(Some(SeatOutcome::LinkLost))
+    );
+    rig.clock.advance_ms(300);
+    let (conn2, hello) = rig.dial();
+    let held = hello.held.iter().find(|h| h.lease_id == 1).unwrap();
+    assert_eq!(held.local, LocalSeatState::Aborting);
+    rig.welcome(conn2, &hello);
+    assert!(rig.core.admission_record("Acct1", "Hero").is_none());
+    assert_eq!(rig.core.pending_seat_count(), 0);
+
+    // R4(h): an ack that arrives afterwards, on either connection, cannot attach the seat.
+    rig.take_ack(conn, 1, attempt, SeatTakeVerdict::Active);
+    rig.take_ack(conn2, 1, attempt, SeatTakeVerdict::Active);
+    assert_eq!(
+        rig.core.attach_seat(GAME, 1, 1),
+        Err(GameError::SeatNotReady)
+    );
+}
+
+#[test]
+fn an_admitting_seat_survives_a_link_drop_as_admitting_but_an_unanswered_claim_becomes_aborting() {
+    let mut rig = Rig::new();
+    let conn = rig.link_up();
+    let t1 = rig.offer(conn, GAME, 1, 1, false);
+    rig.claim(conn, GAME, 1, &t1);
+    let t2 = rig.offer(conn, GAME, 2, 1, false);
+    let pending = rig.core.claim_ticket(&t2, Rig::target(GAME)).unwrap();
+    rig.fx();
+    rig.core.on_conn_closed(conn, None);
+    rig.fx();
+    assert_eq!(
+        rig.core.claim_status(&pending),
+        ClaimStatus::Failed(Some(SeatOutcome::LinkLost))
+    );
+    rig.clock.advance_ms(300);
+    let (_, hello) = rig.dial();
+    let local = |lease| {
+        hello
+            .held
+            .iter()
+            .find(|h| h.lease_id == lease)
+            .unwrap()
+            .local
+    };
+    assert_eq!(local(1), LocalSeatState::Admitting);
+    assert_eq!(local(2), LocalSeatState::Aborting);
+}
+
+#[test]
+fn abort_seat_sends_an_idempotent_abort_when_linked_and_lists_aborting_when_not() {
+    let mut rig = Rig::new();
+    let conn = rig.link_up();
+    let t1 = rig.offer(conn, GAME, 1, 1, false);
+    let a1 = rig.claim(conn, GAME, 1, &t1);
+    assert_eq!(
+        rig.core.abort_seat(1, 1, [1; 16], abort_reason::FAILED),
+        Err(super::tickets::SeatError::AttemptMismatch)
+    );
+    rig.core
+        .abort_seat(1, 1, a1, abort_reason::IDENTITY)
+        .unwrap();
+    assert!(rig.fx().has_frame(
+        |f| matches!(f, ControlFrame::SeatAbort { reason, .. } if *reason == abort_reason::IDENTITY)
+    ));
+    assert_eq!(
+        rig.core.abort_seat(1, 1, a1, abort_reason::FAILED),
+        Err(super::tickets::SeatError::UnknownSeat)
+    );
+
+    let t2 = rig.offer(conn, GAME, 2, 1, false);
+    let a2 = rig.claim(conn, GAME, 2, &t2);
+    rig.core.on_conn_closed(conn, None);
+    rig.fx();
+    // Admitting seats survive the drop; an explicit abort while down is recorded for the next Hello.
+    rig.core.abort_seat(2, 1, a2, abort_reason::FAILED).unwrap();
+    rig.clock.advance_ms(300);
+    let (_, hello) = rig.dial();
+    assert_eq!(
+        hello.held.iter().find(|h| h.lease_id == 2).unwrap().local,
+        LocalSeatState::Aborting
+    );
+}
+
+#[test]
+fn the_claim_and_admitting_deadlines_abort_the_attempt() {
+    let mut rig = Rig::new();
+    let conn = rig.link_up();
+    let t1 = rig.offer(conn, GAME, 1, 1, false);
+    let handle = rig.core.claim_ticket(&t1, Rig::target(GAME)).unwrap();
+    rig.fx();
+    let fx = rig.run(6_100, 100);
+    assert!(fx.has_frame(|f| matches!(f, ControlFrame::SeatAbort { attempt_id, .. } if *attempt_id == handle.attempt_id)));
+    assert_eq!(
+        rig.core.claim_status(&handle),
+        ClaimStatus::Failed(Some(SeatOutcome::TimedOut))
+    );
+
+    let t2 = rig.offer(conn, GAME, 2, 1, false);
+    rig.claim(conn, GAME, 2, &t2);
+    assert!(
+        !rig.run(19_000, 500)
+            .has_frame(|f| matches!(f, ControlFrame::SeatAbort { lease_id: 2, .. }))
+    );
+    assert!(
+        rig.run(1_500, 500)
+            .has_frame(|f| matches!(f, ControlFrame::SeatAbort { lease_id: 2, .. }))
+    );
+}
+
+#[test]
+fn an_offer_with_a_mismatched_record_is_nacked_and_an_expired_offer_is_dropped() {
+    let mut rig = Rig::new();
+    let conn = rig.link_up();
+    let offer = SeatOffer {
+        lease_id: 5,
+        lease_epoch: 1,
+        game_uid: GAME,
+        request_id: 1,
+        offer_expires_hub_ms: WALL0 + rig.now() + 30_000,
+        account_ref: [5; 16],
+        identity_ref: [6; 16],
+        account: "Acct5".into(),
+        character: "Hero".into(),
+        edition: 1,
+        mode_flags: 0,
+        requires_stash: true,
+        ticket_nonce_hash: [7; 32],
+    };
+    rig.recv(conn, ControlFrame::SeatOffer(offer.clone()));
+    let record = SeatRecord {
+        lease_id: 5,
+        lease_epoch: 1,
+        game_uid: GAME,
+        char_rev: 1,
+        char_sha256: [0; 32],
+        char_image: vec![1],
+        stash: None,
+    };
+    rig.core.on_seat_record(conn, record);
+    assert!(
+        rig.fx()
+            .has_frame(|f| matches!(f, ControlFrame::SeatOfferAck { ok: false, .. })),
+        "the stash is missing"
+    );
+    assert_eq!(rig.core.pending_seat_count(), 0);
+
+    // The record may arrive before the offer.
+    let record = SeatRecord {
+        lease_id: 5,
+        lease_epoch: 1,
+        game_uid: GAME,
+        char_rev: 1,
+        char_sha256: [0; 32],
+        char_image: vec![1],
+        stash: Some((1, [0; 32], vec![2])),
+    };
+    rig.core.on_seat_record(conn, record);
+    assert!(rig.fx().frames().is_empty());
+    rig.recv(conn, ControlFrame::SeatOffer(offer));
+    assert_eq!(rig.core.pending_seat_count(), 1);
+    rig.run(31_000, 1_000);
+    assert_eq!(rig.core.pending_seat_count(), 0, "30 s offer lifetime");
+}
+
+#[test]
+fn keys_update_acks_the_active_key_and_a_compromised_key_can_never_come_back() {
+    let mut rig = Rig::new();
+    let conn = rig.link_up();
+    rig.open(GAME, 1);
+    let old_ticket = rig.offer(conn, GAME, 1, 1, false);
+
+    let fx = rig.recv(
+        conn,
+        ControlFrame::KeysUpdate {
+            keys: vec![
+                key_entry(1, KeyState::Compromised),
+                key_entry(2, KeyState::Active),
+            ],
+        },
+    );
+    assert!(fx.has_frame(|f| matches!(f, ControlFrame::KeysAck { active_key_id: 2 })));
+    assert_eq!(rig.core.compromised_key_ids(), vec![1]);
+    assert_eq!(
+        rig.core.claim_ticket(&old_ticket, Rig::target(GAME)),
+        Err(TicketReject::Ticket(TicketError::KeyCompromised))
+    );
+
+    // A later update tries to re-activate key 1.
+    let fx = rig.recv(
+        conn,
+        ControlFrame::KeysUpdate {
+            keys: vec![key_entry(1, KeyState::Active)],
+        },
+    );
+    assert!(
+        fx.has_frame(|f| matches!(f, ControlFrame::KeysAck { active_key_id: 0 })),
+        "no usable active key"
+    );
+    assert_eq!(
+        rig.core.claim_ticket(&old_ticket, Rig::target(GAME)),
+        Err(TicketReject::Ticket(TicketError::KeyCompromised))
+    );
+
+    // And another simply omits key 1.
+    rig.recv(
+        conn,
+        ControlFrame::KeysUpdate {
+            keys: vec![key_entry(2, KeyState::Active)],
+        },
+    );
+    assert_eq!(rig.core.compromised_key_ids(), vec![1]);
+    assert_eq!(
+        rig.core.claim_ticket(&old_ticket, Rig::target(GAME)),
+        Err(TicketReject::Ticket(TicketError::KeyCompromised))
+    );
+
+    // Key 2 still works.
+    let ticket = rig.offer(conn, GAME, 2, 2, false);
+    assert!(rig.core.claim_ticket(&ticket, Rig::target(GAME)).is_ok());
+}
+
+#[test]
+fn a_compromised_key_in_the_welcome_is_remembered_across_reconnects() {
+    let mut rig = Rig::new();
+    let conn = rig.link_up();
+    rig.core.on_conn_closed(conn, None);
+    rig.fx();
+    rig.clock.advance_ms(300);
+    let (conn, hello) = rig.dial();
+    let mut frame = rig.welcome_frame(&hello, 2, vec![]);
+    if let ControlFrame::Welcome(w) = &mut frame {
+        w.keys = vec![
+            key_entry(1, KeyState::Compromised),
+            key_entry(2, KeyState::Active),
+        ];
+    }
+    rig.recv(conn, frame);
+    assert_eq!(rig.core.compromised_key_ids(), vec![1]);
+}
+
+#[test]
+fn a_lease_revoked_for_an_attached_seat_aborts_its_game_and_for_an_offer_just_drops_it() {
+    let mut rig = Rig::new();
+    let conn = rig.link_up();
+    rig.open(GAME, 1);
+    rig.join(conn, GAME, 1, false);
+    rig.offer(conn, GAME, 2, 1, false);
+    let fx = rig.recv(
+        conn,
+        ControlFrame::LeaseRevoked {
+            lease_id: 2,
+            lease_epoch: 1,
+            reason: 1,
+        },
+    );
+    assert!(fx.aborted_games().is_empty());
+    assert_eq!(rig.core.pending_seat_count(), 0);
+    let fx = rig.recv(
+        conn,
+        ControlFrame::LeaseRevoked {
+            lease_id: 1,
+            lease_epoch: 1,
+            reason: 1,
+        },
+    );
+    assert_eq!(
+        fx.aborted_games(),
+        vec![(GAME, GameAbortReason::LeaseLost(1))]
+    );
+}
+
+#[test]
+fn the_games_snapshot_after_a_welcome_lists_games_and_a_hub_verdict_abort_drops_the_game() {
+    let mut rig = Rig::new();
+    let conn = rig.link_up();
+    rig.open(GAME, 1);
+    rig.join(conn, GAME, 1, false);
+    rig.core.on_conn_closed(conn, None);
+    rig.fx();
+    rig.clock.advance_ms(300);
+    let (conn, hello) = rig.dial();
+    let fx = rig.welcome(conn, &hello);
+    let snapshot = fx
+        .frames()
+        .into_iter()
+        .find_map(|f| {
+            if let ControlFrame::GamesSnapshot { games } = f {
+                Some(games.clone())
+            } else {
+                None
+            }
+        })
+        .unwrap();
+    assert_eq!(snapshot.len(), 1);
+    assert_eq!(
+        (snapshot[0].game_uid, snapshot[0].local_id, snapshot[0].mgen),
+        (GAME, 1, 1)
+    );
+    assert_eq!(snapshot[0].seats.len(), 1);
+    let fx = rig.recv(
+        conn,
+        ControlFrame::GamesVerdict {
+            entries: vec![d2_link::control::GameVerdict {
+                local_id: 1,
+                game_uid: GAME,
+                verdict: d2_link::control::GameVerdictKind::Abort,
+            }],
+        },
+    );
+    assert_eq!(
+        fx.aborted_games(),
+        vec![(GAME, GameAbortReason::HubVerdict)]
+    );
+}
+
+#[test]
+fn a_lost_seat_abort_for_a_game_is_resent_after_the_next_welcome() {
+    let mut rig = Rig::new();
+    let conn = rig.link_up();
+    rig.open(GAME, 1);
+    rig.join(conn, GAME, 1, false);
+    rig.core.on_conn_closed(conn, None);
+    rig.fx();
+    for _ in 0..3 {
+        rig.core.capture_failed(GAME);
+    }
+    assert_eq!(rig.fx().aborted_games().len(), 1);
+    rig.clock.advance_ms(300);
+    let (conn, hello) = rig.dial();
+    let fx = rig.welcome(conn, &hello);
+    assert!(fx.has_frame(|f| matches!(f, ControlFrame::GameAbort { game_uid: GAME })));
+}
+
+// ---- Codex review R1: deadlines enforced before frames, key ack, receipt signals ----
+
+fn saved(fx: &Fx) -> Vec<[u8; 16]> {
+    fx.signals()
+        .into_iter()
+        .filter_map(|s| match s {
+            LinkSignal::SaveCommitted { group_id, .. } => Some(*group_id),
+            _ => None,
+        })
+        .collect()
+}
+
+fn discarded(fx: &Fx) -> Vec<[u8; 16]> {
+    fx.signals()
+        .into_iter()
+        .filter_map(|s| match s {
+            LinkSignal::SaveDiscarded { group_id, .. } => Some(*group_id),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn p0_4_a_queued_heartbeat_ack_cannot_revive_a_world_whose_fence_already_expired() {
+    let mut rig = Rig::new();
+    let conn = rig.link_up();
+    rig.open(GAME, 1);
+    rig.join(conn, GAME, 1, false);
+
+    // The hub stops answering; the last heartbeat goes out at 25 s, one second before the 26 s fence deadline.
+    let mut last = None;
+    let mut g1 = [0; 16];
+    for step in 0..12 {
+        if step == 10 {
+            g1 = rig.capture(GAME, SaveReason::Periodic, &[1], 1);
+            rig.fx();
+        }
+        let fx = rig.advance(2_000);
+        if let Some(hb) = fx.heartbeats().first() {
+            last = Some((*hb).clone());
+        }
+    }
+    let hb = last.expect("an unanswered heartbeat");
+    assert!(rig.core.fence_guard());
+
+    // The driver was paused past the deadline; the ack arrives before any tick.
+    rig.clock.advance_ms(1_500);
+    let ack = rig.ack_frame(&hb, |_| HeartbeatVerdictKind::Renewed);
+    let fx = rig.recv(conn, ack);
+
+    assert!(fx.signals().iter().any(|s| matches!(s, LinkSignal::Fenced)));
+    assert_eq!(
+        fx.aborted_games(),
+        vec![(GAME, GameAbortReason::Fenced)],
+        "the expired world is dropped, not revived"
+    );
+    assert_eq!(discarded(&fx), vec![g1]);
+    assert!(rig.core.game_view(GAME).is_none());
+    assert!(
+        rig.core.fence_guard(),
+        "the newer ack lifts the fence for what comes next"
+    );
+    assert_eq!(rig.core.open_game(Rig::game_open(GAME, 1), [0; 32]), Ok(()));
+}
+
+#[test]
+fn p1_5_a_take_ack_at_7s_without_a_tick_is_rejected_and_the_seat_is_aborted() {
+    let mut rig = Rig::new();
+    let conn = rig.link_up();
+    rig.open(GAME, 1);
+    let ticket = rig.offer(conn, GAME, 1, 1, false);
+    let attempt = rig.claim(conn, GAME, 1, &ticket);
+    rig.take(1);
+    rig.fx();
+
+    rig.clock.advance_ms(7_000);
+    let fx = rig.take_ack(conn, 1, attempt, SeatTakeVerdict::Active);
+
+    assert!(!fx.signals().iter().any(|s| matches!(s, LinkSignal::SeatTakeActive { .. })));
+    assert!(fx.has_frame(|f| matches!(f, ControlFrame::SeatAbort { attempt_id, reason, .. }
+        if *attempt_id == attempt && *reason == abort_reason::TIMEOUT)));
+    assert!(fx.signals().iter().any(|s| matches!(
+        s,
+        LinkSignal::SeatLost {
+            reason: SeatLostReason::Timeout,
+            ..
+        }
+    )));
+    assert_eq!(
+        rig.core.take_status(1, 1),
+        TakeStatus::Failed(Some(SeatOutcome::TimedOut))
+    );
+    assert_eq!(
+        rig.core.attach_seat(GAME, 1, 1),
+        Err(GameError::SeatNotReady)
+    );
+    // A repeat of the late ack stays ignored: the attempt is recorded as aborted.
+    let again = rig.take_ack(conn, 1, attempt, SeatTakeVerdict::Active);
+    assert!(again.signals().is_empty());
+}
+
+#[test]
+fn p1_5_a_claim_ack_after_its_6s_deadline_without_a_tick_never_admits() {
+    let mut rig = Rig::new();
+    let conn = rig.link_up();
+    rig.open(GAME, 1);
+    let ticket = rig.offer(conn, GAME, 1, 1, false);
+    let handle = rig
+        .core
+        .claim_ticket(&ticket, Rig::target(GAME))
+        .unwrap();
+    rig.fx();
+
+    rig.clock.advance_ms(7_000);
+    let fx = rig.recv(
+        conn,
+        ControlFrame::SeatClaimAck {
+            lease_id: 1,
+            lease_epoch: 1,
+            attempt_id: handle.attempt_id,
+            verdict: SeatClaimVerdict::Admitting,
+        },
+    );
+    assert!(fx.has_frame(|f| matches!(f, ControlFrame::SeatAbort { attempt_id, .. } if *attempt_id == handle.attempt_id)));
+    assert_eq!(
+        rig.core.claim_status(&handle),
+        ClaimStatus::Failed(Some(SeatOutcome::TimedOut))
+    );
+}
+
+#[test]
+fn p1_5_a_fresh_welcome_at_61s_without_a_tick_exits_76_instead_of_linking() {
+    let mut rig = Rig::new();
+    let (conn, hello) = rig.dial();
+    assert_eq!(hello.resume_gen, 0);
+
+    rig.clock.advance_ms(60_000);
+    let frame = rig.welcome_frame(&hello, 1, vec![]);
+    let fx = rig.recv(conn, frame);
+
+    assert_eq!(rig.core.exit_reason(), Some(&ExitReason::FreshHelloExpired));
+    assert_eq!(rig.core.state(), LinkState::FreshHelloExpired);
+    assert!(
+        fx.signals()
+            .iter()
+            .any(|s| matches!(s, LinkSignal::Exit(ExitReason::FreshHelloExpired)))
+    );
+    assert!(!fx.signals().iter().any(|s| matches!(s, LinkSignal::Linked { .. })));
+}
+
+#[test]
+fn p1_10_a_welcome_with_an_active_key_acks_it_at_once() {
+    let mut rig = Rig::new();
+    let (conn, hello) = rig.dial();
+    let fx = rig.welcome(conn, &hello);
+    assert!(fx.has_frame(|f| matches!(f, ControlFrame::KeysAck { active_key_id: 1 })));
+
+    // No active key in the welcome: nothing to acknowledge.
+    let mut rig = Rig::new();
+    let (conn, hello) = rig.dial();
+    let mut frame = rig.welcome_frame(&hello, 1, vec![]);
+    if let ControlFrame::Welcome(w) = &mut frame {
+        w.keys = vec![key_entry(1, KeyState::Compromised)];
+    }
+    let fx = rig.recv(conn, frame);
+    assert!(!fx.has_frame(|f| matches!(f, ControlFrame::KeysAck { .. })));
+}
+
+#[test]
+fn p1_7_receipts_report_every_committed_group_and_a_rejection_discards_the_queue() {
+    let mut rig = Rig::new();
+    let conn = rig.link_up();
+    rig.open(GAME, 1);
+    rig.join(conn, GAME, 1, false);
+    let g1 = rig.capture(GAME, SaveReason::Periodic, &[1], 1);
+    let g2 = rig.capture(GAME, SaveReason::Periodic, &[1], 2);
+    rig.fx();
+    assert!(rig.core.has_unresolved_saves());
+
+    let fx = rig.receipt(conn, g1, SaveOutcome::Committed);
+    assert_eq!(saved(&fx), vec![g1]);
+    let fx = rig.receipt(conn, g2, SaveOutcome::DuplicateOfCommitted);
+    assert_eq!(saved(&fx), vec![g2]);
+    assert!(!rig.core.has_unresolved_saves());
+
+    let a = rig.capture(GAME, SaveReason::Periodic, &[1], 3);
+    let b = rig.capture(GAME, SaveReason::Periodic, &[1], 4);
+    rig.fx();
+    let fx = rig.receipt(conn, a, SaveOutcome::Stale);
+    assert_eq!(discarded(&fx), vec![a, b]);
+    assert!(saved(&fx).is_empty());
+    assert!(!rig.core.has_unresolved_saves());
+}
+
+#[test]
+fn p1_7_a_released_by_final_verdict_commits_the_final_group_and_a_fence_discards_unresolved_ones() {
+    let mut rig = Rig::new();
+    let conn = rig.link_up();
+    rig.open(GAME, 1);
+    rig.join(conn, GAME, 1, false);
+    rig.join(conn, GAME, 2, false);
+    let departed = rig
+        .core
+        .depart_seat(GAME, 1, SaveReason::Leave, Rig::images(&[1, 2], 1))
+        .unwrap();
+    let fx = rig.fx();
+    let hb = rig.advance(2_000);
+    let ack = rig.ack_frame(hb.heartbeats()[0], |s| {
+        if s.lease_id == 1 {
+            HeartbeatVerdictKind::ReleasedByFinal
+        } else {
+            HeartbeatVerdictKind::Renewed
+        }
+    });
+    let fx2 = rig.recv(conn, ack);
+    assert!(fx.groups().len() == 1);
+    assert_eq!(saved(&fx2), vec![departed]);
+
+    let pending = rig.capture(GAME, SaveReason::Periodic, &[2], 9);
+    rig.fx();
+    rig.clock.advance_ms(60_000);
+    let fx = rig.advance(0);
+    assert!(fx.signals().iter().any(|s| matches!(s, LinkSignal::Fenced)));
+    assert_eq!(discarded(&fx), vec![pending]);
+}
+
+#[test]
+fn p1_7_abort_game_local_tells_the_hub_discards_saves_and_reports_whether_the_game_existed() {
+    let mut rig = Rig::new();
+    let conn = rig.link_up();
+    rig.open(GAME, 1);
+    rig.join(conn, GAME, 1, false);
+    let g1 = rig.capture(GAME, SaveReason::Periodic, &[1], 1);
+    rig.fx();
+
+    assert!(rig.core.abort_game_local(GAME, "departure capture failed".into()));
+    let fx = rig.fx();
+    assert!(fx.has_frame(|f| matches!(f, ControlFrame::GameAbort { game_uid: GAME })));
+    assert_eq!(
+        fx.aborted_games(),
+        vec![(GAME, GameAbortReason::Local("departure capture failed".into()))]
+    );
+    assert_eq!(discarded(&fx), vec![g1]);
+    assert!(!rig.core.abort_game_local(GAME, "again".into()));
+    assert!(!rig.core.has_unresolved_saves());
+}

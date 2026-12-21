@@ -7,7 +7,7 @@ use std::{
     fs,
     io::{self, Write},
     net::{SocketAddr, TcpListener},
-    num::{NonZeroU16, NonZeroUsize},
+    num::{NonZeroU16, NonZeroU32, NonZeroUsize},
     ops::Range,
     path::{Path, PathBuf},
     process::ExitCode,
@@ -106,6 +106,7 @@ Usage:
       [--exit-on-input-end]
   d2-server create-realm-character --d2r --data-dir PATH
   d2-server inspect-realm-character --d2r --data-dir PATH
+  d2-server node-identity --quic-identity BASE --print-fp
   d2-server serve-realm [--d2r] [--shared-stash] --data-dir PATH --store ADDR --gsid N --game-id N
       [--data legacy] [--mod-dir PATH]
       [--realm-proof-cert PATH --realm-proof-key PATH [--realm-proof-bans PATH] [--realm-proof-ttl SECONDS]
@@ -114,8 +115,9 @@ Usage:
       [--public-d2gs-game ID NAME]...
       [--listen ADDR] [--advertise IPV4:PORT] [--huffman] [--write-saves] [--exit-after SECONDS]
       [--exit-on-input-end] [--live-world | --admission-probe] [--game-seed SEED]
+      [--periodic-save-frames N]
       [--quic-only --quic-identity BASE [--quic-threads N] [--quic-cc cubic|bbr] [--realm-proof]
-       [--advertise ADDR|IP]... (at most 4)]
+       [--advertise ADDR|IP]... (at most 4) [--link-bundle PATH]]
   d2-server serve-tcpip -ip ADDR[:PORT] [--d2r] [--shared-stash] [--data-dir PATH] [--data legacy|d2r] [--mod-dir PATH]
       [--realm-proof-cert PATH --realm-proof-key PATH [--realm-proof-bans PATH] [--realm-proof-ttl SECONDS]
        [--realm-proof-login-limit N]]
@@ -319,6 +321,7 @@ Use --open-host to host a LAN or open Battle.net game: the client uploads its sa
 Each sale commits the seller's inventory and the shared count together. Expansion, ladder and
 hardcore flags partition sales. Only expansion Hell games can spawn Diablo Clone.
 Participating vendors consume sold Stones of Jordan.
+With --link-bundle the hub keeps the shared count: each sale rides the whole game's save group and confirms when the hub commits it.
 
 serve-realm hosts live realm games by default: each game plays the generated world on the server
 (walking, combat, items, quests, death and resurrection), and saves carry the live items and experience.
@@ -333,6 +336,14 @@ takes any unicast address ([::]:4000 by default), --quic-identity BASE (required
 certificate in BASE.crt and BASE.key so the fingerprint survives restarts, --store must be a loopback address,
 and each --advertise (up to four) is an IP or ADDR:PORT clients dial. --realm-proof turns on the realm proof over QUIC; --realm-proof-cert and
 --realm-proof-key are for TCP only. The host prints \"realm quic listening ADDR FINGERPRINT\".
+Use --link-bundle PATH (builds with the quic feature) to join a multi-node realm: the node dials the hub's d2-node/1
+port from its own game endpoint, takes games and seats from the hub instead of --store (which it refuses) and saves
+whole games through the hub. It needs --quic-only, --quic-identity BASE, --realm-proof and --d2r, and implies
+--write-saves. d2-server node-identity --quic-identity BASE --print-fp prints the node certificate's SHA-256 for the
+hub's enrollment and creates the identity if absent. When the hub supersedes this node, does not welcome it or refuses
+its version, the process exits with status 75, 76 or 78 after every game has stopped.
+Use --periodic-save-frames N for the frames between the periodic saves of every seat (8192 by default; 1500, about
+60 seconds, with --link-bundle).
 Use --game-count N to cap successful game creations on consecutive IDs starting at --game-id.
 Use --game-slots N to host up to 64 live games at once, within that lifetime limit, each with its own
 world and frame clock behind the one game listener. The admission probe hosts one or two games at once.
@@ -457,6 +468,9 @@ fn main() -> ExitCode {
     };
     if remaining.first().is_some_and(|mode| mode == "serve-control") {
         return serve_control(remaining.into_iter().skip(1), runtime_profile);
+    }
+    if remaining.first().is_some_and(|mode| mode == "serve-realm") {
+        return serve_realm_status(remaining.into_iter().skip(1), runtime_profile);
     }
     match run(remaining.into_iter(), runtime_profile) {
         Ok(()) => ExitCode::SUCCESS,
@@ -866,7 +880,12 @@ fn run(mut args: impl Iterator<Item = OsString>, runtime_profile: RuntimeProfile
         Some(mode @ ("serve-counter" | "serve-character")) => serve_application(mode, args)?,
         Some("create-realm-character") => realm_character::run(args, realm_character::Action::Create, runtime_profile)?,
         Some("inspect-realm-character") => realm_character::run(args, realm_character::Action::Inspect, runtime_profile)?,
-        Some("serve-realm") => serve_realm(args, runtime_profile)?,
+        Some("serve-realm") => {
+            if let Some(exit) = serve_realm(args, runtime_profile)? {
+                return Err(exit.reason.into());
+            }
+        }
+        Some("node-identity") => node_identity(args)?,
         Some("serve-tcpip") => serve_tcpip(args, runtime_profile)?,
         Some("-h" | "--help") => println!("{USAGE}"),
         _ => return Err(USAGE.into()),
@@ -1796,7 +1815,68 @@ fn parse_tcpip_config(
     Ok((config, exit_on_input_end, shared_stash, realm_proof))
 }
 
-fn serve_realm(args: impl Iterator<Item = OsString>, runtime_profile: RuntimeProfile) -> Result<(), Box<dyn Error>> {
+/// Runs `serve-realm` and turns the hub link's demanded exit (75, 76 or 78) into the process status.
+fn serve_realm_status(args: impl Iterator<Item = OsString>, runtime_profile: RuntimeProfile) -> ExitCode {
+    d2_server::frame_pacing::raise_priority();
+    match serve_realm(args, runtime_profile) {
+        Ok(None) => ExitCode::SUCCESS,
+        Ok(Some(exit)) => {
+            eprintln!("{}", exit.reason);
+            ExitCode::from(u8::try_from(exit.code).unwrap_or(1))
+        }
+        Err(error) => {
+            eprintln!("{error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// `node-identity --quic-identity BASE --print-fp`: prints the node certificate's SHA-256 as lowercase hex.
+fn node_identity(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Error>> {
+    if !cfg!(feature = "quic") {
+        return Err("node-identity needs a build with the quic feature".into());
+    }
+    let mut args = args;
+    let mut identity = None;
+    let mut print_fp = false;
+    while let Some(arg) = args.next() {
+        match arg.to_str() {
+            Some("--quic-identity") => {
+                let value = args.next().ok_or("missing value for \"--quic-identity\"")?;
+                if identity.replace(PathBuf::from(value)).is_some() {
+                    return Err("--quic-identity may only be specified once".into());
+                }
+            }
+            Some("--print-fp") => {
+                if std::mem::replace(&mut print_fp, true) {
+                    return Err("--print-fp may only be specified once".into());
+                }
+            }
+            _ => return Err(format!("invalid node-identity option {arg:?}").into()),
+        }
+    }
+    let identity = identity.ok_or("node-identity requires --quic-identity BASE")?;
+    if !print_fp {
+        return Err("node-identity requires --print-fp".into());
+    }
+    println!("{}", node_identity_fingerprint(&identity)?);
+    Ok(())
+}
+
+#[cfg(feature = "quic")]
+fn node_identity_fingerprint(identity: &Path) -> Result<String, Box<dyn Error>> {
+    Ok(realm::node_identity_fingerprint(identity)?)
+}
+
+#[cfg(not(feature = "quic"))]
+fn node_identity_fingerprint(_: &Path) -> Result<String, Box<dyn Error>> {
+    Err("node-identity needs a build with the quic feature".into())
+}
+
+fn serve_realm(
+    args: impl Iterator<Item = OsString>,
+    runtime_profile: RuntimeProfile,
+) -> Result<Option<realm::LinkExit>, Box<dyn Error>> {
     let (config, shared_stash, realm_proof_opts) = parse_realm_options(args)?;
     let config = apply_realm_runtime_profile(config, runtime_profile)?;
     let realm_proof = if realm_proof_opts.quic {
@@ -1804,8 +1884,7 @@ fn serve_realm(args: impl Iterator<Item = OsString>, runtime_profile: RuntimePro
     } else {
         realm_proof_opts.build(false)?
     };
-    realm::serve_with_options(config, shared_stash, realm_proof)?;
-    Ok(())
+    Ok(realm::serve_with_options(config, shared_stash, realm_proof)?)
 }
 
 #[cfg(test)]
@@ -1838,6 +1917,8 @@ fn parse_realm_options(
     let mut seats = 1;
     let mut compression = Compression::Raw;
     let mut write_saves = false;
+    let mut link_bundle = None;
+    let mut periodic_save_frames = None;
     let mut exit_after = None;
     let mut exit_on_input_end = false;
     let mut live_world = false;
@@ -1908,6 +1989,19 @@ fn parse_realm_options(
             Some("--data") => data_kind = Some(data_kind_option(Some(value))?),
             Some("--mod-dir" | "--config-dir") => mod_dir = Some(PathBuf::from(value)),
             Some("--store") => store_addr = Some(text()?.parse()?),
+            Some("--link-bundle") => {
+                if link_bundle.replace(PathBuf::from(value)).is_some() {
+                    return Err("--link-bundle may only be specified once".into());
+                }
+            }
+            Some("--periodic-save-frames") => {
+                let frames = text()?
+                    .parse::<NonZeroU32>()
+                    .map_err(|_| "--periodic-save-frames requires a positive number")?;
+                if periodic_save_frames.replace(frames).is_some() {
+                    return Err("--periodic-save-frames may only be specified once".into());
+                }
+            }
             Some("--listen") => {
                 let address: SocketAddr = text()?.parse()?;
                 d2_transport::udp::validate_endpoint_ip(address.ip())?;
@@ -1971,6 +2065,28 @@ fn parse_realm_options(
             _ => return Err(format!("invalid serve-realm option {arg:?}").into()),
         }
     }
+    if link_bundle.is_some() {
+        if !cfg!(feature = "quic") {
+            return Err("--link-bundle needs a build with the quic feature".into());
+        }
+        if !quic_only {
+            return Err("--link-bundle requires --quic-only".into());
+        }
+        if quic_identity.is_none() {
+            return Err("--link-bundle requires --quic-identity BASE".into());
+        }
+        if !realm_proof.quic {
+            return Err("--link-bundle requires --realm-proof".into());
+        }
+        if !native {
+            return Err("--link-bundle requires --d2r, the realm proof profile".into());
+        }
+        if store_addr.is_some() {
+            return Err("--link-bundle cannot be combined with --store".into());
+        }
+        // A link node saves whole games through the hub and has no other save path.
+        write_saves = true;
+    }
     if shared_stash && !native {
         return Err("--shared-stash requires --d2r".into());
     }
@@ -2029,7 +2145,11 @@ fn parse_realm_options(
     let config = realm::Config {
         data_root,
         runtime_profile,
-        store_addr: store_addr.ok_or("serve-realm requires --store ADDR")?,
+        store_addr: if link_bundle.is_some() {
+            None
+        } else {
+            Some(store_addr.ok_or("serve-realm requires --store ADDR")?)
+        },
         listen,
         transport,
         gsid: gsid.ok_or("serve-realm requires --gsid N")?,
@@ -2046,6 +2166,12 @@ fn parse_realm_options(
         exit_on_input_end,
         live_world,
         game_seed,
+        periodic_save_frames: periodic_save_frames.unwrap_or(if link_bundle.is_some() {
+            realm::LINK_PERIODIC_SAVE_FRAMES
+        } else {
+            realm::Config::DEFAULT_PERIODIC_SAVE_FRAMES
+        }),
+        link_bundle,
     };
     config.check_quic_store()?;
     Ok((config, shared_stash, realm_proof))
@@ -2134,6 +2260,7 @@ fn realm_transport(
 mod tests {
     mod d2r_native_cli_tests;
     mod latch_sound_cli_tests;
+    mod link_cli_tests;
     mod runtime_profile_cli_tests;
     use super::serve_application;
     use std::ffi::OsString;

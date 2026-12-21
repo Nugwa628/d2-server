@@ -47,6 +47,20 @@ impl StashImage {
         self.confirmed.failed.store(true, Ordering::Release);
     }
 
+    /// A handle with a nonce of its own, and what the controller side has seen of it: `(confirmed, failed)`.
+    #[cfg(test)]
+    pub(crate) fn probe(nonce: u32) -> Self {
+        Self { bytes: Vec::new().into(), nonce, confirmed: Arc::default() }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn outcome(&self) -> (bool, bool) {
+        (
+            self.confirmed.nonce.load(Ordering::Acquire) == self.nonce,
+            self.confirmed.failed.load(Ordering::Acquire),
+        )
+    }
+
     fn check(&self) -> io::Result<()> {
         if self.confirmed.failed.load(Ordering::Acquire) {
             return Err(invalid("account storage must be reloaded"));

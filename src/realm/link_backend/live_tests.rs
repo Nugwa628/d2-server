@@ -1,0 +1,421 @@
+//! Loopback tests of the live driver against a scripted hub on a real `d2-node/1` endpoint.
+
+use std::net::SocketAddr;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use d2_link::control::{
+    ControlFrame, GameOpen, HeartbeatAck, HeartbeatVerdict, HeartbeatVerdictKind, SaveOutcome,
+    SaveReceipt, SaveRejectReason, SeatClaimVerdict, SeatOffer, SeatTakeVerdict, Welcome,
+};
+use d2_link::streams::SaveReason;
+use d2_link::{SaveGroup, SeatRecord, read_control_frame, write_control_frame};
+use d2_tickets::{
+    KeyState, SigningKeyPair, TICKET_TTL_MS, TicketBody, encode_character_name, encode_node_id,
+    identity_ref_from_user_hash, nonce_hash,
+};
+use d2_transport::ServerTrust;
+use d2_transport::quic::{
+    Identity, LINK_SUPERSEDED_ERROR_CODE, NodeCertAllowlist, QuicConn, QuicEndpoint, QuicStream,
+    ServerEndpointConfig,
+};
+use sha2::{Digest, Sha256};
+
+use super::{ExitReason, LinkBackend, LinkConfig, LinkSignal, LinkTarget, SeatImage, TargetGame};
+
+pub(in crate::realm) const WAIT: Duration = Duration::from_secs(10);
+pub(in crate::realm) const USER_HASH: [u8; 32] = [0x55; 32];
+pub(in crate::realm) const MANIFEST: [u8; 32] = [0x33; 32];
+pub(in crate::realm) const GAME: u64 = 100;
+
+pub(in crate::realm) fn unix_ms() -> u64 {
+    u64::try_from(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis(),
+    )
+    .unwrap()
+}
+
+pub(in crate::realm) struct Hub {
+    _endpoint: std::sync::Arc<QuicEndpoint>,
+    listener: d2_transport::quic::QuicListener,
+    addr: SocketAddr,
+    pub(in crate::realm) identity: Identity,
+}
+
+pub(in crate::realm) fn hub_for(node: &Identity) -> Hub {
+    let identity = Identity::generate_self_signed(&["hub.test".to_owned()]).unwrap();
+    let allowlist = NodeCertAllowlist::from_fingerprints([node.fingerprint()]);
+    let config =
+        ServerEndpointConfig::node("127.0.0.1:0".parse().unwrap(), identity.clone(), allowlist);
+    let (endpoint, listener) = QuicEndpoint::server(config).unwrap();
+    let addr = endpoint.local_addr().unwrap();
+    Hub {
+        _endpoint: endpoint,
+        listener,
+        addr,
+        identity,
+    }
+}
+
+pub(in crate::realm) fn start_node(hub: &Hub, node: &Identity) -> LinkBackend {
+    let cfg = LinkConfig {
+        node_id: "node-a".into(),
+        build: "live-test".into(),
+        protocol: 1,
+        data_hash: [1; 32],
+        manifest: MANIFEST,
+        edition_mask: 1,
+        max_seats: 8,
+        endpoint: d2_realm::GsEndpoint {
+            player_hosted: false,
+            candidates: vec!["127.0.0.1:4000".parse().unwrap()],
+            node_cert_sha256: node.fingerprint(),
+        },
+        boot_id: [9; 16],
+        gsid: 7,
+        local_hub: true,
+    };
+    let trust = ServerTrust::Pinned {
+        fingerprint: hub.identity.fingerprint(),
+    };
+    let target = LinkTarget::standalone(vec![hub.addr], trust, node.clone()).unwrap();
+    LinkBackend::start(cfg, target).unwrap()
+}
+
+/// The hub's end of one connection: it answers heartbeats on its own while waiting for another frame.
+pub(in crate::realm) struct HubConn {
+    pub(in crate::realm) conn: QuicConn,
+    control: QuicStream,
+}
+
+impl HubConn {
+    pub(in crate::realm) fn accept(hub: &Hub) -> (Self, d2_link::control::Hello) {
+        let conn = hub.listener.accept_conn().unwrap();
+        let mut control = conn.accept_bi().unwrap();
+        let ControlFrame::Hello(hello) = read_control_frame(&mut control).unwrap() else {
+            panic!("not a hello")
+        };
+        (Self { conn, control }, hello)
+    }
+
+    pub(in crate::realm) fn send(&mut self, frame: &ControlFrame) {
+        write_control_frame(&mut self.control, frame).unwrap();
+    }
+
+    pub(in crate::realm) fn welcome(&mut self, hello: &d2_link::control::Hello, gen_: u64) {
+        let welcome = Welcome {
+            hello_nonce: hello.hello_nonce,
+            attempt_no: hello.attempt_no,
+            gen_,
+            incarnation: [0x44; 16],
+            hub_unix_ms: unix_ms(),
+            heartbeat_ms: 2_000,
+            ttl_ms: 10_000,
+            margin_ms: 2_000,
+            keys: vec![signer().public_entry(KeyState::Active)],
+            verdicts: Vec::new(),
+        };
+        let active_key_id = signer().public_entry(KeyState::Active).key_id;
+        self.send(&ControlFrame::Welcome(welcome));
+        self.conn.promote_authenticated_node().unwrap();
+        // The node acknowledges the welcome's active key before anything else.
+        assert!(matches!(read_control_frame(&mut self.control).unwrap(), ControlFrame::KeysAck { active_key_id: acked } if acked == active_key_id));
+    }
+
+    pub(in crate::realm) fn next_raw(&mut self) -> ControlFrame {
+        read_control_frame(&mut self.control).unwrap()
+    }
+
+    pub(in crate::realm) fn ack(&mut self, hb: &d2_link::control::Heartbeat) {
+        let verdicts = hb
+            .seats
+            .iter()
+            .map(|s| HeartbeatVerdict {
+                lease_id: s.lease_id,
+                verdict: HeartbeatVerdictKind::Renewed,
+            })
+            .collect();
+        self.send(&ControlFrame::HeartbeatAck(HeartbeatAck {
+            hb_seq: hb.hb_seq,
+            hub_unix_ms: unix_ms(),
+            granted_ttl_ms: 10_000,
+            verdicts,
+        }));
+    }
+
+    /// The next frame that is not a heartbeat; heartbeats are acked renewed.
+    pub(in crate::realm) fn next(&mut self) -> ControlFrame {
+        loop {
+            match read_control_frame(&mut self.control).unwrap() {
+                ControlFrame::Heartbeat(hb) => self.ack(&hb),
+                other => return other,
+            }
+        }
+    }
+
+    /// The first heartbeat after the welcome, acked: it unfences the node.
+    pub(in crate::realm) fn ack_first_heartbeat(&mut self) {
+        let ControlFrame::Heartbeat(hb) = read_control_frame(&mut self.control).unwrap() else {
+            panic!("not a heartbeat")
+        };
+        self.ack(&hb);
+    }
+
+    pub(in crate::realm) fn send_uni(&self, bytes: &[u8]) {
+        let mut stream = self.conn.open_uni(WAIT).unwrap();
+        stream.write_all(bytes).unwrap();
+        stream.finish_and_drain(WAIT).unwrap();
+    }
+}
+
+pub(in crate::realm) fn signer() -> SigningKeyPair {
+    SigningKeyPair::from_seed(1, &[1; 32])
+}
+
+pub(in crate::realm) fn sha(bytes: &[u8]) -> [u8; 32] {
+    Sha256::digest(bytes).into()
+}
+
+pub(in crate::realm) fn wait_unfenced(node: &LinkBackend) {
+    let unfenced = node
+        .shared()
+        .wait_for(WAIT, |core| core.fence_guard().then_some(()));
+    assert!(
+        unfenced.is_some(),
+        "the first heartbeat ack never unfenced the node"
+    );
+}
+
+#[test]
+fn the_node_dials_over_mtls_links_heartbeats_and_runs_a_seat_from_offer_to_a_committed_group() {
+    let node_identity = Identity::generate_self_signed(&["node.test".to_owned()]).unwrap();
+    let hub = hub_for(&node_identity);
+    let node = start_node(&hub, &node_identity);
+
+    let (mut conn, hello) = HubConn::accept(&hub);
+    assert_eq!(
+        (
+            hello.node_id.as_str(),
+            hello.resume_gen,
+            hello.attempt_no,
+            hello.boot_id
+        ),
+        ("node-a", 0, 1, [9; 16])
+    );
+    assert_eq!(hello.endpoint.node_cert_sha256, node_identity.fingerprint());
+    conn.welcome(&hello, 1);
+    assert!(matches!(conn.next_raw(), ControlFrame::GamesSnapshot { games } if games.is_empty()));
+    conn.ack_first_heartbeat();
+    wait_unfenced(&node);
+    assert!(node.rtt().is_some() || node.state() == super::LinkState::Linked);
+
+    // A game, then the offer (control frame + D2SR uni stream) the hub would send for a join.
+    let open = GameOpen {
+        game_uid: GAME,
+        local_id: 1,
+        mgen: 0,
+        name: "g".into(),
+        difficulty: 0,
+        game_flags: 1,
+        creator_level: 1,
+        level_difference: 0,
+        max_players: 8,
+    };
+    node.open_game(open, [0; 32]).unwrap();
+    assert!(matches!(conn.next(), ControlFrame::GameOpen(g) if g.game_uid == GAME));
+
+    let hub_now = unix_ms();
+    let nonce = [7u8; 16];
+    let identity_ref = identity_ref_from_user_hash(&USER_HASH);
+    let body = TicketBody {
+        hardcore: false,
+        ladder: false,
+        edition: 1,
+        issued_ms: hub_now,
+        ttl_ms: TICKET_TTL_MS,
+        nonce,
+        lease_id: 1,
+        lease_epoch: 1,
+        node_id: encode_node_id("node-a").unwrap(),
+        node_cert_sha256: node_identity.fingerprint(),
+        gsid: 7,
+        game_uid: GAME,
+        request_id: 5,
+        account_ref: [1; 16],
+        character: encode_character_name("Hero").unwrap(),
+        mod_manifest_sha256: MANIFEST,
+        incarnation: [0x44; 16],
+        identity_ref,
+    };
+    let ticket = signer().sign(&body).unwrap().to_vec();
+    conn.send(&ControlFrame::SeatOffer(SeatOffer {
+        lease_id: 1,
+        lease_epoch: 1,
+        game_uid: GAME,
+        request_id: 5,
+        offer_expires_hub_ms: hub_now + 30_000,
+        account_ref: [1; 16],
+        identity_ref,
+        account: "Acct1".into(),
+        character: "Hero".into(),
+        edition: 1,
+        mode_flags: 0,
+        requires_stash: false,
+        ticket_nonce_hash: nonce_hash(&nonce),
+    }));
+    let image = vec![0xEE; 32];
+    let record = SeatRecord {
+        lease_id: 1,
+        lease_epoch: 1,
+        game_uid: GAME,
+        char_rev: 10,
+        char_sha256: sha(&image),
+        char_image: image.clone(),
+        stash: None,
+    };
+    conn.send_uni(&record.encode().unwrap());
+    assert!(matches!(
+        conn.next(),
+        ControlFrame::SeatOfferAck {
+            lease_id: 1,
+            ok: true,
+            ..
+        }
+    ));
+
+    // The admission thread blocks on the claim; the hub answers claim, then take.
+    let target = TargetGame {
+        game_uid: GAME,
+        edition: 1,
+        hardcore: false,
+        ladder: false,
+    };
+    let admission = {
+        let node = node.clone();
+        std::thread::spawn(move || {
+            let grant = node.claim_ticket(&ticket, target, WAIT).unwrap();
+            node.verify_stage_b(1, 1, MANIFEST, USER_HASH, 0, 0)
+                .unwrap();
+            node.take_seat(1, 1, USER_HASH, 0, MANIFEST).unwrap();
+            (grant, node.attach_seat(GAME, 1, 1).unwrap())
+        })
+    };
+    let ControlFrame::SeatClaim {
+        attempt_id,
+        nonce: claimed,
+        ..
+    } = conn.next()
+    else {
+        panic!("no claim")
+    };
+    assert_eq!(claimed, nonce);
+    conn.send(&ControlFrame::SeatClaimAck {
+        lease_id: 1,
+        lease_epoch: 1,
+        attempt_id,
+        verdict: SeatClaimVerdict::Admitting,
+    });
+    let ControlFrame::SeatTake {
+        attempt_id: taken, ..
+    } = conn.next()
+    else {
+        panic!("no take")
+    };
+    assert_eq!(taken, attempt_id);
+    conn.send(&ControlFrame::SeatTakeAck {
+        lease_id: 1,
+        lease_epoch: 1,
+        attempt_id,
+        verdict: SeatTakeVerdict::Active,
+    });
+    let (grant, mgen) = admission.join().unwrap();
+    assert_eq!((grant.lease_id, mgen), (1, 1));
+
+    // A capture goes out on a D2SG uni stream; the hub decodes it and commits.
+    let group_id = node
+        .capture(
+            GAME,
+            SaveReason::Periodic,
+            vec![SeatImage {
+                lease_id: 1,
+                char_image: vec![1, 2, 3],
+                stash_image: None,
+                sale: None,
+            }],
+        )
+        .unwrap();
+    let mut stream = conn.conn.accept_uni_timeout(WAIT).unwrap();
+    let bytes = stream
+        .read_to_end(d2_link::MAX_SAVE_GROUP_LEN, WAIT)
+        .unwrap();
+    let group = SaveGroup::decode(&bytes, |_| Ok(false)).unwrap();
+    assert_eq!(
+        (
+            group.group_id,
+            group.game_uid,
+            group.group_seq,
+            group.prev_group_id
+        ),
+        (group_id, GAME, 1, [0; 16])
+    );
+    assert_eq!(group.seats[0].base_char_rev, 10);
+    conn.send(&ControlFrame::SaveReceipt(SaveReceipt {
+        group_id,
+        outcome: SaveOutcome::Committed,
+        reject_reason: SaveRejectReason::None,
+        revisions: Vec::new(),
+    }));
+    let drained = node.shared().wait_for(WAIT, |core| {
+        core.queued_group_ids(GAME).is_empty().then_some(())
+    });
+    assert!(drained.is_some(), "the committed receipt pops the head");
+    assert!(node.game_view(GAME).is_some());
+}
+
+#[test]
+fn a_superseded_close_on_the_welcomed_connection_exits_75() {
+    let node_identity = Identity::generate_self_signed(&["node.test".to_owned()]).unwrap();
+    let hub = hub_for(&node_identity);
+    let node = start_node(&hub, &node_identity);
+    let (mut conn, hello) = HubConn::accept(&hub);
+    conn.welcome(&hello, 1);
+    assert!(matches!(conn.next(), ControlFrame::GamesSnapshot { .. }));
+    conn.conn.close(LINK_SUPERSEDED_ERROR_CODE, b"superseded");
+
+    let mut exit = None;
+    for _ in 0..50 {
+        for signal in node.wait_signals(Duration::from_millis(200)) {
+            if let LinkSignal::Exit(reason) = signal {
+                exit = Some(reason);
+            }
+        }
+        if exit.is_some() {
+            break;
+        }
+    }
+    assert_eq!(exit, Some(ExitReason::Superseded));
+    assert_eq!(node.exit_reason().map(|r| r.code()), Some(75));
+}
+
+#[test]
+fn a_dropped_link_is_redialed_with_the_adopted_generation() {
+    let node_identity = Identity::generate_self_signed(&["node.test".to_owned()]).unwrap();
+    let hub = hub_for(&node_identity);
+    let node = start_node(&hub, &node_identity);
+    let (mut conn, hello) = HubConn::accept(&hub);
+    conn.welcome(&hello, 41);
+    assert!(matches!(conn.next(), ControlFrame::GamesSnapshot { .. }));
+    conn.conn.close(u32::from_be_bytes(*b"LBYE"), b"bye");
+
+    let (mut conn, again) = HubConn::accept(&hub);
+    assert_eq!(
+        (again.resume_gen, again.boot_id, again.attempt_no),
+        (41, [9; 16], 2)
+    );
+    assert_ne!(again.hello_nonce, hello.hello_nonce);
+    conn.welcome(&again, 42);
+    assert!(matches!(conn.next(), ControlFrame::GamesSnapshot { .. }));
+    assert!(node.exit_reason().is_none());
+}

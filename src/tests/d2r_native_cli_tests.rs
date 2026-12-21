@@ -188,7 +188,7 @@ fn private_realm_selects_native_data_and_keeps_live_options() {
     let config = parse_realm_config(args).unwrap();
     assert_eq!(config.data_root, DataRoot::native_d2r("base"));
     assert!(config.live_world);
-    assert_eq!(config.store_addr, SocketAddr::from(([127, 0, 0, 1], 6380)));
+    assert_eq!(config.store_addr, Some(SocketAddr::from(([127, 0, 0, 1], 6380))));
     assert_eq!(config.listen, SocketAddr::from(([127, 0, 0, 1], 4100)));
     assert_eq!((config.gsid, config.game_id), (7, 40001));
 
