@@ -599,11 +599,19 @@ impl LinkHost {
         )
     }
 
+    pub(super) fn accept_create(&self, request_id: u64, game_id: u16) {
+        let _ = self.backend.put_link_reply(
+            request_id,
+            d2_link::control::REQUEST_KIND_CREATE_GAME,
+            create_game_reply(request_id, SUCCESS, game_id),
+        );
+    }
+
     pub(super) fn refuse_create(&self, request_id: u64, refusal: CreateRefusal) {
         let _ = self.backend.put_link_reply(
             request_id,
             d2_link::control::REQUEST_KIND_CREATE_GAME,
-            create_refusal_reply(request_id, refusal),
+            create_game_reply(request_id, refusal.result(), 0),
         );
     }
 
@@ -661,11 +669,11 @@ impl LinkHost {
 }
 
 /// The `GameReply` a refused `CreateGame` is answered with: the result `d2-gateway` decodes as a refusal.
-fn create_refusal_reply(request_id: u64, refusal: CreateRefusal) -> Vec<u8> {
+fn create_game_reply(request_id: u64, result: u32, gameid: u16) -> Vec<u8> {
     encode_gs_control(&ControlPacket {
         packet_type: CREATE_REPLY_PACKET,
         seqno: u32::try_from(request_id).unwrap_or_default(),
-        body: GsControl::GameReply { result: refusal.result(), gameid: 0 },
+        body: GsControl::GameReply { result, gameid: u32::from(gameid) },
     })
 }
 
@@ -1165,7 +1173,7 @@ impl LinkBarrier {
                     return self.give_up(capture, "capture refused by the link");
                 }
                 Attempt::Nothing => {
-                    capture.lapse();
+                    drop(capture);
                     return Submit::Done;
                 }
                 Attempt::Incomplete => {
@@ -1194,10 +1202,11 @@ impl LinkBarrier {
         }
     }
 
-    /// An event that did not enter the queue is sealed again at the next barrier.
+    /// An event that did not enter the queue is sealed again at the next barrier;
+    /// drop temporary handles without poisoning `SharedStash` while retry remains possible.
     fn retry_event(&mut self, capture: Capture) {
         let reason = capture.reason;
-        capture.lapse();
+        drop(capture);
         if reason != SaveReason::Periodic {
             self.retry_seal = Some(reason);
         }
@@ -2355,11 +2364,39 @@ mod tests {
         one.stash_handle = Some(stash.clone());
         let both = vec![one, sealed(2, &[2; 32], true)];
         assert_eq!(barrier.submit(SaveReason::Stash, both, None, false), Submit::Done);
-        assert_eq!(stash.outcome(), (false, true), "the stash action did not commit");
+        // Transient queue saturation does NOT poison the shared stash handle while retry remains possible.
+        assert_eq!(stash.outcome(), (false, false), "retryable saturation leaves stash unpoisoned");
         assert_eq!(barrier.retry_seal, Some(SaveReason::Stash));
         assert_eq!(f.node.game_view(GAME).unwrap().queued, 8);
 
+        // Once the head commits and frees a slot, re-sealing confirms the stash handle cleanly.
+        let head = next_group(&mut f);
+        receipt_for(&mut f, head.group_id);
+        let deadline = Instant::now() + WAIT;
+        while f.node.game_view(GAME).unwrap().queued > 7 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(f.node.game_view(GAME).unwrap().queued, 7);
+        let mut retry_one = sealed(1, &[7; 32], true);
+        retry_one.stash_handle = Some(stash.clone());
+        assert_eq!(barrier.submit(SaveReason::Stash, vec![retry_one, sealed(2, &[2; 32], true)], None, false), Submit::Done);
+        for _ in 0..8 {
+            let group = next_group(&mut f);
+            receipt_for(&mut f, group.group_id);
+        }
+        let deadline = Instant::now() + WAIT;
+        while stash.outcome() != (true, false) && Instant::now() < deadline {
+            for signal in f.node.poll_signals() {
+                if let LinkSignal::SaveCommitted { group_id, .. } = signal {
+                    barrier.shared.on_save_committed(group_id);
+                }
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(stash.outcome(), (true, false));
+
         // A periodic capture is optional: it neither retries nor fails its handles.
+        fill_queue(&mut barrier);
         let lapsing = StashImage::probe(2);
         let mut periodic = sealed(1, &[8; 32], true);
         periodic.stash_handle = Some(lapsing.clone());
@@ -2888,6 +2925,32 @@ mod tests {
             let packet = decode_gs_control(&reply.payload, false, Dialect::Realmd).unwrap();
             assert!(matches!(packet.body, GsControl::GameReply { result: got, .. } if got == result), "{refusal:?}");
         }
+    }
+
+    #[test]
+    fn an_accepted_create_sends_game_open_and_a_success_game_reply_to_complete_the_hub_rpc() {
+        let mut f = linked();
+        let host = LinkHost::new(f.node.clone(), Arc::clone(&f.games));
+        let uid = GAME + 1;
+        let local_id = 40_002;
+        let request = CreateGameRequest {
+            game_uid: uid,
+            name: "Arena".into(),
+            difficulty: 0,
+            game_flags: u32::from(char_flags::EXPANSION) | 2u32 << 16,
+            creator_level: 1,
+            level_difference: 99,
+            max_players: 8,
+            password_present: false,
+        };
+        host.open_game(uid, local_id, &request).unwrap();
+        host.accept_create(17, local_id);
+        let ControlFrame::GameOpen(open) = f.conn.next() else { panic!("expected GameOpen") };
+        assert_eq!((open.game_uid, open.local_id), (uid, local_id));
+        let ControlFrame::Reply(reply) = f.conn.next() else { panic!("expected Reply to complete hub RPC") };
+        assert_eq!((reply.request_id, reply.kind), (17, d2_link::control::REQUEST_KIND_CREATE_GAME));
+        let packet = decode_gs_control(&reply.payload, false, Dialect::Realmd).unwrap();
+        assert!(matches!(packet.body, GsControl::GameReply { result: 0, gameid: 40_002 }));
     }
 
     fn check_start_config() -> Config {

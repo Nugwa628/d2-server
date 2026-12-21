@@ -306,8 +306,11 @@ impl<'scope, 'env> LivePool<'scope, 'env> {
             host.unregister(request.game_uid);
             host.refuse_create(request_id, link_mode::CreateRefusal::Refused);
             self.halt_link_games(Some(request.game_uid));
-        } else if let Some(shared) = self.games[slot].as_ref().and_then(|game| game.link.as_ref()).map(|link| Arc::clone(&link.shared)) {
-            if let Some(host) = control.link.as_mut() {
+        } else {
+            host.accept_create(request_id, game_id);
+            if let Some(shared) = self.games[slot].as_ref().and_then(|game| game.link.as_ref()).map(|link| Arc::clone(&link.shared))
+                && let Some(host) = control.link.as_mut()
+            {
                 host.track(request.game_uid, shared);
             }
         }
