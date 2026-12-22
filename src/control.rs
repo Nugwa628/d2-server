@@ -10,7 +10,8 @@
 //! * commands: `host`, `stop-host`, `create-character`, `status` and `shutdown`. A command's optional `id` string
 //!   comes back in the events it causes; the events of a hosted game carry the id of its
 //!   `host` command. Unknown fields are ignored. Commands sent before `ready` wait for it.
-//! * `create-character` (native D2R data only): `name`, `class` (0 to 7) and optional `hardcore`,
+//! * `create-character` (native D2R data only): `name`, `class` (0 to 7, bounded by `edition`) and
+//!   optional `edition` (`1`/`classic`, `2`/`expansion`, `3`/`rotw`, default `3`), `hardcore`,
 //!   `ladder` and `seed` build a level-one starter from the loaded data, mod tables included, and
 //!   answer with a `created` event carrying the save as lower-case hex (`save`). The server writes
 //!   no file; the caller publishes the bytes. Other errors use the codes `bad-command` and `create`.
@@ -34,6 +35,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use d2_save::d2r::game_version;
 use serde::Serialize;
 use serde_json::{Map, Value};
 
@@ -617,9 +619,37 @@ fn handle(
 struct CreateRequest {
     name: String,
     class: u8,
+    edition: u8,
     hardcore: bool,
     ladder: bool,
     seed: Option<u32>,
+}
+
+fn parse_edition(value: Option<&Value>, field: &str) -> Result<Option<u8>, String> {
+    match value {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(n)) if n.as_u64() == Some(u64::from(game_version::CLASSIC)) => {
+            Ok(Some(game_version::CLASSIC))
+        }
+        Some(Value::Number(n)) if n.as_u64() == Some(u64::from(game_version::EXPANSION)) => {
+            Ok(Some(game_version::EXPANSION))
+        }
+        Some(Value::Number(n)) if n.as_u64() == Some(u64::from(game_version::WARLOCK)) => {
+            Ok(Some(game_version::WARLOCK))
+        }
+        Some(Value::String(s)) if s.eq_ignore_ascii_case("classic") => Ok(Some(game_version::CLASSIC)),
+        Some(Value::String(s)) if s.eq_ignore_ascii_case("expansion") => Ok(Some(game_version::EXPANSION)),
+        Some(Value::String(s)) if s.eq_ignore_ascii_case("rotw") => Ok(Some(game_version::WARLOCK)),
+        Some(_) => Err(format!("{field} is 1 (classic), 2 (expansion) or 3 (rotw)")),
+    }
+}
+
+fn max_class_for_edition(edition: u8) -> u8 {
+    match edition {
+        game_version::CLASSIC => 4,
+        game_version::EXPANSION => 6,
+        _ => (CLASS_NAMES.len() - 1) as u8,
+    }
 }
 
 fn parse_create(command: &Map<String, Value>, data_root: &DataRoot) -> Result<CreateRequest, String> {
@@ -631,12 +661,14 @@ fn parse_create(command: &Map<String, Value>, data_root: &DataRoot) -> Result<Cr
         .and_then(Value::as_str)
         .ok_or("create-character requires name")?
         .to_owned();
+    let edition = parse_edition(command.get("edition"), "edition")?.unwrap_or(game_version::WARLOCK);
+    let max_class = max_class_for_edition(edition);
     let class = command
         .get("class")
         .and_then(Value::as_u64)
         .and_then(|class| u8::try_from(class).ok())
-        .filter(|&class| usize::from(class) < CLASS_NAMES.len())
-        .ok_or("class is 0 through 7")?;
+        .filter(|&class| class <= max_class)
+        .ok_or_else(|| format!("class is 0 through {max_class} for edition {edition}"))?;
     let flag = |key: &str| match command.get(key) {
         None | Some(Value::Null) => Ok(false),
         Some(Value::Bool(value)) => Ok(*value),
@@ -651,7 +683,14 @@ fn parse_create(command: &Map<String, Value>, data_root: &DataRoot) -> Result<Cr
                 .ok_or("seed is 0 through 4294967294")?,
         ),
     };
-    Ok(CreateRequest { name, class, hardcore: flag("hardcore")?, ladder: flag("ladder")?, seed })
+    Ok(CreateRequest {
+        name,
+        class,
+        edition,
+        hardcore: flag("hardcore")?,
+        ladder: flag("ladder")?,
+        seed,
+    })
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -691,11 +730,16 @@ fn create_character(data_root: &DataRoot, request: &CreateRequest) -> Result<Vec
 
     let seconds = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|error| error.to_string())?.as_secs();
     let timestamp = u32::try_from(seconds).map_err(|error| error.to_string())?;
-    let mut source = data_root.open(true).map_err(|error| error.to_string())?;
-    native_starter::create(
+    let expansion = request.edition != game_version::CLASSIC;
+    let mut source = data_root
+        .for_native_edition(request.edition)
+        .open(expansion)
+        .map_err(|error| error.to_string())?;
+    native_starter::create_for_edition(
         &mut source,
         &request.name,
         request.class,
+        request.edition,
         request.hardcore,
         request.ladder,
         request.seed.unwrap_or(FORCED_SEED_SENTINEL),
@@ -780,28 +824,32 @@ fn parse_game(game: &Map<String, Value>, native: bool) -> Result<HostedGame, Str
         Some(_) => return Err("game.classic is true or false".into()),
     };
     let (expansion, edition) = if native {
-        let explicit_edition = match game.get("edition") {
-            None | Some(Value::Null) => None,
-            Some(value) => Some(match value {
-                Value::Number(n) if n.as_u64() == Some(1) => 1,
-                Value::Number(n) if n.as_u64() == Some(2) => 2,
-                Value::Number(n) if n.as_u64() == Some(3) => 3,
-                Value::String(s) if s.eq_ignore_ascii_case("classic") => 1,
-                Value::String(s) if s.eq_ignore_ascii_case("expansion") => 2,
-                Value::String(s) if s.eq_ignore_ascii_case("rotw") => 3,
-                _ => return Err("game.edition is 1 (classic), 2 (expansion) or 3 (rotw)".into()),
-            }),
-        };
+        let explicit_edition = parse_edition(game.get("edition"), "game.edition")?;
         match (explicit_edition, explicit_classic) {
-            (Some(1), Some(false)) => return Err("game.edition 1 requires game.classic: true".into()),
-            (Some(2 | 3), Some(true)) => return Err("game.edition 2 or 3 cannot set game.classic: true".into()),
+            (Some(game_version::CLASSIC), Some(false)) => {
+                return Err("game.edition 1 requires game.classic: true".into());
+            }
+            (Some(game_version::EXPANSION | game_version::WARLOCK), Some(true)) => {
+                return Err("game.edition 2 or 3 cannot set game.classic: true".into());
+            }
             _ => {}
         }
-        let edition = explicit_edition.unwrap_or(if explicit_classic == Some(true) { 1 } else { 3 });
-        (edition != 1, edition)
+        let edition = explicit_edition.unwrap_or(if explicit_classic == Some(true) {
+            game_version::CLASSIC
+        } else {
+            game_version::WARLOCK
+        });
+        (edition != game_version::CLASSIC, edition)
     } else {
         let expansion = !explicit_classic.unwrap_or(false);
-        (expansion, if expansion { 3 } else { 1 })
+        (
+            expansion,
+            if expansion {
+                game_version::WARLOCK
+            } else {
+                game_version::CLASSIC
+            },
+        )
     };
     Ok(HostedGame {
         name: name.as_bytes().to_vec(),
@@ -1276,7 +1324,14 @@ mod tests {
         let parse = |root: &DataRoot, command: Value| parse_create(command.as_object().unwrap(), root);
         assert_eq!(
             parse(&native, json!({"cmd": "create-character", "name": "Hero", "class": 7, "ladder": true})),
-            Ok(CreateRequest { name: "Hero".into(), class: 7, hardcore: false, ladder: true, seed: None })
+            Ok(CreateRequest {
+                name: "Hero".into(),
+                class: 7,
+                edition: game_version::WARLOCK,
+                hardcore: false,
+                ladder: true,
+                seed: None,
+            })
         );
         assert_eq!(
             parse(&native, json!({"name": "Hero", "class": 0, "hardcore": true, "seed": 9})).unwrap().seed,
@@ -1300,6 +1355,66 @@ mod tests {
     }
 
     #[test]
+    fn create_character_parses_editions_and_validates_class_bounds() {
+        use serde_json::json;
+
+        let native = DataRoot::native_d2r("base");
+        let parse = |command: Value| parse_create(command.as_object().unwrap(), &native);
+
+        assert_eq!(parse(json!({"name": "Hero", "class": 7})).unwrap().edition, game_version::WARLOCK);
+        assert_eq!(parse(json!({"name": "Hero", "class": 7, "edition": null})).unwrap().edition, game_version::WARLOCK);
+
+        for (edition_val, expected_edition, max_class) in [
+            (json!(1), game_version::CLASSIC, 4u8),
+            (json!("classic"), game_version::CLASSIC, 4u8),
+            (json!("Classic"), game_version::CLASSIC, 4u8),
+            (json!(2), game_version::EXPANSION, 6u8),
+            (json!("expansion"), game_version::EXPANSION, 6u8),
+            (json!("EXPANSION"), game_version::EXPANSION, 6u8),
+            (json!(3), game_version::WARLOCK, 7u8),
+            (json!("rotw"), game_version::WARLOCK, 7u8),
+            (json!("ROTW"), game_version::WARLOCK, 7u8),
+        ] {
+            for class in [0u8, max_class] {
+                let req = parse(json!({"name": "Hero", "class": class, "edition": edition_val})).unwrap();
+                assert_eq!((req.edition, req.class), (expected_edition, class));
+            }
+        }
+
+        for bad_edition in [
+            json!(0),
+            json!(4),
+            json!(-1),
+            json!(1.0),
+            json!(1.5),
+            json!("1"),
+            json!("2"),
+            json!("lod"),
+            json!(""),
+            json!(true),
+            json!([]),
+            json!({}),
+        ] {
+            let err = parse(json!({"name": "Hero", "class": 0, "edition": bad_edition})).unwrap_err();
+            assert_eq!(err, "edition is 1 (classic), 2 (expansion) or 3 (rotw)");
+        }
+
+        for (edition_val, bad_class) in [
+            (json!(1), 5u8),
+            (json!(1), 6u8),
+            (json!(1), 7u8),
+            (json!("classic"), 5u8),
+            (json!(2), 7u8),
+            (json!("expansion"), 7u8),
+            (json!(3), 8u8),
+            (json!("rotw"), 8u8),
+        ] {
+            let err = parse(json!({"name": "Hero", "class": bad_class, "edition": edition_val})).unwrap_err();
+            assert!(err.contains("class is 0 through"), "{err}");
+        }
+    }
+
+    #[test]
     fn created_events_carry_the_save_as_hex() {
         let line = serde_json::to_string(&Event::Created {
             id: Some("c1".into()),
@@ -1314,14 +1429,23 @@ mod tests {
 
     #[test]
     fn create_character_answers_a_missing_installation_with_a_create_error() {
-        let (send, receive) = mpsc::channel();
-        let request = CreateRequest { name: "Hero".into(), class: 7, hardcore: false, ladder: false, seed: None };
-        let root = DataRoot::native_d2r("/nonexistent/d2r");
-        spawn_create(root, request, Some("c2".into()), Events(send));
-        let Event::Error { id, code, .. } = receive.recv_timeout(Duration::from_secs(30)).unwrap() else {
-            panic!("expected a create error");
-        };
-        assert_eq!((id.as_deref(), code), (Some("c2"), "create"));
+        for edition in [game_version::CLASSIC, game_version::EXPANSION, game_version::WARLOCK] {
+            let (send, receive) = mpsc::channel();
+            let request = CreateRequest {
+                name: "Hero".into(),
+                class: 0,
+                edition,
+                hardcore: false,
+                ladder: false,
+                seed: None,
+            };
+            let root = DataRoot::native_d2r("/nonexistent/d2r");
+            spawn_create(root, request, Some("c2".into()), Events(send));
+            let Event::Error { id, code, .. } = receive.recv_timeout(Duration::from_secs(30)).unwrap() else {
+                panic!("expected a create error");
+            };
+            assert_eq!((id.as_deref(), code), (Some("c2"), "create"));
+        }
     }
 
     #[test]

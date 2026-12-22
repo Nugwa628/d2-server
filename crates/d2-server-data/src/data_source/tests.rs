@@ -846,6 +846,146 @@ fn native_d2r_base_redirects_top_level_excel_and_isolates_shared_caches() {
 }
 
 #[test]
+fn native_d2r_base_isolates_dual_bank_overlays_and_respects_layer_priority() {
+    let tree = TestDirectory::new();
+    tree.write("data/global/dataversionbuild.txt", b"95032");
+    for file in data_tables::source_files() {
+        tree.write(&format!("data/global/excel/{file}"), b"*comment\r\nrow\r\n");
+        tree.write(&format!("data/global/excel/base/{file}"), b"*comment\r\nrow\r\n");
+    }
+    tree.write("data/global/excel/colors.txt", b"Code\r\nstrw\r\n");
+    tree.write("data/global/excel/base/colors.txt", b"Code\r\nstbs\r\n");
+    tree.write("data/global/excel/colors.bin", b"shipped_rotw");
+    tree.write("data/global/excel/base/colors.bin", b"shipped_base");
+    tree.write("data/global/excel/armor.txt", b"name\tcode\r\nstore_rotw\tsr\r\n");
+    tree.write("data/global/excel/base/armor.txt", b"name\tcode\r\nstore_base\tsb\r\n");
+    tree.write("data/global/excel/weapons.txt", b"name\tcode\r\nstore_w_rotw\twr\r\n");
+    tree.write("data/global/excel/base/weapons.txt", b"name\tcode\r\nstore_w_base\twb\r\n");
+
+    // Dual-bank overlay: ships excel/base/ plus edition-3-only files that must not leak into native_base.
+    let dual_pkg = TestDirectory::new();
+    dual_pkg.write("assets/data/global/excel/colors.txt", b"Code\r\novrw\r\n");
+    dual_pkg.write("assets/data/global/excel/base/colors.txt", b"Code\r\novbs\r\n");
+    dual_pkg.write("assets/data/global/excel/colors.bin", b"rotw_bin_leak");
+    dual_pkg.write("assets/data/global/excel/armor.txt", b"name\tcode\r\ndual_rotw_only\tdr\r\n");
+    dual_pkg.write("assets/data/global/excel/weapons.txt", b"name\tcode\r\ndual_w_rotw\tdw\r\n");
+    dual_pkg.write("assets/data/global/excel/base/weapons.txt", b"name\tcode\r\ndual_w_base\tdb\r\n");
+    dual_pkg.write("assets/data/global/excel/rotwonly.txt", b"Code\r\nrotw\r\n");
+    dual_pkg.write("assets/data/global/excel/base/baseonly.txt", b"Code\r\nonly\r\n");
+    let dual_manifest = d2_mod::ModManifest::parse_toml(
+        "id = 'dual-overlay'\nname = 'Dual Overlay'\nload_order = 1\n[[asset_overlays]]\ndir = 'assets'\npriority = 1\n",
+    )
+    .unwrap();
+
+    let dual_overlays = AssetOverlays::mount(&[(dual_pkg.0.as_path(), dual_manifest.clone())]).unwrap();
+    let rotw_root = DataRoot::native_d2r(&tree.0);
+    let open_with = |edition: u8, overlays: &Option<Arc<AssetOverlays>>| {
+        let mut source = rotw_root.for_native_edition(edition).open(true).unwrap();
+        source.overlays = overlays.clone();
+        source
+    };
+
+    for edition in [1u8, 2] {
+        let mut base = open_with(edition, &dual_overlays);
+        assert_eq!(base.read("data/global/excel/colors.txt").unwrap().unwrap().bytes, b"Code\r\novbs\r\n");
+        assert_eq!(base.read(r"DATA\Global\Excel\Colors.TXT").unwrap().unwrap().bytes, b"Code\r\novbs\r\n");
+        assert_eq!(base.read("data/global/excel/base/colors.txt").unwrap().unwrap().bytes, b"Code\r\novbs\r\n");
+        assert_eq!(base.read_gameplay("data/global/excel/colors.bin").unwrap().unwrap().bytes, b"\x01\0\0\0ovbs");
+        // Dual-bank overlay must not leak edition-3-only .bin or .txt into native_base.
+        assert_eq!(base.read("data/global/excel/colors.bin").unwrap().unwrap().bytes, b"shipped_base");
+        assert_eq!(base.read("data/global/excel/armor.txt").unwrap().unwrap().bytes, b"name\tcode\r\nstore_base\tsb\r\n");
+        assert!(!base.contains("data/global/excel/rotwonly.txt").unwrap());
+        assert_eq!(base.read("data/global/excel/rotwonly.txt").unwrap(), None);
+        assert!(base.contains("data/global/excel/baseonly.txt").unwrap());
+        assert_eq!(base.read("data/global/excel/baseonly.txt").unwrap().unwrap().bytes, b"Code\r\nonly\r\n");
+    }
+
+    let mut rotw = open_with(3, &dual_overlays);
+    assert_eq!(rotw.read("data/global/excel/colors.txt").unwrap().unwrap().bytes, b"Code\r\novrw\r\n");
+    assert_eq!(rotw.read("data/global/excel/base/colors.txt").unwrap().unwrap().bytes, b"Code\r\novbs\r\n");
+    assert_eq!(rotw.read("data/global/excel/colors.bin").unwrap().unwrap().bytes, b"rotw_bin_leak");
+    assert_eq!(rotw.read_gameplay("data/global/excel/colors.bin").unwrap().unwrap().bytes, b"\x01\0\0\0ovrw");
+    assert_eq!(rotw.read("data/global/excel/armor.txt").unwrap().unwrap().bytes, b"name\tcode\r\ndual_rotw_only\tdr\r\n");
+    assert!(rotw.contains("data/global/excel/rotwonly.txt").unwrap());
+    assert!(!rotw.contains("data/global/excel/baseonly.txt").unwrap());
+    assert_eq!(rotw.read("data/global/excel/baseonly.txt").unwrap(), None);
+
+    // Higher-priority single-bank overlay (no excel/base/ bank) must win over lower-priority dual-bank overlay.
+    let single_pkg = TestDirectory::new();
+    single_pkg.write("assets/data/global/excel/weapons.txt", b"name\tcode\r\nsingle_patch\tsp\r\n");
+    let single_manifest = d2_mod::ModManifest::parse_toml(
+        "id = 'single-patch'\nname = 'Single Patch'\nload_order = 2\n[[asset_overlays]]\ndir = 'assets'\npriority = 10\n",
+    )
+    .unwrap();
+    let stacked = AssetOverlays::mount(&[
+        (dual_pkg.0.as_path(), dual_manifest),
+        (single_pkg.0.as_path(), single_manifest),
+    ])
+    .unwrap();
+
+    for edition in [1u8, 2] {
+        let mut base = open_with(edition, &stacked);
+        assert_eq!(
+            base.read("data/global/excel/weapons.txt").unwrap().unwrap().bytes,
+            b"name\tcode\r\nsingle_patch\tsp\r\n",
+            "higher-priority single-bank overlay must not be shadowed by lower-priority dual-bank base/"
+        );
+        assert_eq!(base.read("data/global/excel/colors.txt").unwrap().unwrap().bytes, b"Code\r\novbs\r\n");
+        assert_eq!(base.read("data/global/excel/armor.txt").unwrap().unwrap().bytes, b"name\tcode\r\nstore_base\tsb\r\n");
+    }
+    let mut stacked_rotw = open_with(3, &stacked);
+    assert_eq!(
+        stacked_rotw.read("data/global/excel/weapons.txt").unwrap().unwrap().bytes,
+        b"name\tcode\r\nsingle_patch\tsp\r\n"
+    );
+}
+
+#[test]
+fn native_d2r_base_mod_dir_prefers_base_table_with_single_bank_fallback() {
+    let tree = TestDirectory::new();
+    tree.write("data/global/dataversionbuild.txt", b"95032");
+    for file in data_tables::source_files() {
+        tree.write(&format!("data/global/excel/{file}"), b"*comment\r\nrow\r\n");
+        tree.write(&format!("data/global/excel/base/{file}"), b"*comment\r\nrow\r\n");
+    }
+    tree.write("data/global/excel/colors.txt", b"Code\r\nstrw\r\n");
+    tree.write("data/global/excel/base/colors.txt", b"Code\r\nstbs\r\n");
+    tree.write("data/global/excel/colors.bin", b"shipped_rotw");
+    tree.write("data/global/excel/base/colors.bin", b"shipped_base");
+    tree.write("data/global/excel/armor.txt", b"name\tcode\r\nstore_rotw\tsr\r\n");
+    tree.write("data/global/excel/base/armor.txt", b"name\tcode\r\nstore_base\tsb\r\n");
+
+    let mods = TestDirectory::new();
+    mods.write("data/global/excel/colors.txt", b"Code\r\nmdrw\r\n");
+    mods.write("data/global/excel/base/colors.txt", b"Code\r\nmdbs\r\n");
+    mods.write("data/global/excel/colors.bin", b"ignored_rotw");
+    mods.write("data/global/excel/base/colors.bin", b"ignored_base");
+    mods.write("data/global/excel/armor.txt", b"name\tcode\r\nmod_single\tms\r\n");
+
+    let root = DataRoot::native_d2r(&tree.0).with_mod_dir(Some(mods.0.clone()));
+    for edition in [1u8, 2] {
+        let mut base = root.for_native_edition(edition).open(true).unwrap();
+        assert_eq!(base.read("data/global/excel/colors.txt").unwrap().unwrap().bytes, b"Code\r\nmdbs\r\n");
+        assert_eq!(base.read_gameplay("data/global/excel/colors.bin").unwrap().unwrap().bytes, b"\x01\0\0\0mdbs");
+        assert_eq!(base.read("data/global/excel/colors.bin").unwrap().unwrap().bytes, b"shipped_base");
+        assert_eq!(base.read("data/global/excel/armor.txt").unwrap().unwrap().bytes, b"name\tcode\r\nmod_single\tms\r\n");
+    }
+    let mut rotw = root.for_native_edition(3).open(true).unwrap();
+    assert_eq!(rotw.read("data/global/excel/colors.txt").unwrap().unwrap().bytes, b"Code\r\nmdrw\r\n");
+    assert_eq!(rotw.read_gameplay("data/global/excel/colors.bin").unwrap().unwrap().bytes, b"\x01\0\0\0mdrw");
+    assert_eq!(rotw.read("data/global/excel/colors.bin").unwrap().unwrap().bytes, b"shipped_rotw");
+    assert_eq!(rotw.read("data/global/excel/armor.txt").unwrap().unwrap().bytes, b"name\tcode\r\nmod_single\tms\r\n");
+
+    let flat = TestDirectory::new();
+    flat.write("colors.txt", b"Code\r\nflat\r\n");
+    let flat_root = DataRoot::native_d2r(&tree.0).with_mod_dir(Some(flat.0.clone()));
+    for edition in [1u8, 2, 3] {
+        let mut source = flat_root.for_native_edition(edition).open(true).unwrap();
+        assert_eq!(source.read("data/global/excel/colors.txt").unwrap().unwrap().bytes, b"Code\r\nflat\r\n");
+    }
+}
+
+#[test]
 fn native_d2r_gameplay_compiles_installed_text_and_shares_server_records() {
     for path in ["D2_SERVER_TEST_DATA_D2R", "D2_SERVER_TEST_DATA_D2R_INSTALL"]
         .into_iter()

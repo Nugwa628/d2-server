@@ -1,11 +1,15 @@
 //! Discover data roots and index mounted loose assets.
 
-use super::{ArchiveError, AssetOverlays, BUILD, DataKind, DataRoot, LooseDirectory, is_installed_storage};
+use super::{
+    ArchiveError, AssetOverlays, BUILD, DataKind, DataRoot, LooseDirectory, OverlayLayer, is_installed_storage,
+};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+const EXCEL_BASE_PREFIX: &str = "data/global/excel/base/";
 
 impl AssetOverlays {
     pub(crate) fn mount(packages: &[(&Path, d2_mod::ModManifest)]) -> io::Result<Option<Arc<Self>>> {
@@ -22,7 +26,11 @@ impl AssetOverlays {
             walk(&root, &overlay.virtual_prefix, &mut Vec::new(), &mut files, true)
                 .map_err(io::Error::other)?;
             let root = Arc::new(root);
-            index.files.extend(files.into_iter().map(|(key, path)| (key, (root.clone(), path))));
+            let has_base_bank = files.keys().any(|key| key.starts_with(EXCEL_BASE_PREFIX));
+            index
+                .files
+                .extend(files.iter().map(|(key, path)| (key.clone(), (root.clone(), path.clone()))));
+            index.layers.push(OverlayLayer { root, files, has_base_bank });
         }
         index.has_legacy_tables = super::data_tables::source_files().any(|file| {
             index.files.contains_key(&format!("data/global/excel/{file}").to_ascii_lowercase())

@@ -376,8 +376,8 @@ goes to standard error. It reports ready once the data is read. Commands:
   {\"cmd\":\"host\",\"id\":ID,\"listen\":\"ADDR[:PORT]\",\"seats\":1..8,\"game_seed\":SEED|null,
    \"game\":null|{\"name\":NAME,\"difficulty\":\"normal\"|\"nightmare\"|\"hell\",\"hardcore\":BOOL,\"classic\":BOOL}}
   {\"cmd\":\"stop-host\",\"id\":ID}  {\"cmd\":\"status\",\"id\":ID}  {\"cmd\":\"shutdown\"}
-  {\"cmd\":\"create-character\",\"id\":ID,\"name\":NAME,\"class\":0..7,\"hardcore\":BOOL,\"ladder\":BOOL}
-   (with --d2r: answered by a created event holding the new save as hex)
+  {\"cmd\":\"create-character\",\"id\":ID,\"name\":NAME,\"class\":0..7,\"edition\":1|2|3,\"hardcore\":BOOL,\"ladder\":BOOL}
+   (with --d2r: answered by a created event holding the new save as hex; edition defaults to 3)
 With --d2r the game object also accepts \"terror_zones\" (true or false, defaults to true for each host)
 and an optional \"creator\" character name for the eligibility check.
 Events: ready, listening, game, player (joined, left), save, created, host-ended, status, error and bye.

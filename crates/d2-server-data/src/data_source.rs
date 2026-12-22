@@ -472,35 +472,96 @@ fn asset_key(member: &str) -> Result<String, ArchiveError> {
         .map_err(|_| ArchiveError::InvalidMember { member: member.to_owned() })
 }
 
+#[derive(Debug)]
+pub(super) struct OverlayLayer {
+    pub(super) root: Arc<PathBuf>,
+    pub(super) files: BTreeMap<String, PathBuf>,
+    pub(super) has_base_bank: bool,
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct AssetOverlays {
     files: BTreeMap<String, (Arc<PathBuf>, PathBuf)>,
+    layers: Vec<OverlayLayer>,
     has_legacy_tables: bool,
     shared: Mutex<HashMap<(DataRoot, bool), Arc<SharedReads>>>,
 }
 
 impl AssetOverlays {
+    fn read_entry(root: &Path, path: &Path, key: &str, limit: u32) -> Result<ArchiveMember, ArchiveError> {
+        let path = discovery::checked_path(root, path).map_err(|source| ArchiveError::LooseRead {
+            path: path.to_owned(),
+            member: key.to_owned(),
+            source,
+        })?;
+        Ok(ArchiveMember {
+            archive: format!("{MOD_ORIGIN}{}", path.display()),
+            bytes: read_file(&path, key, limit)?,
+        })
+    }
+
     fn read(&self, key: &str, limit: u32) -> Result<Option<ArchiveMember>, ArchiveError> {
         let Some((root, path)) = self.files.get(key) else {
             return Ok(None);
         };
-        let path = discovery::checked_path(root, path).map_err(|source| ArchiveError::LooseRead {
-            path: path.clone(),
-            member: key.to_owned(),
-            source,
-        })?;
-        Ok(Some(ArchiveMember {
-            archive: format!("{MOD_ORIGIN}{}", path.display()),
-            bytes: read_file(&path, key, limit)?,
-        }))
+        Self::read_entry(root, path, key, limit).map(Some)
+    }
+
+    /// Resolve a top-level `data/global/excel/<file>` member under `native_base` (editions 1 & 2)
+    /// across overlay layers in highest-to-lowest priority order.
+    ///
+    /// A layer that ships any `data/global/excel/base/` file is dual-bank and only matches `base_key`
+    /// (never leaking edition-3 `excel/` tables or `.bin` files into `native_base`). A layer without
+    /// a `base/` bank is single-bank and falls back to `member_key` at its own priority rank.
+    fn resolve_native_base<'a, 'b>(
+        &'a self,
+        base_key: &'b str,
+        member_key: &'b str,
+    ) -> Option<(&'a Path, &'a Path, &'b str)> {
+        for layer in self.layers.iter().rev() {
+            if let Some(path) = layer.files.get(base_key) {
+                return Some((layer.root.as_path(), path.as_path(), base_key));
+            }
+            if !layer.has_base_bank
+                && let Some(path) = layer.files.get(member_key)
+            {
+                return Some((layer.root.as_path(), path.as_path(), member_key));
+            }
+        }
+        None
+    }
+
+    fn contains_native_base(&self, base_key: &str, member_key: &str) -> bool {
+        self.resolve_native_base(base_key, member_key).is_some()
+    }
+
+    fn read_native_base(
+        &self,
+        base_key: &str,
+        member_key: &str,
+        limit: u32,
+    ) -> Result<Option<ArchiveMember>, ArchiveError> {
+        let Some((root, path, resolved_key)) = self.resolve_native_base(base_key, member_key) else {
+            return Ok(None);
+        };
+        Self::read_entry(root, path, resolved_key, limit).map(Some)
     }
 }
 
 impl DataSource {
     /// Whether this source can supply a member, including converted and compiled members.
     pub fn contains(&mut self, member: &str) -> Result<bool, ArchiveError> {
-        if let Some(index) = &self.overlays && index.files.contains_key(&asset_key(member)?) {
-            return Ok(true);
+        if let Some(index) = &self.overlays {
+            let key = asset_key(member)?;
+            if self.is_native_base()
+                && let Some(base) = map_native_base_member(&key)
+            {
+                if index.contains_native_base(&asset_key(&base)?, &key) {
+                    return Ok(true);
+                }
+            } else if index.files.contains_key(&key) {
+                return Ok(true);
+            }
         }
         Ok(self.read(member)?.is_some())
     }
@@ -737,8 +798,18 @@ impl DataSource {
         member: &str,
         max_decoded_bytes: u32,
     ) -> Result<Option<ArchiveMember>, ArchiveError> {
-        if let Some(index) = &self.overlays && let Some(found) = index.read(member, max_decoded_bytes)? {
-            return hooked(member, found, max_decoded_bytes).map(Some);
+        let base_member = self.is_native_base().then(|| map_native_base_member(member)).flatten();
+        // Resolve excel/base/ per overlay layer under native_base so dual-bank overlays never leak
+        // edition-3 excel/ files and higher-priority single-bank overlays are not shadowed.
+        if let Some(index) = &self.overlays {
+            let found = if let Some(base) = base_member.as_deref() {
+                index.read_native_base(&asset_key(base)?, member, max_decoded_bytes)?
+            } else {
+                index.read(member, max_decoded_bytes)?
+            };
+            if let Some(found) = found {
+                return hooked(member, found, max_decoded_bytes).map(Some);
+            }
         }
         if self.kind == DataKind::D2r {
             let converted = if is_text_table(member) {
@@ -752,23 +823,21 @@ impl DataSource {
             };
             return converted.map(|found| hooked(member, found, max_decoded_bytes)).transpose();
         }
-        let base_member = self.is_native_base().then(|| map_native_base_member(member)).flatten();
         let store_member = base_member.as_deref().unwrap_or(member);
-        if let Some(index) = &self.overlays
-            && base_member.is_some()
-            && let Some(found) = index.read(&asset_key(store_member)?, max_decoded_bytes)?
-        {
-            return hooked(member, found, max_decoded_bytes).map(Some);
-        }
-        let found = if is_text_table(store_member)
-            && let Some(mods) = &mut self.mods
-            && let Some(found) = mods.read_bounded(store_member, max_decoded_bytes)?
-        {
-            Some(found)
+        let found = if is_text_table(member) && let Some(mods) = &mut self.mods {
+            if let Some(base) = base_member.as_deref()
+                && let Some(found) = mods.read_bounded(base, max_decoded_bytes)?
+            {
+                Some(found)
+            } else if let Some(found) = mods.read_bounded(member, max_decoded_bytes)? {
+                Some(found)
+            } else {
+                self.store.read_bounded(store_member, max_decoded_bytes)?
+            }
         } else {
             self.store.read_bounded(store_member, max_decoded_bytes)?
         };
-        found.map(|found| hooked(store_member, found, max_decoded_bytes)).transpose()
+        found.map(|found| hooked(member, found, max_decoded_bytes)).transpose()
     }
 
     /// Build identity always comes from the store, never from an override.
