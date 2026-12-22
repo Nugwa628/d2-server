@@ -41,6 +41,7 @@ pub(super) const MAX_JOURNAL_QUEUE: usize = 4096;
 const MAX_PUNCH_DELAY_MS: u64 = 2_000;
 const LOG_RATE_LIMIT_MS: u64 = 30_000;
 const MAX_REFUSAL_REASON_LOG_LEN: usize = 200;
+const MAX_RETIRED_OBSERVED_ADDRS: usize = 16;
 
 pub(super) fn is_public_reflexive_addr(addr: SocketAddr) -> bool {
     if addr.port() == 0 {
@@ -68,7 +69,7 @@ pub(super) fn is_public_reflexive_addr(addr: SocketAddr) -> bool {
 }
 
 fn canonical_socket_addr(addr: SocketAddr) -> SocketAddr {
-    match addr {
+    match d2_transport::udp::canonical_addr(addr) {
         SocketAddr::V4(v4) => SocketAddr::V4(v4),
         SocketAddr::V6(v6) => SocketAddr::new(IpAddr::V6(*v6.ip()), v6.port()),
     }
@@ -365,7 +366,11 @@ pub(crate) struct LinkCore<C: FenceClock> {
     pub(super) ids: Box<dyn IdSource>,
     pub(super) cfg: LinkConfig,
     base_endpoint: GsEndpoint,
-    observed_addr: Option<SocketAddr>,
+    observed_v4: Option<SocketAddr>,
+    observed_v6: Option<SocketAddr>,
+    primary_observed_is_v6: Option<bool>,
+    retired_observed_v4: VecDeque<SocketAddr>,
+    retired_observed_v6: VecDeque<SocketAddr>,
     pub(super) started_ms: u64,
     pub(super) conn: Option<Conn>,
     next_conn_id: u64,
@@ -420,7 +425,11 @@ impl<C: FenceClock> LinkCore<C> {
             wall,
             ids,
             base_endpoint,
-            observed_addr: None,
+            observed_v4: None,
+            observed_v6: None,
+            primary_observed_is_v6: None,
+            retired_observed_v4: VecDeque::new(),
+            retired_observed_v6: VecDeque::new(),
             started_ms,
             conn: None,
             next_conn_id: 1,
@@ -514,55 +523,178 @@ impl<C: FenceClock> LinkCore<C> {
         }
     }
 
-    fn apply_observed_addr(&mut self, observed: Option<SocketAddr>) {
-        let Some(obs) = observed.filter(|&addr| is_public_reflexive_addr(addr)) else {
-            return;
-        };
-        let canonical = canonical_socket_addr(obs);
-        if self.observed_addr == Some(canonical) {
-            return;
+    pub(super) fn is_retired_observed(&self, addr: SocketAddr) -> bool {
+        if addr.is_ipv6() {
+            self.retired_observed_v6.contains(&addr)
+        } else {
+            self.retired_observed_v4.contains(&addr)
         }
-        self.observed_addr = Some(canonical);
-        self.refresh_endpoint();
     }
 
-    fn refresh_endpoint(&mut self) {
+    fn retire_observed_addr(&mut self, addr: SocketAddr) {
+        let retired = if addr.is_ipv6() {
+            &mut self.retired_observed_v6
+        } else {
+            &mut self.retired_observed_v4
+        };
+        if retired.contains(&addr) {
+            return;
+        }
+        if retired.len() >= MAX_RETIRED_OBSERVED_ADDRS {
+            retired.pop_front();
+        }
+        retired.push_back(addr);
+    }
+
+    fn unretire_observed_addr(&mut self, addr: SocketAddr) {
+        let retired = if addr.is_ipv6() {
+            &mut self.retired_observed_v6
+        } else {
+            &mut self.retired_observed_v4
+        };
+        retired.retain(|&entry| entry != addr);
+    }
+
+    fn update_observed_slot(&mut self, observed: Option<SocketAddr>, set_primary: bool) -> bool {
+        let Some(canonical) = observed
+            .map(canonical_socket_addr)
+            .filter(|&addr| is_public_reflexive_addr(addr))
+        else {
+            return false;
+        };
+        let is_v6 = canonical.is_ipv6();
+        if !set_primary && self.primary_observed_is_v6 == Some(is_v6) {
+            return false;
+        }
+        let prev = if is_v6 {
+            self.observed_v6.replace(canonical)
+        } else {
+            self.observed_v4.replace(canonical)
+        };
+        if let Some(prev) = prev
+            && prev != canonical
+        {
+            self.retire_observed_addr(prev);
+        }
+        self.unretire_observed_addr(canonical);
+        if set_primary {
+            // Clear the other family's cached slot on primary-link family failover until D2RC re-verifies it.
+            if self.primary_observed_is_v6 == Some(!is_v6) {
+                if is_v6 {
+                    self.observed_v4 = None;
+                } else {
+                    self.observed_v6 = None;
+                }
+            }
+            self.primary_observed_is_v6 = Some(is_v6);
+        }
+        self.refresh_endpoint()
+    }
+
+    fn apply_observed_addr(&mut self, observed: Option<SocketAddr>) {
+        self.update_observed_slot(observed, true);
+    }
+
+    pub(crate) fn apply_alt_observed_addr(&mut self, observed: Option<SocketAddr>) -> bool {
+        self.update_observed_slot(observed, false)
+    }
+
+    pub(crate) fn on_alt_observed_addr(&mut self, addr: SocketAddr) -> bool {
+        if !self.enforce_deadlines() || !self.apply_alt_observed_addr(Some(addr)) {
+            return false;
+        }
+        if self.state() == LinkState::Linked && !self.goodbye_sent {
+            let now = self.clock.now_ms();
+            self.send_heartbeat(now);
+        }
+        true
+    }
+
+    fn refresh_endpoint(&mut self) -> bool {
         let rebuilt = self.rebuild_endpoint();
         if rebuilt != self.cfg.endpoint {
             self.set_endpoint(rebuilt);
+            true
+        } else {
+            false
         }
     }
 
     fn rebuild_endpoint(&self) -> GsEndpoint {
-        let Some(obs) = self.observed_addr else {
-            return self.base_endpoint.clone();
+        let (primary, secondary) = match self.primary_observed_is_v6 {
+            Some(true) => (self.observed_v6, self.observed_v4),
+            Some(false) => (self.observed_v4, self.observed_v6),
+            None => match (self.observed_v6, self.observed_v4) {
+                (Some(v6), v4) => (Some(v6), v4),
+                (None, v4) => (v4, None),
+            },
         };
-        let mut candidates = Vec::with_capacity(GS_ENDPOINT_MAX_CANDIDATES);
+        let mut observed = Vec::with_capacity(2);
+        if let Some(addr) = primary {
+            observed.push(addr);
+        }
+        if let Some(addr) = secondary {
+            observed.push(addr);
+        }
+        if observed.is_empty() {
+            return self.base_endpoint.clone();
+        }
+        let mut remaining = Vec::with_capacity(self.base_endpoint.candidates.len());
         for &cand in &self.base_endpoint.candidates {
             let cand = canonical_socket_addr(cand);
-            if cand.ip().is_loopback() || candidates.contains(&cand) {
+            if cand.ip().is_loopback()
+                || observed.contains(&cand)
+                || self.is_retired_observed(cand)
+                || remaining.contains(&cand)
+            {
                 continue;
             }
-            if candidates.len() < GS_ENDPOINT_MAX_CANDIDATES {
-                candidates.push(cand);
-            }
+            remaining.push(cand);
         }
-        if !candidates.contains(&obs) {
-            if candidates.len() < GS_ENDPOINT_MAX_CANDIDATES {
-                candidates.push(obs);
-            } else if obs.is_ipv4() {
-                if let Some(slot) = candidates
-                    .iter_mut()
-                    .find(|c| c.is_ipv4() && !is_public_reflexive_addr(**c))
-                {
-                    *slot = obs;
-                } else if candidates.iter().all(SocketAddr::is_ipv6) {
-                    if let Some(last) = candidates.last_mut() {
-                        *last = obs;
-                    }
-                }
+
+        let extra_budget = GS_ENDPOINT_MAX_CANDIDATES.saturating_sub(observed.len());
+        let mut kept = if remaining.len() <= extra_budget {
+            remaining
+        } else {
+            let mut ordered: Vec<SocketAddr> = remaining
+                .iter()
+                .copied()
+                .filter(|c| is_public_reflexive_addr(*c))
+                .collect();
+            ordered.extend(
+                remaining
+                    .iter()
+                    .copied()
+                    .filter(|c| !is_public_reflexive_addr(*c)),
+            );
+
+            let mut kept = ordered[..extra_budget].to_vec();
+            let overflow = &ordered[extra_budget..];
+            let has_v4 = observed.iter().chain(&kept).any(|c| c.is_ipv4());
+            let has_v6 = observed.iter().chain(&kept).any(|c| c.is_ipv6());
+            // Preserve dual-stack diversity within the 4-slot budget if any other-family candidate overflowed.
+            if (!has_v4 || !has_v6)
+                && let Some(&other) = overflow
+                    .iter()
+                    .find(|c| {
+                        (c.is_ipv4() && !has_v4 || c.is_ipv6() && !has_v6)
+                            && is_public_reflexive_addr(**c)
+                    })
+                    .or_else(|| {
+                        overflow
+                            .iter()
+                            .find(|c| c.is_ipv4() && !has_v4 || c.is_ipv6() && !has_v6)
+                    })
+                && let Some(last) = kept.last_mut()
+            {
+                *last = other;
             }
-        }
+            kept
+        };
+
+        let mut candidates = Vec::with_capacity(observed.len() + kept.len());
+        candidates.extend(observed);
+        candidates.append(&mut kept);
         GsEndpoint {
             player_hosted: self.base_endpoint.player_hosted,
             candidates,
@@ -1123,8 +1255,9 @@ impl<C: FenceClock> LinkCore<C> {
     }
 
     fn on_punch_hint(&mut self, hint: PunchHint) {
-        let ip = hint.punch_peer.ip();
-        if hint.punch_peer.port() == 0
+        let peer = canonical_socket_addr(hint.punch_peer);
+        let ip = peer.ip();
+        if peer.port() == 0
             || ip.is_unspecified()
             || ip.is_multicast()
             || matches!(ip, IpAddr::V4(v4) if v4.is_broadcast())
@@ -1146,7 +1279,7 @@ impl<C: FenceClock> LinkCore<C> {
                 .min(MAX_PUNCH_DELAY_MS)
         });
         self.effects.push(Effect::Punch {
-            peer: hint.punch_peer,
+            peer,
             ticket_nonce_hash: hint.ticket_nonce_hash,
             initial_delay: Duration::from_millis(wait_ms),
         });

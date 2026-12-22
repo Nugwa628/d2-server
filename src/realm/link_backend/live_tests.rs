@@ -1,6 +1,7 @@
 //! Loopback tests of the live driver against a scripted hub on a real `d2-node/1` endpoint.
 
-use std::net::{SocketAddr, UdpSocket};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use d2_link::control::{
@@ -19,9 +20,12 @@ use d2_tickets::{
 };
 use d2_transport::ServerTrust;
 use d2_transport::quic::{
-    Identity, LINK_SUPERSEDED_ERROR_CODE, NodeCertAllowlist, PUNCH_PACKET_LEN, PunchDirection,
-    QuicConn, QuicEndpoint, QuicStream, ServerEndpointConfig, verify_punch_packet,
+    ALPN_GS, ALPN_PING, ECHO_DEFAULT_MAX_AGE_SECS, ECHO_DEFAULT_MAX_FUTURE_SKEW_SECS, Identity,
+    LINK_SUPERSEDED_ERROR_CODE, NodeCertAllowlist, PUNCH_PACKET_LEN, PunchDirection, QuicConn,
+    QuicEndpoint, QuicStream, ServerEndpointConfig, encode_punch_packet, verify_echo_attestation,
+    verify_punch_packet,
 };
+use d2_transport::udp::canonical_addr;
 use sha2::{Digest, Sha256};
 
 use super::{ExitReason, LinkBackend, LinkConfig, LinkSignal, LinkTarget, SeatImage, TargetGame};
@@ -657,4 +661,205 @@ fn live_punch_hint_triggers_authenticated_d2pn_datagram_on_node_endpoint() {
     let (n, _from) = peer_udp.recv_from(&mut buf).unwrap();
     assert_eq!(n, PUNCH_PACKET_LEN);
     assert!(verify_punch_packet(&buf[..n], &hash, PunchDirection::NodeToClient));
+}
+
+#[test]
+fn live_punch_hint_ipv6_exchanges_verified_d2pn_datagrams_on_dual_stack_socket() {
+    let Ok(peer_udp) = UdpSocket::bind("[::1]:0") else {
+        return;
+    };
+    peer_udp.set_read_timeout(Some(WAIT)).unwrap();
+    let peer_addr = peer_udp.local_addr().unwrap();
+
+    let node_identity = Identity::generate_self_signed(&["node.test".to_owned()]).unwrap();
+    let hub = hub_for(&node_identity);
+    let node = start_node(&hub, &node_identity);
+
+    let (mut conn, hello) = HubConn::accept(&hub);
+    conn.welcome(&hello, 1);
+    assert!(matches!(
+        conn.next_raw(),
+        ControlFrame::GamesSnapshot { .. }
+    ));
+    conn.ack_first_heartbeat();
+    wait_unfenced(&node);
+
+    let hub_now = unix_ms();
+    let nonce = [0xA5u8; 16];
+    let hash = nonce_hash(&nonce);
+    conn.send(&ControlFrame::SeatOffer(SeatOffer {
+        lease_id: 43,
+        lease_epoch: 1,
+        game_uid: GAME,
+        request_id: 10,
+        offer_expires_hub_ms: hub_now + 30_000,
+        account_ref: [0x43; 16],
+        identity_ref: identity_ref_from_user_hash(&USER_HASH),
+        account: "Acct43".into(),
+        character: "PuncherV6".into(),
+        edition: 1,
+        mode_flags: 0,
+        requires_stash: false,
+        ticket_nonce_hash: hash,
+    }));
+
+    conn.send(&ControlFrame::PunchHint(PunchHint {
+        lease_id: 43,
+        lease_epoch: 1,
+        game_uid: GAME,
+        ticket_nonce_hash: hash,
+        punch_peer: peer_addr,
+        punch_start_hub_ms: hub_now,
+    }));
+
+    let mut buf = [0u8; 64];
+    let (n, node_addr) = peer_udp.recv_from(&mut buf).unwrap();
+    assert!(
+        node_addr.is_ipv6(),
+        "expected IPv6 source from dual-stack socket, got {node_addr}"
+    );
+    assert_eq!(n, PUNCH_PACKET_LEN);
+    assert!(verify_punch_packet(
+        &buf[..n],
+        &hash,
+        PunchDirection::NodeToClient
+    ));
+
+    let reply = encode_punch_packet(&hash, PunchDirection::ClientToNode);
+    peer_udp.send_to(&reply, node_addr).unwrap();
+
+    let (n2, from2) = peer_udp.recv_from(&mut buf).unwrap();
+    assert_eq!(from2, node_addr);
+    assert_eq!(n2, PUNCH_PACKET_LEN);
+    assert!(verify_punch_packet(
+        &buf[..n2],
+        &hash,
+        PunchDirection::NodeToClient
+    ));
+
+    // Verify the node processed ClientToNode and stopped bursting rather than sending all 8 bursts.
+    peer_udp
+        .set_read_timeout(Some(Duration::from_millis(450)))
+        .unwrap();
+    let mut extra = 0usize;
+    while peer_udp.recv_from(&mut buf).is_ok() {
+        extra += 1;
+        assert!(extra <= 1, "node continued bursting after ClientToNode");
+    }
+}
+
+#[test]
+fn live_dual_stack_ipv6_link_probes_ipv4_alt_family_echo_on_same_endpoint() {
+    let node_identity = Identity::generate_self_signed(&["node.test".to_owned()]).unwrap();
+    let hub_identity = Identity::generate_self_signed(&["hub.test".to_owned()]).unwrap();
+    let allowlist = NodeCertAllowlist::from_fingerprints([node_identity.fingerprint()]);
+    let Ok((hub_endpoint, hub_listener)) = QuicEndpoint::server(ServerEndpointConfig::node(
+        "[::]:0".parse().unwrap(),
+        hub_identity.clone(),
+        allowlist,
+    )) else {
+        return;
+    };
+    let hub_local = hub_endpoint.local_addr().unwrap();
+    if !hub_local.is_ipv6() {
+        return;
+    }
+    let echo_key = [0x5Cu8; 32];
+    hub_endpoint.enable_reach_echo(echo_key);
+    let hub = Hub {
+        _endpoint: hub_endpoint,
+        listener: hub_listener,
+        addr: hub_local,
+        identity: hub_identity,
+    };
+    let hub_v6 = SocketAddr::new(Ipv6Addr::LOCALHOST.into(), hub_local.port());
+    let hub_v4 = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), hub_local.port());
+
+    let Ok((node_endpoint, _node_listener)) = QuicEndpoint::server(ServerEndpointConfig::new(
+        "[::]:0".parse().unwrap(),
+        node_identity.clone(),
+        vec![ALPN_GS.to_vec(), ALPN_PING.to_vec()],
+    )) else {
+        return;
+    };
+    let node_local = node_endpoint.local_addr().unwrap();
+    if !node_local.is_ipv6() {
+        return;
+    }
+    let node_port = node_local.port();
+
+    let cfg = LinkConfig {
+        node_id: "node-v6".into(),
+        build: "live-test".into(),
+        protocol: 1,
+        data_hash: [1; 32],
+        manifest: MANIFEST,
+        edition_mask: 1,
+        max_seats: 8,
+        endpoint: d2_realm::GsEndpoint {
+            player_hosted: false,
+            candidates: vec![SocketAddr::new(Ipv6Addr::LOCALHOST.into(), node_port)],
+            node_cert_sha256: node_identity.fingerprint(),
+        },
+        boot_id: [9; 16],
+        gsid: 7,
+        local_hub: true,
+    };
+    let trust = ServerTrust::Pinned {
+        fingerprint: hub.identity.fingerprint(),
+    };
+    let target = LinkTarget {
+        hub_addrs: vec![hub_v6, hub_v4],
+        trust,
+        identity: node_identity.clone(),
+        endpoint: Arc::clone(&node_endpoint),
+    };
+    let node = LinkBackend::start(cfg, target).unwrap();
+
+    let (mut conn, hello) = HubConn::accept(&hub);
+    assert_eq!(
+        canonical_addr(conn.conn.remote_address()),
+        SocketAddr::new(Ipv6Addr::LOCALHOST.into(), node_port)
+    );
+    conn.welcome(&hello, 1);
+    assert!(matches!(
+        conn.next_raw(),
+        ControlFrame::GamesSnapshot { .. }
+    ));
+    conn.ack_first_heartbeat();
+    wait_unfenced(&node);
+
+    let att = node_endpoint
+        .probe_alt_family_echo(&[hub_v6, hub_v4], true, Duration::from_secs(2))
+        .expect("alt IPv4 D2RC attestation on node :4000 socket");
+    assert_eq!(
+        att.observed_addr,
+        SocketAddr::new(Ipv4Addr::LOCALHOST.into(), node_port)
+    );
+    let now_secs = unix_ms() / 1_000;
+    assert!(verify_echo_attestation(
+        &echo_key,
+        &att,
+        now_secs,
+        ECHO_DEFAULT_MAX_AGE_SECS,
+        ECHO_DEFAULT_MAX_FUTURE_SKEW_SECS,
+    ));
+
+    // Confirm the IPv6 d2-node/1 control stream remains healthy after the IPv4 D2RC probe.
+    node.open_game(
+        GameOpen {
+            game_uid: GAME,
+            local_id: 1,
+            mgen: 0,
+            name: "echo-ok".into(),
+            difficulty: 0,
+            game_flags: 1,
+            creator_level: 1,
+            level_difference: 0,
+            max_players: 8,
+        },
+        [0; 32],
+    )
+    .unwrap();
+    assert!(matches!(conn.next(), ControlFrame::GameOpen(g) if g.game_uid == GAME));
 }

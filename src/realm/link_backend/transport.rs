@@ -17,10 +17,11 @@ use d2_transport::ServerTrust;
 use d2_transport::quic::{
     Identity, PunchConfig, PunchDirection, QuicConn, QuicEndpoint, QuicStream,
 };
+use d2_transport::udp::canonical_addr;
 
 use super::fsm::{
     CODE_LBYE, CODE_LPRO, Effect, GameAbortReason, IdSource, LinkConfig, LinkCore, LinkSignal,
-    WallClock,
+    LinkState, WallClock,
 };
 
 #[cfg(any(all(target_os = "linux", target_pointer_width = "64"), windows))]
@@ -46,6 +47,16 @@ const RECORD_READ_DEADLINE: Duration = Duration::from_secs(30);
 const MAX_IDLE_WAIT_MS: u64 = 200;
 pub(super) const MAX_CONCURRENT_PUNCHES: usize = 16;
 const PUNCH_DROP_WARN_INTERVAL: Duration = Duration::from_secs(30);
+const ALT_ECHO_PROBE_INTERVAL: Duration = Duration::from_secs(60);
+const ALT_ECHO_PROBE_TIMEOUT: Duration = Duration::from_millis(1_200);
+
+struct AltProbeGuard(Arc<AtomicBool>);
+
+impl Drop for AltProbeGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
 
 pub(super) struct PunchLimiter {
     active: Arc<AtomicUsize>,
@@ -148,6 +159,7 @@ enum Inbound {
     Closed(u64, Option<u32>),
     Unsendable(u64),
     JournalSent { conn_id: u64, seq: u64, ok: bool },
+    AltEchoObserved { conn_id: u64, observed: Option<SocketAddr> },
 }
 
 struct JournalJob {
@@ -319,6 +331,9 @@ impl LinkRuntime {
                         journal_tx,
                         punch_limiter: PunchLimiter::new(MAX_CONCURRENT_PUNCHES),
                         conns: HashMap::new(),
+                        alt_probe_in_flight: Arc::new(AtomicBool::new(false)),
+                        alt_probe_conn: None,
+                        next_alt_probe_at: None,
                     }
                     .run(rx)
                 })?
@@ -351,6 +366,9 @@ struct Driver {
     journal_tx: Sender<JournalJob>,
     punch_limiter: PunchLimiter,
     conns: HashMap<u64, ConnIo>,
+    alt_probe_in_flight: Arc<AtomicBool>,
+    alt_probe_conn: Option<u64>,
+    next_alt_probe_at: Option<Instant>,
 }
 
 impl Driver {
@@ -371,6 +389,7 @@ impl Driver {
                 self.execute(effect);
             }
             self.publish_rtt();
+            self.maybe_spawn_alt_echo_probe();
             match rx.recv_timeout(Duration::from_millis(wait_ms)) {
                 Ok(first) => {
                     self.handle(first);
@@ -394,6 +413,74 @@ impl Driver {
             u64::try_from(io.conn.rtt().as_micros()).unwrap_or(0)
         });
         self.shared.rtt_us.store(rtt, Ordering::Relaxed);
+    }
+
+    fn maybe_spawn_alt_echo_probe(&mut self) {
+        let welcomed = {
+            let core = self.shared.lock();
+            (core.state() == LinkState::Linked)
+                .then(|| core.welcomed_conn())
+                .flatten()
+        };
+        let Some(conn_id) = welcomed else {
+            self.alt_probe_conn = None;
+            self.next_alt_probe_at = None;
+            return;
+        };
+        let now = Instant::now();
+        let due = self.alt_probe_conn != Some(conn_id)
+            || self.next_alt_probe_at.is_none_or(|at| now >= at);
+        if !due {
+            return;
+        }
+        let Some(io) = self.conns.get(&conn_id) else {
+            return;
+        };
+        let current_is_ipv6 = canonical_addr(io.conn.remote_address()).is_ipv6();
+        let local_is_v4 = self
+            .target
+            .endpoint
+            .local_addr()
+            .is_ok_and(|addr| addr.is_ipv4());
+        let has_alt_peer = self.target.hub_addrs.iter().any(|&peer| {
+            let peer = canonical_addr(peer);
+            peer.port() != 0
+                && peer.is_ipv6() != current_is_ipv6
+                && !(local_is_v4 && peer.is_ipv6())
+        });
+        if !has_alt_peer {
+            self.alt_probe_conn = Some(conn_id);
+            self.next_alt_probe_at = Some(now + ALT_ECHO_PROBE_INTERVAL);
+            return;
+        }
+        if self
+            .alt_probe_in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        self.alt_probe_conn = Some(conn_id);
+        self.next_alt_probe_at = Some(now + ALT_ECHO_PROBE_INTERVAL);
+        let endpoint = Arc::clone(&self.target.endpoint);
+        let hub_addrs = self.target.hub_addrs.clone();
+        let tx = self.tx.clone();
+        let in_flight = Arc::clone(&self.alt_probe_in_flight);
+        if thread::Builder::new()
+            .name("d2-link-alt-echo".into())
+            .spawn(move || {
+                let guard = AltProbeGuard(in_flight);
+                let observed = endpoint
+                    .probe_alt_family_echo(&hub_addrs, current_is_ipv6, ALT_ECHO_PROBE_TIMEOUT)
+                    .map(|att| att.observed_addr);
+                // Release the in-flight guard before waking the driver so a reconnect probe can start immediately.
+                drop(guard);
+                let _ = tx.send(Inbound::AltEchoObserved { conn_id, observed });
+            })
+            .is_err()
+        {
+            self.alt_probe_in_flight.store(false, Ordering::Release);
+        }
     }
 
     fn handle(&mut self, inbound: Inbound) {
@@ -432,6 +519,15 @@ impl Driver {
                 let mut core = self.shared.lock();
                 core.on_journal_sent(conn_id, seq, ok);
                 self.shared.flush_signals(&mut core);
+            }
+            Inbound::AltEchoObserved { conn_id, observed } => {
+                if let Some(addr) = observed {
+                    let mut core = self.shared.lock();
+                    if core.welcomed_conn() == Some(conn_id) {
+                        core.on_alt_observed_addr(addr);
+                        self.shared.flush_signals(&mut core);
+                    }
+                }
             }
         }
     }

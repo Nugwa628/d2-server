@@ -2529,7 +2529,7 @@ fn welcome_and_heartbeat_observed_addr_refresh_endpoint_and_survive_static_base_
     assert_eq!(rig.core.cfg.endpoint.candidates, vec![clean_v6]);
     assert!(d2_realm::encode_gs_endpoint(&rig.core.cfg.endpoint).is_ok());
 
-    // Four IPv6 base candidates + public IPv4 observed_addr replaces the 4th entry for dual-stack.
+    // Four IPv6 base candidates + public IPv4 observed_addr puts IPv4 first and keeps 3 IPv6s for dual-stack.
     let four_v6 = GsEndpoint {
         player_hosted: false,
         candidates: vec![
@@ -2550,10 +2550,10 @@ fn welcome_and_heartbeat_observed_addr_refresh_endpoint_and_survive_static_base_
     assert_eq!(
         rig.core.cfg.endpoint.candidates,
         vec![
+            wan1,
             "[2001:4860:4860::1]:4000".parse::<SocketAddr>().unwrap(),
             "[2001:4860:4860::2]:4000".parse::<SocketAddr>().unwrap(),
             "[2001:4860:4860::3]:4000".parse::<SocketAddr>().unwrap(),
-            wan1,
         ]
     );
 }
@@ -3027,4 +3027,425 @@ fn observed_public_ipv4_replaces_non_public_ipv4_when_base_endpoint_is_full() {
         next_hb.heartbeats()[0].endpoint.candidates,
         vec![public_v4, v6_1, v6_2, v6_3]
     );
+}
+
+#[test]
+fn welcome_ipv6_observed_addr_populates_first_and_strips_loopback() {
+    let mut rig = Rig::new();
+    let (conn, hello) = rig.dial();
+    let v6: SocketAddr = "[2606:4700:4700::1111]:4000".parse().unwrap();
+    let mut welcome = rig.welcome_frame(&hello, 1, vec![]);
+    if let ControlFrame::Welcome(w) = &mut welcome {
+        w.observed_addr = Some(v6);
+    }
+    let fx = rig.recv(conn, welcome);
+    let first_hb = fx.heartbeats()[0];
+    assert_eq!(first_hb.endpoint.candidates, vec![v6]);
+    assert_eq!(rig.core.cfg.endpoint.candidates, vec![v6]);
+
+    let v4_pub: SocketAddr = "203.0.113.10:4000".parse().unwrap();
+    rig.core.update_base_endpoint(GsEndpoint {
+        player_hosted: false,
+        candidates: vec!["127.0.0.1:4000".parse().unwrap(), v4_pub],
+        node_cert_sha256: CERT,
+    });
+    assert_eq!(rig.core.cfg.endpoint.candidates, vec![v6, v4_pub]);
+}
+
+#[test]
+fn rotating_ipv6_observed_addr_evicts_previous_addr_even_from_base_endpoint() {
+    let v6_old: SocketAddr = "[2605:59c8:1000::10]:4000".parse().unwrap();
+    let v6_new: SocketAddr = "[2605:59c8:2000::20]:4000".parse().unwrap();
+    let v4_pub: SocketAddr = "203.0.113.44:4000".parse().unwrap();
+
+    // Case (a): V6_old was only observed, never in base_endpoint.
+    let mut rig = Rig::new();
+    let (conn, hello) = rig.dial();
+    let mut welcome = rig.welcome_frame(&hello, 1, vec![]);
+    if let ControlFrame::Welcome(w) = &mut welcome {
+        w.observed_addr = Some(v6_old);
+    }
+    let fx = rig.recv(conn, welcome);
+    let hb1 = fx.heartbeats()[0];
+    assert_eq!(hb1.endpoint.candidates, vec![v6_old]);
+
+    let mut ack = rig.ack_frame(hb1, |_| HeartbeatVerdictKind::Renewed);
+    if let ControlFrame::HeartbeatAck(a) = &mut ack {
+        a.observed_addr = Some(v6_new);
+    }
+    rig.recv(conn, ack);
+    assert_eq!(rig.core.cfg.endpoint.candidates, vec![v6_new]);
+    let fx2 = rig.advance(2_000);
+    assert_eq!(fx2.heartbeats()[0].endpoint.candidates, vec![v6_new]);
+
+    // Case (b): V6_old was also discovered into base_endpoint at startup.
+    let mut rig_b = Rig::new();
+    rig_b.core.update_base_endpoint(GsEndpoint {
+        player_hosted: false,
+        candidates: vec![v6_old, v4_pub],
+        node_cert_sha256: CERT,
+    });
+    let (conn_b, hello_b) = rig_b.dial();
+    let mut welcome_b = rig_b.welcome_frame(&hello_b, 1, vec![]);
+    if let ControlFrame::Welcome(w) = &mut welcome_b {
+        w.observed_addr = Some(v6_old);
+    }
+    let fx_b = rig_b.recv(conn_b, welcome_b);
+    let hb_b1 = fx_b.heartbeats()[0];
+    assert_eq!(hb_b1.endpoint.candidates, vec![v6_old, v4_pub]);
+
+    let mut ack_b = rig_b.ack_frame(hb_b1, |_| HeartbeatVerdictKind::Renewed);
+    if let ControlFrame::HeartbeatAck(a) = &mut ack_b {
+        a.observed_addr = Some(v6_new);
+    }
+    rig_b.recv(conn_b, ack_b);
+    assert_eq!(rig_b.core.cfg.endpoint.candidates, vec![v6_new, v4_pub]);
+    assert!(!rig_b.core.cfg.endpoint.candidates.contains(&v6_old));
+    let fx_b2 = rig_b.advance(2_000);
+    assert_eq!(
+        fx_b2.heartbeats()[0].endpoint.candidates,
+        vec![v6_new, v4_pub]
+    );
+
+    // If a previously retired IPv6 later returns, it becomes active again at index 0.
+    let mut ack_b2 = rig_b.ack_frame(fx_b2.heartbeats()[0], |_| HeartbeatVerdictKind::Renewed);
+    if let ControlFrame::HeartbeatAck(a) = &mut ack_b2 {
+        a.observed_addr = Some(v6_old);
+    }
+    rig_b.recv(conn_b, ack_b2);
+    assert_eq!(rig_b.core.cfg.endpoint.candidates, vec![v6_old, v4_pub]);
+}
+
+#[test]
+fn full_base_endpoint_prioritizes_rotated_ipv6_observed_addr_and_preserves_dual_stack() {
+    let v6_1: SocketAddr = "[2001:4860:4860::1]:4000".parse().unwrap();
+    let v6_2: SocketAddr = "[2001:4860:4860::2]:4000".parse().unwrap();
+    let v6_3: SocketAddr = "[2001:4860:4860::3]:4000".parse().unwrap();
+    let v6_4: SocketAddr = "[2001:4860:4860::4]:4000".parse().unwrap();
+    let v6_new: SocketAddr = "[2605:59c8:3000::99]:4000".parse().unwrap();
+    let v4_pub: SocketAddr = "198.51.100.77:4000".parse().unwrap();
+    let v4_priv: SocketAddr = SocketAddr::from(([10, 0, 0, 12], 4000));
+
+    // 4 startup IPv6s + rotated IPv6 observed_addr -> V6_new at index 0, never dropped.
+    let mut rig = Rig::new();
+    let conn = rig.link_up();
+    rig.core.update_base_endpoint(GsEndpoint {
+        player_hosted: false,
+        candidates: vec![v6_1, v6_2, v6_3, v6_4],
+        node_cert_sha256: CERT,
+    });
+    let hb_fx = rig.advance(2_000);
+    let mut ack = rig.ack_frame(hb_fx.heartbeats()[0], |_| HeartbeatVerdictKind::Renewed);
+    if let ControlFrame::HeartbeatAck(a) = &mut ack {
+        a.observed_addr = Some(v6_new);
+    }
+    rig.recv(conn, ack);
+    assert_eq!(
+        rig.core.cfg.endpoint.candidates,
+        vec![v6_new, v6_1, v6_2, v6_3]
+    );
+
+    // 3 startup IPv6s + 1 public IPv4 + rotated IPv6 -> V6_new at index 0 and IPv4 preserved.
+    rig.core.update_base_endpoint(GsEndpoint {
+        player_hosted: false,
+        candidates: vec![v6_1, v6_2, v6_3, v4_pub],
+        node_cert_sha256: CERT,
+    });
+    assert_eq!(
+        rig.core.cfg.endpoint.candidates,
+        vec![v6_new, v6_1, v6_2, v4_pub]
+    );
+
+    // 3 startup IPv6s + 1 non-public IPv4 + rotated IPv6 -> IPv4 still preserved for dual-stack.
+    rig.core.update_base_endpoint(GsEndpoint {
+        player_hosted: false,
+        candidates: vec![v6_1, v6_2, v6_3, v4_priv],
+        node_cert_sha256: CERT,
+    });
+    assert_eq!(
+        rig.core.cfg.endpoint.candidates,
+        vec![v6_new, v6_1, v6_2, v4_priv]
+    );
+}
+
+#[test]
+fn full_base_endpoint_prioritizes_rotated_ipv4_observed_addr_and_preserves_ipv6() {
+    let v4_1: SocketAddr = "203.0.113.11:4000".parse().unwrap();
+    let v4_2: SocketAddr = "203.0.113.12:4000".parse().unwrap();
+    let v4_3: SocketAddr = "203.0.113.13:4000".parse().unwrap();
+    let v4_new: SocketAddr = "198.51.100.88:4000".parse().unwrap();
+    let v6_1: SocketAddr = "[2606:4700::1]:4000".parse().unwrap();
+    let v6_2: SocketAddr = "[2606:4700::2]:4000".parse().unwrap();
+    let v6_3: SocketAddr = "[2606:4700::3]:4000".parse().unwrap();
+
+    // 1 public IPv4 + 3 IPv6s + rotated public IPv4 -> V4_new at index 0 and IPv6 preserved.
+    let mut rig = Rig::new();
+    let conn = rig.link_up();
+    rig.core.update_base_endpoint(GsEndpoint {
+        player_hosted: false,
+        candidates: vec![v4_1, v6_1, v6_2, v6_3],
+        node_cert_sha256: CERT,
+    });
+    let hb_fx = rig.advance(2_000);
+    let mut ack = rig.ack_frame(hb_fx.heartbeats()[0], |_| HeartbeatVerdictKind::Renewed);
+    if let ControlFrame::HeartbeatAck(a) = &mut ack {
+        a.observed_addr = Some(v4_new);
+    }
+    rig.recv(conn, ack);
+    assert_eq!(
+        rig.core.cfg.endpoint.candidates,
+        vec![v4_new, v4_1, v6_1, v6_2]
+    );
+
+    // 3 public IPv4s + 1 IPv6 at tail + rotated public IPv4 -> V4_new at index 0 and IPv6 preserved.
+    rig.core.update_base_endpoint(GsEndpoint {
+        player_hosted: false,
+        candidates: vec![v4_1, v4_2, v4_3, v6_1],
+        node_cert_sha256: CERT,
+    });
+    assert_eq!(
+        rig.core.cfg.endpoint.candidates,
+        vec![v4_new, v4_1, v4_2, v6_1]
+    );
+}
+
+#[test]
+fn punch_hint_accepts_ipv6_and_rejects_v4_mapped_invalid_peers() {
+    let mut rig = Rig::new();
+    let conn = rig.link_up();
+    rig.open(GAME, 1);
+    let _ticket = rig.offer(conn, GAME, 1, 1, false);
+    let nonce_hash = [0xCD; 32];
+    let hub_now = WALL0 + rig.now();
+
+    let v6_ip: Ipv6Addr = "2001:4860:4860::8888".parse().unwrap();
+    let dirty_v6 = SocketAddr::V6(SocketAddrV6::new(v6_ip, 51234, 9, 4));
+    let clean_v6 = SocketAddr::new(IpAddr::V6(v6_ip), 51234);
+    let fx = rig.recv(
+        conn,
+        ControlFrame::PunchHint(PunchHint {
+            lease_id: 1,
+            lease_epoch: 1,
+            game_uid: GAME,
+            ticket_nonce_hash: nonce_hash,
+            punch_peer: dirty_v6,
+            punch_start_hub_ms: hub_now + 300,
+        }),
+    );
+    assert_eq!(
+        fx.punches(),
+        vec![(clean_v6, nonce_hash, Duration::from_millis(300))]
+    );
+    assert_eq!(fx.closes(), 0);
+
+    // Valid IPv4-mapped IPv6 unicast folds to canonical IPv4 in Effect::Punch.
+    let mapped_valid: SocketAddr = "[::ffff:203.0.113.99]:51234".parse().unwrap();
+    let canonical_v4: SocketAddr = "203.0.113.99:51234".parse().unwrap();
+    let fx = rig.recv(
+        conn,
+        ControlFrame::PunchHint(PunchHint {
+            lease_id: 1,
+            lease_epoch: 1,
+            game_uid: GAME,
+            ticket_nonce_hash: nonce_hash,
+            punch_peer: mapped_valid,
+            punch_start_hub_ms: hub_now,
+        }),
+    );
+    assert_eq!(
+        fx.punches(),
+        vec![(canonical_v4, nonce_hash, Duration::ZERO)]
+    );
+
+    for bad_peer in [
+        SocketAddr::new(std::net::Ipv4Addr::UNSPECIFIED.to_ipv6_mapped().into(), 4000),
+        SocketAddr::new(std::net::Ipv4Addr::new(224, 0, 0, 1).to_ipv6_mapped().into(), 4000),
+        SocketAddr::new(std::net::Ipv4Addr::BROADCAST.to_ipv6_mapped().into(), 4000),
+    ] {
+        let fx = rig.recv(
+            conn,
+            ControlFrame::PunchHint(PunchHint {
+                lease_id: 1,
+                lease_epoch: 1,
+                game_uid: GAME,
+                ticket_nonce_hash: nonce_hash,
+                punch_peer: bad_peer,
+                punch_start_hub_ms: hub_now,
+            }),
+        );
+        assert!(
+            fx.punches().is_empty(),
+            "v4-mapped invalid peer {bad_peer} must not punch"
+        );
+        assert_eq!(fx.closes(), 0);
+    }
+    assert_eq!(rig.core.state(), LinkState::Linked);
+}
+
+#[test]
+fn dual_family_welcome_v6_and_alt_v4_publishes_both_and_heartbeats_immediately() {
+    let v6_obs: SocketAddr = "[2406:da14:100::10]:4000".parse().unwrap();
+    let v4_obs: SocketAddr = "203.0.113.50:41234".parse().unwrap();
+    let v6_base: SocketAddr = "[2001:4860:4860::1]:4000".parse().unwrap();
+    let v4_base: SocketAddr = "198.51.100.20:4000".parse().unwrap();
+    let v6_extra: SocketAddr = "[2001:4860:4860::2]:4000".parse().unwrap();
+
+    let mut rig = Rig::new();
+    rig.core.update_base_endpoint(GsEndpoint {
+        player_hosted: false,
+        candidates: vec!["127.0.0.1:4000".parse().unwrap(), v6_base, v4_base, v6_extra],
+        node_cert_sha256: CERT,
+    });
+    let (conn, hello) = rig.dial();
+    let mut welcome = rig.welcome_frame(&hello, 1, vec![]);
+    if let ControlFrame::Welcome(w) = &mut welcome {
+        w.observed_addr = Some(v6_obs);
+    }
+    let fx = rig.recv(conn, welcome);
+    assert_eq!(fx.heartbeats().len(), 1);
+    assert_eq!(
+        fx.heartbeats()[0].endpoint.candidates,
+        vec![v6_obs, v6_base, v4_base, v6_extra]
+    );
+    assert_eq!(rig.core.state(), LinkState::Linked);
+
+    assert!(rig.core.on_alt_observed_addr(v4_obs));
+    assert_eq!(
+        rig.core.cfg.endpoint.candidates,
+        vec![v6_obs, v4_obs, v6_base, v4_base]
+    );
+    let alt_fx = rig.fx();
+    assert_eq!(alt_fx.heartbeats().len(), 1);
+    assert_eq!(
+        alt_fx.heartbeats()[0].endpoint.candidates,
+        vec![v6_obs, v4_obs, v6_base, v4_base]
+    );
+
+    assert!(!rig.core.on_alt_observed_addr(v4_obs));
+    assert!(rig.fx().heartbeats().is_empty());
+
+    // Reverse primary family: Welcome(V4) + alt(V6) puts V4 at index 0 and V6 at index 1.
+    let mut rig_v4 = Rig::new();
+    let (conn_v4, hello_v4) = rig_v4.dial();
+    let mut welcome_v4 = rig_v4.welcome_frame(&hello_v4, 1, vec![]);
+    if let ControlFrame::Welcome(w) = &mut welcome_v4 {
+        w.observed_addr = Some(v4_obs);
+    }
+    rig_v4.recv(conn_v4, welcome_v4);
+    assert!(rig_v4.core.on_alt_observed_addr(v6_obs));
+    assert_eq!(rig_v4.core.cfg.endpoint.candidates, vec![v4_obs, v6_obs]);
+    let rev_fx = rig_v4.fx();
+    assert_eq!(rev_fx.heartbeats().len(), 1);
+    assert_eq!(rev_fx.heartbeats()[0].endpoint.candidates, vec![v4_obs, v6_obs]);
+
+    // Before Welcome, on_alt_observed_addr updates the slot without emitting a heartbeat.
+    let mut rig_pre = Rig::new();
+    let (_conn_pre, _hello_pre) = rig_pre.dial();
+    assert_eq!(rig_pre.core.state(), LinkState::AwaitWelcome);
+    assert!(rig_pre.core.on_alt_observed_addr(v4_obs));
+    assert_eq!(rig_pre.core.cfg.endpoint.candidates, vec![v4_obs]);
+    assert!(rig_pre.fx().heartbeats().is_empty());
+}
+
+#[test]
+fn dual_family_rotation_preserves_other_family_and_evicts_rotated_addr_per_family() {
+    let v6_old: SocketAddr = "[2406:da14:100::1]:4000".parse().unwrap();
+    let v6_new: SocketAddr = "[2406:da14:200::2]:4000".parse().unwrap();
+    let v4_old: SocketAddr = "203.0.113.10:4000".parse().unwrap();
+    let v4_new: SocketAddr = "203.0.113.20:41234".parse().unwrap();
+
+    let mut rig = Rig::new();
+    rig.core.update_base_endpoint(GsEndpoint {
+        player_hosted: false,
+        candidates: vec![v6_old, v4_old],
+        node_cert_sha256: CERT,
+    });
+    let (conn, hello) = rig.dial();
+    let mut welcome = rig.welcome_frame(&hello, 1, vec![]);
+    if let ControlFrame::Welcome(w) = &mut welcome {
+        w.observed_addr = Some(v6_old);
+    }
+    let fx = rig.recv(conn, welcome);
+    let hb1 = fx.heartbeats()[0];
+    assert_eq!(hb1.endpoint.candidates, vec![v6_old, v4_old]);
+
+    // Populate alt observed_v4 with v4_old (same as base, so endpoint does not change yet).
+    assert!(!rig.core.on_alt_observed_addr(v4_old));
+    assert!(rig.fx().heartbeats().is_empty());
+
+    // Rotating V6_old -> V6_new preserves observed_v4 and evicts V6_old even from base_endpoint.
+    let mut ack = rig.ack_frame(hb1, |_| HeartbeatVerdictKind::Renewed);
+    if let ControlFrame::HeartbeatAck(a) = &mut ack {
+        a.observed_addr = Some(v6_new);
+    }
+    rig.recv(conn, ack);
+    assert_eq!(rig.core.cfg.endpoint.candidates, vec![v6_new, v4_old]);
+    assert!(!rig.core.cfg.endpoint.candidates.contains(&v6_old));
+
+    // Rotating V4_old -> V4_new preserves observed_v6, evicts V4_old, and heartbeats immediately.
+    assert!(rig.core.on_alt_observed_addr(v4_new));
+    assert_eq!(rig.core.cfg.endpoint.candidates, vec![v6_new, v4_new]);
+    assert!(!rig.core.cfg.endpoint.candidates.contains(&v4_old));
+    let hb_fx = rig.fx();
+    assert_eq!(hb_fx.heartbeats().len(), 1);
+    assert_eq!(hb_fx.heartbeats()[0].endpoint.candidates, vec![v6_new, v4_new]);
+
+    // Rotating IPv4 past the 16-entry per-family retired FIFO cap evicts V4_old from IPv4 history without evicting V6_old.
+    for octet in 30..50u8 {
+        let next_v4 = SocketAddr::from(([203, 0, 113, octet], 4000));
+        assert!(rig.core.on_alt_observed_addr(next_v4));
+        rig.fx();
+    }
+    assert_eq!(
+        rig.core.cfg.endpoint.candidates,
+        vec![v6_new, "203.0.113.49:4000".parse().unwrap(), v4_old]
+    );
+    assert!(!rig.core.cfg.endpoint.candidates.contains(&v6_old));
+}
+
+#[test]
+fn alt_observed_addr_rejects_private_loopback_and_unroutable() {
+    let v6_obs: SocketAddr = "[2406:da14:100::55]:4000".parse().unwrap();
+    let mut rig = Rig::new();
+    let (conn, hello) = rig.dial();
+    let mut welcome = rig.welcome_frame(&hello, 1, vec![]);
+    if let ControlFrame::Welcome(w) = &mut welcome {
+        w.observed_addr = Some(v6_obs);
+    }
+    rig.recv(conn, welcome);
+    assert_eq!(rig.core.cfg.endpoint.candidates, vec![v6_obs]);
+
+    for addr in [
+        "127.0.0.1:4000".parse().unwrap(),
+        "[::1]:4000".parse().unwrap(),
+        SocketAddr::from(([10, 0, 0, 5], 4000)),
+        SocketAddr::from(([172, 16, 0, 5], 4000)),
+        SocketAddr::from(([192, 168, 1, 5], 4000)),
+        SocketAddr::from(([100, 64, 0, 5], 4000)),
+        "[fe80::1]:4000".parse().unwrap(),
+        "[fc00::1]:4000".parse().unwrap(),
+        "203.0.113.10:0".parse().unwrap(),
+        SocketAddr::new(std::net::Ipv4Addr::new(192, 168, 1, 5).to_ipv6_mapped().into(), 4000),
+    ] {
+        assert!(!is_public_reflexive_addr(addr), "{addr} must be rejected");
+        assert!(!rig.core.apply_alt_observed_addr(Some(addr)), "{addr}");
+        assert!(!rig.core.on_alt_observed_addr(addr), "{addr}");
+        assert!(rig.fx().heartbeats().is_empty(), "{addr}");
+    }
+    assert_eq!(rig.core.cfg.endpoint.candidates, vec![v6_obs]);
+
+    // IPv4-mapped public IPv6 canonicalizes to IPv4 and updates observed_v4.
+    let mapped: SocketAddr = "[::ffff:203.0.113.55]:41234".parse().unwrap();
+    let canonical_v4: SocketAddr = "203.0.113.55:41234".parse().unwrap();
+    assert!(rig.core.on_alt_observed_addr(mapped));
+    assert_eq!(rig.core.cfg.endpoint.candidates, vec![v6_obs, canonical_v4]);
+    assert_eq!(rig.fx().heartbeats().len(), 1);
+
+    // Same-family alt echo must never overwrite or retire the mTLS-authenticated primary slot.
+    let spoofed_v6: SocketAddr = "[2406:da14:100::99]:49999".parse().unwrap();
+    assert!(!rig.core.apply_alt_observed_addr(Some(spoofed_v6)));
+    assert!(!rig.core.on_alt_observed_addr(spoofed_v6));
+    assert!(rig.fx().heartbeats().is_empty());
+    assert_eq!(rig.core.cfg.endpoint.candidates, vec![v6_obs, canonical_v4]);
+    assert!(!rig.core.is_retired_observed(v6_obs));
 }
