@@ -245,3 +245,12 @@ fn native_extra_page_item_round_trips_through_save_and_reload() {
     assert_eq!(inventory(&with_extra.data.tables, std::slice::from_ref(&restored)).unwrap(), captured);
     assert!(loaded.restore_player(&mut plain, 0, 0, 1).is_err(), "vanilla restore rejects unconfigured page 6");
 }
+
+#[test]
+fn an_item_picked_from_the_ground_saves_while_on_the_cursor() {
+    let loot = loot();
+    let mut held = make_item(&loot.data.tables, 81, b"rin ", mode::CURSOR, PAGE_NONE, 0);
+    held.pos = (4890, 4246);
+    let saved = native::snapshot(&loot.data.tables, &held).unwrap();
+    record(&saved, &Tables).unwrap();
+}

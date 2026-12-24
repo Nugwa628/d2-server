@@ -151,7 +151,8 @@ fn project(tables: &ItemTables, item: &Item) -> Result<Model, String> {
         flags |= flag::COMPACT;
     }
     let compact = flags & flag::COMPACT != 0;
-    let (x, y) = (item.pos.0 as u32, item.pos.1 as u32);
+    // A picked-up item keeps its ground position until the owner is told, and no save field can hold it.
+    let (x, y) = if item.mode == mode::CURSOR { (0, 0) } else { (item.pos.0 as u32, item.pos.1 as u32) };
     let ground = matches!(item.mode, mode::GROUND | mode::DROPPED);
     let ear = (flags & flag::BODYPART != 0).then(|| Ear {
         class: item.file_index as u32,
