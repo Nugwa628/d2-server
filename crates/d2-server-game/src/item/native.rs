@@ -236,9 +236,9 @@ fn extended(tables: &ItemTables, item: &Item, gold: Option<(u32, u32)>) -> Resul
         gfx: (gfx || item.variant != 0).then_some(u32::from(item.variant)),
         auto_affix: (item.auto_magic != 0).then(|| affix_id(item.auto_magic, tables.affix.automagic_start)),
         runeword,
-        defense: armor.then(|| i64::from(item.stat(stat::ARMORCLASS))),
-        max_dur: durable.then_some(i64::from(max)),
-        cur_dur: (durable && max != 0).then(|| i64::from(item.stat(stat::DURABILITY))),
+        defense: armor.then(|| fitted(tables, stat::ARMORCLASS, item.stat(stat::ARMORCLASS))),
+        max_dur: durable.then_some(fitted(tables, stat::MAXDURABILITY, max)),
+        cur_dur: (durable && max != 0).then(|| fitted(tables, stat::DURABILITY, item.stat(stat::DURABILITY))),
         gold,
         quantity: (row.stackable() || quantity != 0).then_some(quantity as u32),
         sockets,
@@ -291,6 +291,11 @@ fn unshift(tables: &ItemTables, id: u32, value: i32) -> Result<i64, String> {
     Ok(i64::from(value >> shift))
 }
 
+/// A stat value as its field stores it.
+fn fitted(tables: &ItemTables, id: u32, value: i32) -> i64 {
+    i64::from(tables.stat_save.get(id as usize).map_or(value, |save| save.fit(value)))
+}
+
 fn stats(tables: &ItemTables, item: &Item, index: Option<usize>) -> Result<Vec<Stat>, String> {
     let mut out = Vec::new();
     let Some(index) = index else { return Ok(out) };
@@ -306,13 +311,14 @@ fn stats(tables: &ItemTables, item: &Item, index: Option<usize>) -> Result<Vec<S
             continue;
         }
         let mut value = unshift(tables, id, value)?;
+        value = i64::from(row.fit(value as i32));
         if row.save_bits == 32 {
             value = i64::from((value as i32).wrapping_add(row.save_add) as u32) - i64::from(row.save_add);
         }
         out.push(Stat { id, param, value });
         for &partner in grouped(id) {
             partners.push(partner);
-            out.push(Stat { id: partner, param: 0, value: i64::from(list.get(partner, 0)) });
+            out.push(Stat { id: partner, param: 0, value: fitted(tables, partner, list.get(partner, 0)) });
         }
     }
     Ok(out)

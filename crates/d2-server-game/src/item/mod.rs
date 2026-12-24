@@ -53,6 +53,7 @@ pub(crate) mod socket;
 #[cfg(test)]
 mod pickup_tests;
 pub(crate) mod save;
+pub(crate) mod save_limit;
 pub(crate) mod serialize;
 pub(crate) mod skill_select;
 pub(crate) mod skill_use;

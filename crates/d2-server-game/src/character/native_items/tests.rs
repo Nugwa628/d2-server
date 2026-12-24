@@ -11,6 +11,7 @@ use d2_save::layout::{char_stats::CharStat, d2r_head as head, d2r_item_lists::De
 use d2_tables::{BaseColumns, StatColumns};
 
 mod live_stats;
+mod save_range;
 pub(in crate::character) mod mosaic;
 mod transfers;
 

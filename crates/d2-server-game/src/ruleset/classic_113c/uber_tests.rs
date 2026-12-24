@@ -15,11 +15,11 @@ const KILL_CHECK: i32 = 538;
 const WINDOW_FLAG: i32 = 313;
 const TROPHY_FLAG: i32 = 522;
 
-fn profile() -> RuntimeProfile {
+pub(crate) fn profile() -> RuntimeProfile {
     RuntimeProfile::new(DataProfile::D2r34Extended, GameRules::Classic113cExtended)
 }
 
-fn open_package() -> Option<DataSource> {
+pub(crate) fn open_package() -> Option<DataSource> {
     let (package, game) = (std::env::var_os("D2_SERVER_EXTENDED_MOD_DIR")?, std::env::var_os("D2_SERVER_TEST_DATA_D2R")?);
     let root = DataRoot::native_d2r(PathBuf::from(game)).with_data_profile(DataProfile::D2r34Extended).expect("extended profile");
     Some(root.with_mod_dir(Some(PathBuf::from(package))).open(true).expect("open the package"))

@@ -156,8 +156,18 @@ pub(crate) fn apply_percent(value: i32, percent: i32, hundred: i32) -> i32 {
     (i64::from(value) * i64::from(percent) / i64::from(hundred)) as i32
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Pins every property roll to its lowest (`false`) or highest (`true`) value.
+    pub(crate) static PINNED_ROLL: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 /// Roll inclusively on the item seed. Fixed values consume no draw.
 fn roll_value(item: &mut Item, min: i32, max: i32) -> i32 {
+    #[cfg(test)]
+    if let Some(high) = PINNED_ROLL.get() {
+        return if high { min.max(max) } else { min.min(max) };
+    }
     if min == max {
         return min;
     }
@@ -768,6 +778,7 @@ pub(crate) fn apply_gem_stats(t: &ItemTables, filler: &mut Item, gem_type: u8) -
         }
         apply_property(t, filler, kind, prop, 0, 0x40);
     }
+    super::save_limit::limit_item(t, filler);
     true
 }
 

@@ -18,7 +18,7 @@ mod apple_use;
 mod item_guards;
 pub(crate) mod skill_gates;
 #[cfg(test)]
-mod uber_tests;
+pub(crate) mod uber_tests;
 pub(crate) mod slot_contract;
 pub(crate) mod pet_spread;
 pub(crate) mod owner_leash;

@@ -11,6 +11,7 @@ use super::drop::quality;
 use super::generate::{Item, flag, mode, stat};
 use super::pickup::UNIT_ITEM;
 use super::runeword;
+use super::save_limit::param_fits;
 use super::tables::{ItemTables, item_type};
 
 /// Stat IDs the widest profile can address.
@@ -50,7 +51,7 @@ impl BitWriter {
 
 fn stat_field(w: &mut BitWriter, tables: &ItemTables, id: u32, value: i32) -> Option<()> {
     let save = tables.stat_save.get(id as usize)?;
-    w.clamped(u32::from(save.save_bits), (value.wrapping_add(save.save_add)) as u32);
+    w.clamped(u32::from(save.save_bits), save.fit(value).wrapping_add(save.save_add) as u32);
     Some(())
 }
 
@@ -377,12 +378,7 @@ fn stat_list(w: &mut BitWriter, tables: &ItemTables, list: &ModList) -> Option<(
         // A state may carry a layer that the item form cannot represent.
         // Refuse the native record before a layer can be dropped, capped
         // or mistaken for a grouped value already written by its leader.
-        if tables.uses_d2r_schema()
-            && param != 0
-            && (!partners.is_empty()
-                || !(1..=32).contains(&save.save_param_bits)
-                || u64::from(param) >> save.save_param_bits != 0)
-        {
+        if tables.uses_d2r_schema() && !param_fits(save, id, param) {
             return None;
         }
         let v = value >> (save.val_shift & 31);
@@ -397,15 +393,15 @@ fn stat_list(w: &mut BitWriter, tables: &ItemTables, list: &ModList) -> Option<(
             if save.save_param_bits > 0 {
                 w.clamped(save.save_param_bits as u32, param);
             }
-            w.clamped(u32::from(save.save_bits), v.wrapping_add(save.save_add) as u32);
+            w.clamped(u32::from(save.save_bits), save.fit(v).wrapping_add(save.save_add) as u32);
             continue;
         }
-        w.clamped(u32::from(save.save_bits), v.wrapping_add(save.save_add) as u32);
+        w.clamped(u32::from(save.save_bits), save.fit(v).wrapping_add(save.save_add) as u32);
         for &partner in partners {
             let partner_save = tables.stat_save.get(partner as usize)?;
             let value = raw(partner);
             seen[partner as usize] = value;
-            w.clamped(u32::from(partner_save.save_bits), value.wrapping_add(partner_save.save_add) as u32);
+            w.clamped(u32::from(partner_save.save_bits), partner_save.fit(value).wrapping_add(partner_save.save_add) as u32);
         }
     }
     Some(())

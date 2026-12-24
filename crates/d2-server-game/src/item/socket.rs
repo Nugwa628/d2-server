@@ -5,6 +5,7 @@ use super::generate::{Item, PAGE_NONE, flag, mode, stat};
 use super::ground::Loot;
 use super::pickup::{InteractTarget, Inventory, Status, Update};
 use super::runeword::{self, STATE_RUNEWORD};
+use super::save_limit::limit_item;
 use super::serialize::action;
 use super::stack::update_item_stats;
 use super::tables::ItemTables;
@@ -114,6 +115,7 @@ fn roll_runeword_with(tables: &ItemTables, container: &mut Item, mut observe: im
         }
     }
     container.socketed.push(last_filler);
+    limit_item(tables, container);
     true
 }
 

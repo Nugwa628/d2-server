@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 
 use super::affix::{self, ForcedAffixes, ModList};
 use super::drop::quality;
+use super::save_limit::limit_item;
 use super::tables::{ItemTables, item_type};
 use crate::seed::Seed;
 
@@ -258,6 +259,7 @@ pub(crate) fn create_item_instance_with_forced(tables: &ItemTables, units: &mut 
         // Discard body parts from non-player sources.
         return None;
     }
+    limit_item(tables, &mut item);
     Some(item)
 }
 

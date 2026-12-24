@@ -9,6 +9,7 @@ use super::generate::{self, GenContext, Item, PAGE_NONE, flag, mode, stat};
 use super::ground::Loot;
 use super::pickup::{UNIT_PLAYER, UPDATE_PUT_IN_CONTAINER, find_grid_position, page_cells};
 use super::runeword::STATE_RUNEWORD;
+use super::save_limit::limit_item;
 use super::serialize;
 use super::stack::update_item_stats;
 use super::tables::{ItemTables, Property, i16_at, i32_at, u16_at};
@@ -1051,7 +1052,8 @@ impl Loot {
         self.inventory(client).set_owner_sound(SOUND_TRANSMUTE);
         steps.push(CubeStep::Sound { event: SOUND_TRANSMUTE });
         for (n, item) in outputs.into_iter().enumerate() {
-            let Some(item) = item else { continue };
+            let Some(mut item) = item else { continue };
+            limit_item(tables, &mut item);
             let unit = ordinals[n];
             let guid = item.guid;
             let code = item.code;
