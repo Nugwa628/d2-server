@@ -335,6 +335,18 @@ impl<'scope, 'env> LivePool<'scope, 'env> {
     }
 }
 
+/// A new game's world on the tables all games of the host share.
+fn build_shared_world(
+    data_root: &crate::data_source::DataRoot,
+    profile: RuntimeProfile,
+    settings: LiveGameSettings,
+    seed: u32,
+) -> io::Result<LiveWorld> {
+    let LiveGameSettings { expansion, difficulty, ladder, .. } = settings;
+    let data = LiveData::shared(data_root, profile, expansion, difficulty)?;
+    LiveWorld::create_game_with_profile(Some(data), data_root, profile, expansion, difficulty, ladder, seed)
+}
+
 fn route_logon(routes: &LogonRoutes, logon: RealmLogon) -> Result<(), RealmLogon> {
     let Ok(routes) = routes.lock() else {
         return Err(logon);
@@ -624,15 +636,7 @@ impl<'scope, 'env> LivePool<'scope, 'env> {
                             world.set_ladder(settings.ladder);
                             world
                         }),
-                    None => LiveWorld::create_game_with_profile(
-                        None,
-                        &data_root,
-                        runtime_profile,
-                        settings.expansion,
-                        settings.difficulty,
-                        settings.ladder,
-                        forced_seed,
-                    ),
+                    None => build_shared_world(&data_root, runtime_profile, settings, forced_seed),
                 };
                 // Neither realm mode may trigger a walk from a local sale alone.
                 let world = world.map(|mut world| {
@@ -664,16 +668,13 @@ impl<'scope, 'env> LivePool<'scope, 'env> {
         thread::Builder::new()
             .name("d2r-realm-world".into())
             .spawn_scoped(self.scope, move || {
-                let world = LiveWorld::create_game_with_profile(
-                    None,
-                    &data_root,
-                    runtime_profile,
-                    PRELOADED_EXPANSION,
-                    PRELOADED_DIFFICULTY,
-                    false,
-                    forced_seed,
-                );
-                let _ = built.send(world);
+                let settings = LiveGameSettings {
+                    expansion: PRELOADED_EXPANSION,
+                    difficulty: PRELOADED_DIFFICULTY,
+                    ladder: false,
+                    edition: PRELOADED_EDITION,
+                };
+                let _ = built.send(build_shared_world(&data_root, runtime_profile, settings, forced_seed));
             })?;
         self.spare = Some(building);
         Ok(())

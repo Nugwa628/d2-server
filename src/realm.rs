@@ -38,7 +38,7 @@ use d2_transport::{PeerListener, TransportPolicy};
 
 use crate::{
     admission::{Admission, RealmSaveImage, Tables},
-    character::{PreparedCharacterTables, live_world::LiveWorld, native_load::NativeTables},
+    character::{PreparedCharacterTables, live_world::{LiveData, LiveWorld}, native_load::NativeTables},
 };
 
 #[cfg(test)]

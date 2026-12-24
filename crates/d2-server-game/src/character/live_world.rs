@@ -13,7 +13,7 @@ use std::{
     cell::RefCell,
     collections::{BTreeMap, BTreeSet, VecDeque},
     io,
-    sync::Arc,
+    sync::{Arc, Mutex, PoisonError},
 };
 
 use d2_items::item_codec::Item as SavedItem;
@@ -2123,6 +2123,26 @@ impl LiveData {
         live_world_act::read_world_tables(data_root, expansion, difficulty)
     }
 
+    /// The tables every game of a host with these settings shares, loaded by the first caller while the others wait.
+    pub fn shared(data_root: &DataRoot, profile: RuntimeProfile, expansion: bool, difficulty: u8) -> io::Result<Self> {
+        static LOADED: Mutex<Vec<LiveData>> = Mutex::new(Vec::new());
+        let mut loaded = LOADED.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(data) = loaded.iter().find(|data| data.fits(data_root, expansion) && data.loot.tables.runtime_profile() == profile) {
+            return Ok(data.clone());
+        }
+        let mut data = Self::load(data_root, expansion, difficulty)?;
+        if data.loot.tables.runtime_profile() != profile {
+            data.loot = Arc::new(Arc::unwrap_or_clone(data.loot).with_runtime_profile(profile));
+        }
+        loaded.push(data.clone());
+        Ok(data)
+    }
+
+    /// D2R sources open the full bank regardless of expansion mode, so one bank serves all games of its root.
+    fn fits(&self, data_root: &DataRoot, expansion: bool) -> bool {
+        &self.data_root == data_root && (data_root.kind != crate::data_source::DataKind::Legacy || self.expansion == expansion)
+    }
+
     pub fn load(data_root: &DataRoot, expansion: bool, _difficulty: u8) -> io::Result<Self> {
         let mut archives = data_root.open(expansion).map_err(io::Error::other)?;
         let calendar = live_world_terror::load(data_root, &mut archives)?;
@@ -2314,16 +2334,8 @@ impl LiveWorld {
         forced_seed: u32,
     ) -> io::Result<Self> {
         // The act and its shared player, loot and NPC tables must come from the same source.
-        // LiveData does not depend on difficulty, and D2R sources always open the full bank
-        // regardless of expansion mode, so one preloaded bank serves all matching games.
         let data = match data {
-            Some(data)
-                if &data.data_root == data_root
-                    && (data.data_root.kind != crate::data_source::DataKind::Legacy
-                        || data.expansion == expansion) =>
-            {
-                data
-            }
+            Some(data) if data.fits(data_root, expansion) => data,
             _ => LiveData::load(data_root, expansion, difficulty)?,
         };
         let LiveData { data_root: loaded_root, calendar, tohit_factors, loot, hirelings, anim, arena, npc_tables, superuniques, .. } = data;
