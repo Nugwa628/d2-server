@@ -615,7 +615,7 @@ fn no_equip_notice(owner: u32, item: &Item) -> Vec<u8> {
 
 /// During admission the player has no area unit yet. Rebuild the attributes
 /// after each transition so the next slot sees the remaining bonuses.
-pub(super) fn recheck_saved_equipment(loot: &mut super::ground::Loot, client: usize, base: &Wearer) {
+pub(crate) fn recheck_saved_equipment(loot: &mut super::ground::Loot, client: usize, base: &Wearer) {
     let Some(inv) = loot.inventories.iter_mut().find(|inv| inv.client == client) else { return };
     if !inv.items.iter().any(|item| item.mode == mode::EQUIPMENT) {
         return;
