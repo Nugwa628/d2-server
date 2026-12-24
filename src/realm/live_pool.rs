@@ -13,6 +13,7 @@ use std::{
     thread::{Scope, ScopedJoinHandle},
 };
 
+use crate::memory::{TrimClock, trim_in_background};
 use crate::multi_peer::RealmLogon;
 #[cfg(feature = "quic")]
 use super::link_mode::SignalEffect;
@@ -372,6 +373,7 @@ impl<'scope, 'env> LivePool<'scope, 'env> {
     ) -> io::Result<()> {
         let should_stop = || router_finished() || stop_at.due(Instant::now());
         let mut next_heartbeat = Instant::now() + HEARTBEAT_INTERVAL;
+        let mut trims = TrimClock::start(Instant::now());
         loop {
             if should_stop() || self.maintain(control)? {
                 return Ok(());
@@ -404,6 +406,9 @@ impl<'scope, 'env> LivePool<'scope, 'env> {
                     break;
                 };
                 self.handle(control, &packet, tables)?;
+            }
+            if trims.is_due(self.games.iter().flatten().count(), Instant::now()) {
+                trim_in_background();
             }
             thread::sleep(CONTROL_POLL);
         }
