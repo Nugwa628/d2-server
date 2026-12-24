@@ -300,7 +300,8 @@ impl NativeAdmission {
             .flatten()
             .map(|(skill, costs)| (i32::from(skill), costs))
             .collect();
-        let inventory = native_items::load(&save, tables.save_tables()).map_err(|_| code::BAD_INVENTORY)?;
+        let mut inventory = native_items::load(&save, tables.save_tables()).map_err(|_| code::BAD_INVENTORY)?;
+        inventory.save_tables = Some(Arc::clone(&tables.save));
         let save = Arc::new(save);
         Ok(Self {
             save,

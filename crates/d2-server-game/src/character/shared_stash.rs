@@ -592,12 +592,21 @@ pub trait AccountStash {
     fn edited(&mut self) -> io::Result<()>;
 }
 
+/// The footprint of a local item without a record.
+struct Blocked {
+    tab: Tab,
+    at: (u8, u8),
+    size: (u8, u8),
+}
+
 struct Draft {
     backpack: Vec<Record>,
     personal: Vec<Record>,
     backpack_bounds: (u8, u8),
     personal_bounds: (u8, u8),
     stash: Stash,
+    /// Cells of local items that no save can hold: they stay where they are.
+    blocked: Vec<Blocked>,
     // Preserve the source of each local move even when identical items trade cells in a sort.
     local_moves: Vec<(Slot, Slot)>,
 }
@@ -627,6 +636,14 @@ impl Draft {
             Tab::Materials => !self.stash.materials.withdraw_only(),
             _ => true,
         }
+    }
+
+    fn block(&self, tab: Tab, mut grid: Grid) -> io::Result<Grid> {
+        let bounds = self.tab_bounds(tab);
+        if self.blocked.iter().filter(|item| item.tab == tab).all(|item| grid.reserve(item.at, item.size, bounds)) {
+            return Ok(grid);
+        }
+        Err(invalid("overlapping local items"))
     }
 
     fn transfer(
@@ -700,7 +717,9 @@ impl Draft {
                 dest.push(r);
             }
         } else {
-            let mut grid = Grid::load(tables, dest, to.tab, dest_bounds)?;
+            let grid = Grid::load(tables, dest, to.tab, dest_bounds)?;
+            let mut grid = self.block(to.tab, grid)?;
+            let Some(dest) = self.items(to.tab) else { return Ok(false) };
             let size = shape(tables, &r)?;
             if !grid.reserve((to.x, to.y), size, dest_bounds) {
                 return Ok(false);
@@ -748,6 +767,7 @@ impl Draft {
                     return Ok(false);
                 }
                 let tab_bounds = self.tab_bounds(tab);
+                let mut grid = self.block(tab, Grid::default())?;
                 let Some(items) = self.items(tab) else { return Ok(false) };
                 let mut order = Vec::new();
                 for r in items.drain(..) {
@@ -756,7 +776,6 @@ impl Draft {
                     order.push((std::cmp::Reverse(area), class(tables, &r)?, size, r));
                 }
                 order.sort_by_key(|entry| (entry.0, entry.1));
-                let mut grid = Grid::default();
                 let mut moves = Vec::new();
                 for (_, _, size, mut r) in order {
                     if tab != Tab::Materials {
@@ -825,15 +844,19 @@ fn balances(gold: i32, bank: i32, amount: i32, level: i32) -> Option<(i32, i32)>
     .then_some((carried, stored))
 }
 
-fn local_items(inv: &Inventory, tables: &ItemTables, save: &TxtSaveTables) -> io::Result<Vec<(u32, Record)>> {
-    inv.items
-        .iter()
-        .filter(|item| item.mode == mode::CONTAINER && matches!(item.page, 0 | 4))
-        .map(|item| {
-            let saved = native::snapshot(tables, item).map_err(invalid)?;
-            Ok((item.guid, record(&saved, save)?))
-        })
-        .collect()
+fn local_items(inv: &Inventory, tables: &ItemTables, save: &TxtSaveTables) -> io::Result<(Vec<(u32, Record)>, Vec<Blocked>)> {
+    let (mut items, mut blocked) = (Vec::new(), Vec::new());
+    for item in inv.items.iter().filter(|item| item.mode == mode::CONTAINER && matches!(item.page, 0 | 4)) {
+        match native::snapshot(tables, item).map_err(invalid).and_then(|saved| record(&saved, save)) {
+            Ok(record) => items.push((item.guid, record)),
+            Err(_) => blocked.push(Blocked {
+                tab: if item.page == 0 { Tab::Backpack } else { Tab::Personal },
+                at: (u8::try_from(item.pos.0).map_err(invalid)?, u8::try_from(item.pos.1).map_err(invalid)?),
+                size: footprint(tables, item.class_id).map_err(|_| invalid("invalid stash footprint"))?,
+            }),
+        }
+    }
+    Ok((items, blocked))
 }
 
 impl LiveWorld {
@@ -860,8 +883,12 @@ impl LiveWorld {
         let loot = self.area.st.loot.as_ref().expect("checked stash inventory");
         let (backpack_bounds, personal_bounds) =
             local_grid_bounds(&loot.data.tables, inv, self.game.clients[index].class);
+        let (items, blocked) = local_items(inv, &loot.data.tables, save)?;
+        if !blocked.is_empty() {
+            return Err(invalid("a loaded item cannot be saved again"));
+        }
         let (backpack, personal): (Vec<_>, Vec<_>) =
-            local_items(inv, &loot.data.tables, save)?.into_iter().map(|(_, r)| r).partition(|r| r.item.stored.as_ref().is_some_and(|p| p.page == 1));
+            items.into_iter().map(|(_, r)| r).partition(|r| r.item.stored.as_ref().is_some_and(|p| p.page == 1));
         Grid::load(&loot.data.tables, &backpack, Tab::Backpack, backpack_bounds)?;
         Grid::load(&loot.data.tables, &personal, Tab::Personal, personal_bounds)?;
         validate(&loot.data.tables, save, stash)
@@ -981,7 +1008,8 @@ impl LiveWorld {
 
         let (backpack_bounds, personal_bounds) =
             local_grid_bounds(tables, inv, self.game.clients[index].class);
-        let old = local_items(inv, tables, save)?;
+        let (old, blocked) = local_items(inv, tables, save)?;
+        let unsaved = blocked.len();
         let (backpack, personal_items) = old.iter().map(|(_, r)| r.clone()).partition(|r| r.item.stored.as_ref().is_some_and(|p| p.page == 1));
         let mut draft = Draft {
             backpack,
@@ -989,10 +1017,11 @@ impl LiveWorld {
             backpack_bounds,
             personal_bounds,
             stash: stash.clone(),
+            blocked,
             local_moves: Vec::new(),
         };
-        Grid::load(tables, &draft.backpack, Tab::Backpack, backpack_bounds)?;
-        Grid::load(tables, &draft.personal, Tab::Personal, personal_bounds)?;
+        draft.block(Tab::Backpack, Grid::load(tables, &draft.backpack, Tab::Backpack, backpack_bounds)?)?;
+        draft.block(Tab::Personal, Grid::load(tables, &draft.personal, Tab::Personal, personal_bounds)?)?;
         if !draft.edit(tables, &self.stash_filters, action)? {
             return Ok(false);
         }
@@ -1051,7 +1080,11 @@ impl LiveWorld {
         let result = probe.inventory(index);
         result.gold_synced = inv.gold_synced;
         native::bind(tables, &mut result.items[start..], &added).map_err(invalid)?;
-        let actual = local_items(result, tables, save)?;
+        let (actual, blocked) = local_items(result, tables, save)?;
+        if blocked.len() != unsaved {
+            eprintln!("live world: client {index} stash transfer refused, no save can hold the transferred item");
+            return Ok(false);
+        }
         if actual.len() != next.len() || actual.iter().any(|(_, r)| !next.contains(&r)) {
             return Err(invalid("stash transfer changed native item data"));
         }
@@ -1163,6 +1196,7 @@ mod tests {
             backpack_bounds: (10, 4),
             personal_bounds: (10, 10),
             stash: Stash::empty(),
+            blocked: Vec::new(),
             local_moves: Vec::new(),
         };
         assert!(draft.edit(&tables, &[], Action::DepositAll).unwrap());
@@ -1204,6 +1238,7 @@ mod tests {
             backpack_bounds: (10, 4),
             personal_bounds: (10, 10),
             stash,
+            blocked: Vec::new(),
             local_moves: Vec::new(),
         };
         let tab = Tab::Shared(0);
@@ -1366,6 +1401,7 @@ mod tests {
                 backpack_bounds: (10, 4),
                 personal_bounds: (10, 10),
                 stash: Stash::empty(),
+                blocked: Vec::new(),
                 local_moves: vec![(pack, across)],
             };
             moved.reposition(&mut inv, &data).unwrap();
@@ -1583,6 +1619,7 @@ mod named_tab_tests {
             backpack_bounds: (10, 4),
             personal_bounds: (10, 10),
             stash: Stash::empty(),
+            blocked: Vec::new(),
             local_moves: Vec::new(),
         };
         let potion_in_pack = Slot { tab: Tab::Backpack, x: 0, y: 0 };

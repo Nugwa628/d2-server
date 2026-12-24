@@ -1,0 +1,245 @@
+//! One player whose character cannot be saved must not cost the others in the game theirs.
+use d2_save::{d2r::D2rSave, stash::Stash};
+
+use super::*;
+use crate::{
+    RuntimeProfile,
+    character::{live_world::LiveWorld, native_load::NativeTables, native_starter},
+    data_source::DataRoot,
+    session::{ApplicationLoad, queue_load_into},
+};
+
+const HERO: u64 = 1;
+const MATE: u64 = 2;
+
+struct Rig<'a> {
+    f: Fixture,
+    app: RealmApplication<'a>,
+    tables: Arc<NativeTables>,
+    peers: [Peer; 2],
+    frame: u32,
+}
+
+impl Rig<'_> {
+    fn world(&mut self) -> &mut LiveWorld {
+        self.app.live.as_mut().unwrap().installed().unwrap()
+    }
+
+    /// Change a quest word of `client`, which only a new save of that player can keep.
+    fn progress(&mut self, client: usize, word: u16) {
+        self.world().with_quest_fixture(|quests| {
+            let player = quests.player_by_client(client).unwrap();
+            quests.players[player].record[PROGRESS] = word;
+        });
+    }
+
+    fn step(&mut self) {
+        self.frame += 1;
+        self.app.live_frame(self.frame, BTreeMap::new()).unwrap();
+    }
+
+    fn periodic(&mut self) {
+        self.app.link_checkpoint(true).unwrap();
+    }
+
+    fn halted(&self) -> bool {
+        self.app.link.as_ref().unwrap().halted()
+    }
+
+    /// The next group the hub received, committed: each lease's character.
+    fn saved(&mut self) -> BTreeMap<u64, D2rSave> {
+        assert!(!self.halted(), "the game was given up");
+        let group = next_group_with_stash(&mut self.f, |_| Ok(true));
+        receipt_for(&mut self.f, group.group_id);
+        let tables = Arc::clone(&self.tables);
+        group
+            .seats
+            .into_iter()
+            .map(|seat| (seat.lease_id, D2rSave::parse_native(&seat.char_image, tables.save_tables()).unwrap()))
+            .collect()
+    }
+}
+
+const PROGRESS: usize = 2;
+
+fn word(save: &D2rSave) -> u16 {
+    save.head.quests.records[0].words[PROGRESS]
+}
+
+/// Two native players in one linked game, both saved once.
+fn with_two_players(run: impl FnOnce(&mut Rig<'_>)) {
+    let Some(path) = std::env::var_os("D2_SERVER_TEST_DATA_D2R") else {
+        eprintln!("skipped: no native D2R installation configured");
+        return;
+    };
+    let root = DataRoot::native_d2r(path);
+    root.share_reads();
+    let mut source = root.open(true).unwrap();
+    let native = Arc::new(NativeTables::read(&mut source).unwrap());
+    let tables = Tables::Native { rotw: Arc::clone(&native), base: Arc::clone(&native) };
+    let stash = Stash::empty_bytes();
+    let mut f = linked();
+    for (lease, name) in [(HERO, "Hero"), (MATE, "Mate")] {
+        let ticket = offer_with_options(&mut f, lease, name, GAME, 1, false, Some(stash.clone()));
+        attach_ticket(&mut f, lease, name, ticket);
+    }
+    let (bank, promotion, stop) = (Mutex::new(SeatBank::new(2)), PromotionGate::default(), StopHandle::default());
+    let window = Arc::new(InitialFrameWindow::default());
+    let (lifecycle, _events) = sync_channel(16);
+    let settings = Game { name: "isolation".into(), expansion: true, hardcore: false, difficulty: 0, ladder: false, edition: 3 };
+    let link = LinkGame::new(f.node.clone(), GAME, &tables, settings, true, Arc::default());
+    let world = LiveWorld::create_game_with_profile(None, &root, RuntimeProfile::d2r34_vanilla(), true, 0, false, 1);
+    let mut app = RealmApplication {
+        bank: &bank,
+        promotion: &promotion,
+        game_id: 1,
+        game_edition: 3,
+        catalogue: None,
+        account_caps: Arc::default(),
+        dev_menu_accounts: Arc::default(),
+        attached: [const { None }; MAX_REALM_SEATS],
+        next_unit_id: Arc::new(AtomicU32::new(1)),
+        lifecycle,
+        stop: &stop,
+        window: &window,
+        frames: AnnouncedRealmFrames::every(LINK_PERIODIC_SAVE_FRAMES),
+        live: Some(LiveRealm { zones: RealmZones::Off, initial_frame: 0, building: None, built: Some(world), world: None }),
+        soj: None,
+        link: Some(link),
+    };
+    let peers = [0, 1].map(|index| Peer { identity: SEAT_IDENTITIES[index], connection: ConnectionId(index as u64 + 1) });
+    for (index, name) in ["Hero", "Mate"].into_iter().enumerate() {
+        let bytes = native_starter::create_for_edition(&mut source, name, 4, 3, false, false, 1, 1).unwrap();
+        let (_, mut application) = Admission::from_realm_mode_save(bytes.clone(), 1, name, true, false, 0, false, 3, &tables).unwrap();
+        application.attach_stash(stash.clone(), Some(1)).unwrap();
+        app.attached[index] = Some(AttachedCharacter {
+            peer: peers[index],
+            pending_unit_id: NonZeroU32::new(index as u32 + 1),
+            unit_id: None,
+            application,
+            saves: None,
+            sale: None,
+            pending_death_save: None,
+            cleanup_result: None,
+            account: format!("Acct{}", index + 1),
+            dev_menu: false,
+            _account_slot: None,
+        });
+        let mut seat = seat_state(index as u64 + 1, &bytes);
+        seat.last_stash = Some(stash.clone());
+        seat.live = false;
+        app.link.as_mut().unwrap().seats[index] = Some(seat);
+        let ApplicationLoad::ReadyGrouped(load) = app.load(peers[index]).unwrap() else { panic!("native load") };
+        let (client, priming) = app.egress_client(peers[index]).unwrap();
+        app.live_admit(peers[index], client, &load, priming, &queue_load_into).unwrap();
+        app.stash_output(peers[index], false).unwrap();
+    }
+    let mut rig = Rig { f, app, tables: native, peers, frame: 0 };
+    let mut entered = 0;
+    for _ in 0..50 {
+        rig.frame += 1;
+        entered += rig.app.live_frame(rig.frame, BTreeMap::new()).unwrap().len();
+    }
+    assert_eq!(entered, 2, "both players enter the game");
+    rig.progress(0, 0x10);
+    rig.progress(1, 0x10);
+    rig.periodic();
+    assert!(rig.saved().values().all(|save| word(save) == 0x10));
+    run(&mut rig);
+}
+
+#[test]
+fn an_unsaveable_item_leaves_only_itself_out_of_every_save() {
+    with_two_players(|rig| {
+        let [hero, mate] = rig.peers;
+        let carried = rig.world().carried_units(hero).len();
+        let spoiled = rig.world().spoil_item(hero).unwrap();
+        for round in 0..4 {
+            rig.progress(0, 0x20 + round);
+            rig.progress(1, 0x40 + round);
+            rig.periodic();
+            let saved = rig.saved();
+            assert_eq!((word(&saved[&HERO]), word(&saved[&MATE])), (0x20 + round, 0x40 + round));
+            assert_eq!(saved[&HERO].items.player.items.len(), carried - 1);
+            assert_eq!(saved[&MATE].items.player.items.len(), carried);
+        }
+        assert!(rig.world().carried_units(hero).contains(&spoiled), "the item stays in the game");
+        assert!(rig.app.take_disconnect_requests().is_empty());
+
+        rig.progress(0, 0x60);
+        rig.progress(1, 0x61);
+        rig.app.live_remove(hero, multi_peer::LiveDeparture::Left);
+        rig.app.save_on_cleanup(hero).unwrap();
+        let saved = rig.saved();
+        assert_eq!((word(&saved[&HERO]), word(&saved[&MATE])), (0x60, 0x61));
+        assert_eq!(saved[&HERO].items.player.items.len(), carried - 1);
+        rig.app.retire(hero).unwrap();
+
+        rig.step();
+        rig.progress(1, 0x70);
+        rig.periodic();
+        assert_eq!(word(&rig.saved()[&MATE]), 0x70);
+        rig.progress(1, 0x71);
+        rig.app.live_remove(mate, multi_peer::LiveDeparture::Left);
+        rig.app.save_on_cleanup(mate).unwrap();
+        assert_eq!(word(&rig.saved()[&MATE]), 0x71);
+        assert!(!rig.halted());
+    });
+}
+
+#[test]
+fn a_player_who_cannot_be_saved_at_all_keeps_the_last_save_and_leaves_alone() {
+    with_two_players(|rig| {
+        let [hero, _] = rig.peers;
+        rig.progress(0, 0x20);
+        rig.progress(1, 0x40);
+        rig.world().spoil_inventory(hero);
+        rig.periodic();
+        let saved = rig.saved();
+        assert_eq!((word(&saved[&HERO]), word(&saved[&MATE])), (0x10, 0x40));
+        assert_eq!(rig.app.take_disconnect_requests(), [(hero, multi_peer::DISCONNECT_TIMED_OUT)]);
+        rig.progress(1, 0x41);
+        rig.app.live_remove(hero, multi_peer::LiveDeparture::Disconnected(multi_peer::DISCONNECT_TIMED_OUT));
+        rig.app.save_on_cleanup(hero).unwrap();
+        let saved = rig.saved();
+        assert_eq!((word(&saved[&HERO]), word(&saved[&MATE])), (0x10, 0x41));
+        rig.app.retire(hero).unwrap();
+        rig.step();
+        rig.progress(1, 0x42);
+        rig.periodic();
+        assert_eq!(word(&rig.saved()[&MATE]), 0x42);
+    });
+}
+
+#[test]
+fn a_leaver_who_cannot_be_saved_does_not_end_the_game() {
+    with_two_players(|rig| {
+        let [hero, _] = rig.peers;
+        rig.progress(0, 0x20);
+        rig.progress(1, 0x40);
+        rig.world().spoil_inventory(hero);
+        rig.app.live_remove(hero, multi_peer::LiveDeparture::Left);
+        rig.app.save_on_cleanup(hero).unwrap();
+        let saved = rig.saved();
+        assert_eq!((word(&saved[&HERO]), word(&saved[&MATE])), (0x10, 0x40));
+        assert!(!rig.app.stop.is_requested());
+    });
+}
+
+#[test]
+fn an_older_save_never_joins_a_group_that_holds_an_exchange() {
+    with_two_players(|rig| {
+        let hero = rig.peers[0];
+        rig.world().spoil_inventory(hero);
+        rig.app.link_exchanged();
+        rig.app.link_event_capture(SaveReason::Trade).unwrap();
+        assert!(rig.app.take_disconnect_requests().is_empty());
+        rig.periodic();
+        rig.periodic();
+        assert!(rig.f.node.game_view(GAME).is_none(), "every seat goes back to the same group");
+        while let Ok(mut stream) = rig.f.conn.conn.accept_uni_timeout(Duration::from_millis(100)) {
+            let bytes = stream.read_to_end(d2_link::MAX_SAVE_GROUP_LEN, WAIT).unwrap();
+            assert!(bytes.starts_with(b"D2JR"), "a group left the node");
+        }
+    });
+}

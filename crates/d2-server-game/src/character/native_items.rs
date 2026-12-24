@@ -22,7 +22,7 @@ use super::{live_world::{LivePlayer, LiveSave}, native_write::encode_save};
 use crate::{
     item::{
         generate::{Item, mode},
-        ground::Loot,
+        ground::{Loot, LootData},
         native,
         pickup::Inventory,
         tables::ItemTables,
@@ -46,6 +46,8 @@ fn invalid(reason: impl ToString) -> io::Error {
 #[derive(Clone, Debug)]
 pub(crate) struct NativeItems {
     pub(super) stash_source: Option<(Arc<d2_tables::TxtSaveTables>, Arc<D2rSave>)>,
+    /// The tables the character's next save is written with.
+    pub(super) save_tables: Option<Arc<d2_tables::TxtSaveTables>>,
     edition: u8,
     class: u8,
     player: Vec<SavedItem>,
@@ -94,6 +96,7 @@ pub(crate) fn load(save: &D2rSave, tables: &dyn SaveTables) -> io::Result<Native
     }
     Ok(NativeItems {
         stash_source: None,
+        save_tables: None,
         edition: save.game_version(),
         class: save.class(),
         player: list(&save.items.player)?,
@@ -226,23 +229,109 @@ pub(crate) struct Snapshot {
     golem: Option<SavedItem>,
 }
 
-fn inventory(tables: &ItemTables, items: &[Item]) -> Result<Vec<SavedItem>, String> {
-    items
-        .iter()
-        .map(|item| {
-            if !matches!(item.mode, mode::CONTAINER | mode::EQUIPMENT | mode::CURSOR | mode::BELT)
-                || (item.mode == mode::CONTAINER
-                    && !matches!(item.page, 0 | 3 | 4)
-                    && !tables.inventory_grids.is_extra_page(item.page))
-            {
-                return Err("unrepresentable native inventory placement".into());
-            }
-            native::snapshot(tables, item)
-        })
-        .collect()
+fn carried(tables: &ItemTables, item: &Item) -> Result<SavedItem, String> {
+    if !matches!(item.mode, mode::CONTAINER | mode::EQUIPMENT | mode::CURSOR | mode::BELT)
+        || (item.mode == mode::CONTAINER
+            && !matches!(item.page, 0 | 3 | 4)
+            && !tables.inventory_grids.is_extra_page(item.page))
+    {
+        return Err("unrepresentable native inventory placement".into());
+    }
+    native::snapshot(tables, item)
 }
 
-pub(super) fn capture(area: &Area, client: usize, player: &[Item], body: Option<(u32, (i32, i32))>) -> Result<Snapshot, String> {
+fn inventory(tables: &ItemTables, items: &[Item]) -> Result<Vec<SavedItem>, String> {
+    items.iter().map(|item| carried(tables, item)).collect()
+}
+
+/// An item left out of a save.
+pub(super) struct Unsaved {
+    pub(super) guid: u32,
+    pub(super) code: String,
+    pub(super) reason: String,
+}
+
+/// Leaves items that no save can hold out of a snapshot, so that the rest of the character is saved.
+pub(super) struct Filter<'a> {
+    data: &'a Arc<LootData>,
+    save: Option<&'a dyn SaveTables>,
+    pub(super) unsaved: Vec<Unsaved>,
+}
+
+impl<'a> Filter<'a> {
+    pub(super) fn new(data: &'a Arc<LootData>, save: Option<&'a dyn SaveTables>) -> Self {
+        Self { data, save, unsaved: Vec::new() }
+    }
+
+    /// The written record of a snapshot must read back as the next load reads it.
+    fn written(&self, saved: Result<SavedItem, String>) -> Result<SavedItem, String> {
+        let saved = saved?;
+        if let Some(save) = self.save {
+            record(&saved, save).and_then(|record| read_record(&record, false, save)).map_err(|error| error.to_string())?;
+        }
+        Ok(saved)
+    }
+
+    fn drop(&mut self, item: &Item, reason: String) {
+        let code = String::from_utf8_lossy(&item.code.to_le_bytes()).trim_end().to_owned();
+        self.unsaved.push(Unsaved { guid: item.guid, code, reason });
+    }
+
+    /// The items of one inventory that a save can hold. Once one is left out, the others must still load without it.
+    pub(super) fn keep(&mut self, owner: &Inventory, mut items: Vec<Item>) -> Vec<Item> {
+        let known = self.unsaved.len();
+        items.retain(|item| match self.written(carried(&self.data.tables, item)) {
+            Ok(_) => true,
+            Err(reason) => {
+                self.drop(item, reason);
+                false
+            }
+        });
+        if self.unsaved.len() == known {
+            return items;
+        }
+        let mut probe = Loot::new(Arc::clone(self.data), 1);
+        let edition = match (owner.expansion, owner.rotw) {
+            (false, _) => 1,
+            (true, false) => 2,
+            (true, true) => 3,
+        };
+        let class = owner.class_id.and_then(|class| u8::try_from(class).ok());
+        if class.and_then(|class| probe.set_native_inventory_owner(0, class, edition)).is_none() {
+            return items;
+        }
+        probe.inventory(0).native = true;
+        items.retain(|item| {
+            let loads = carried(&self.data.tables, item).is_ok_and(|saved| !probe.restore_loaded(0, &[saved.tree()], 0, 1).is_empty());
+            if !loads {
+                self.drop(item, "it cannot be placed without an item that was left out".into());
+            }
+            loads
+        });
+        items
+    }
+
+    /// Worn equipment of a hireling: every slot loads on its own.
+    fn worn(&mut self, items: Vec<Item>) -> Vec<Item> {
+        items.into_iter().filter(|item| match self.written(carried(&self.data.tables, item)) {
+            Ok(_) => true,
+            Err(reason) => {
+                self.drop(item, reason);
+                false
+            }
+        }).collect()
+    }
+}
+
+/// Why `item` could not be saved once it is stored in a backpack, if it could not.
+pub(super) fn unstorable(data: &Arc<LootData>, save: &dyn SaveTables, item: &Item) -> Option<String> {
+    let mut stored = item.clone();
+    (stored.mode, stored.page, stored.pos, stored.body_loc) = (mode::CONTAINER, 0, (0, 0), 0);
+    Filter::new(data, Some(save)).written(carried(&data.tables, &stored)).err()
+}
+
+/// Snapshot the player with the already filtered `player` items. Items of the body and pets that no save can hold go to `filter`.
+pub(super) fn capture(area: &Area, client: usize, player: &[Item], body: Option<(u32, (i32, i32))>, filter: &mut Filter<'_>) -> Result<Snapshot, String> {
     let loot = area.st.loot.as_ref().ok_or("missing native item state")?;
     let tables = &loot.data.tables;
     if !loot.inventories.iter().any(|inv| inv.client == client && inv.native && !inv.trade.native_restore_failed) {
@@ -253,8 +342,8 @@ pub(super) fn capture(area: &Area, client: usize, player: &[Item], body: Option<
     }
     let corpse = if let Some((guid, (x, y))) = body {
         let body = loot.corpses.iter().find(|body| body.guid == guid).ok_or("missing native corpse inventory")?;
-        let items = native::ordered(&body.inventory.items, body.inventory.primary_weapon);
-        Some(Body { guid, x: x as u32, y: y as u32, items: inventory(tables, &items)? })
+        let items = filter.keep(&body.inventory, native::ordered(&body.inventory.items, body.inventory.primary_weapon));
+        (!items.is_empty()).then(|| Ok::<_, String>(Body { guid, x: x as u32, y: y as u32, items: inventory(tables, &items)? })).transpose()?
     } else {
         None
     };
@@ -263,16 +352,23 @@ pub(super) fn capture(area: &Area, client: usize, player: &[Item], body: Option<
         return Err("native equipment has no live hireling".into());
     }
     let equipment = if let Some(h) = merc.and_then(|m| loot.hirelings.iter().find(|h| h.guid == m.guid)) {
-        inventory(tables, &native::ordered(&h.inventory.items, h.inventory.primary_weapon))?
+        inventory(tables, &filter.worn(native::ordered(&h.inventory.items, h.inventory.primary_weapon)))?
     } else {
         Vec::new()
     };
+    let golem = area.golem_save_item(client).and_then(|item| match filter.written(native::snapshot(tables, item)) {
+        Ok(saved) => Some(saved),
+        Err(reason) => {
+            filter.drop(item, reason);
+            None
+        }
+    });
     Ok(Snapshot {
         player: inventory(tables, player)?,
         corpse,
         merc,
         equipment,
-        golem: area.golem_save_item(client).map(|item| native::snapshot(tables, item)).transpose()?,
+        golem,
     })
 }
 
@@ -298,7 +394,11 @@ fn snapshot(live: &LiveSave) -> io::Result<&Snapshot> {
 
 /// Refuse an incomplete inventory before retaining the live admission baseline.
 pub fn validate(live: &LiveSave) -> io::Result<()> {
-    snapshot(live).map(|_| ())
+    snapshot(live)?;
+    if live.items_left_out {
+        return Err(invalid("a loaded item cannot be saved again"));
+    }
+    Ok(())
 }
 
 /// Write only changed sections. Preserve the loaded body's position and unknown word when

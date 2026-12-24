@@ -730,6 +730,9 @@ impl LiveWorld {
         let first = loot.items.len();
         let piles = loot.spawn_gold_piles(&mut self.area.st.map, picker.pos, room, picker.expansion, clamped);
         loot.mark_treasure_since(first, crate::egress::frame::link_mark(&self.game));
+        for pile in &mut loot.items[first..] {
+            pile.dropped_by = Some(index);
+        }
         let inventory = loot.inventory(index);
         for pile in piles {
             inventory.gold = inventory.gold.wrapping_sub(pile);

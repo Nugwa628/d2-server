@@ -17,7 +17,10 @@ use d2_gs::d2gs_messages::{ServerMessage, s2c};
 
 use super::{LiveWorld, Slot, live_world_cmds::LiveHotkeys};
 use crate::{
-    character::paired_trade::{DEFAULT_TICK_ORIGIN, PairedTrade, TradeItems, Trader},
+    character::{
+        native_items::unstorable,
+        paired_trade::{DEFAULT_TICK_ORIGIN, PairedTrade, TradeItems, Trader},
+    },
     item::{
         ground::Loot,
         pickable::{Pickable, check_if_pickable},
@@ -116,7 +119,7 @@ impl LiveWorld {
     /// Read the current interactions, process one trade action with carried items, then apply
     /// interactions, gold and item stats. Preserve the position of direct item messages among
     /// replies.
-    fn with_trade(&mut self, run: impl FnOnce(&mut PairedTrade, &[Option<Trader<'_>>], &mut Vec<PeerReply>, &mut dyn TradeItems)) {
+    pub(super) fn with_trade(&mut self, run: impl FnOnce(&mut PairedTrade, &[Option<Trader<'_>>], &mut Vec<PeerReply>, &mut dyn TradeItems)) {
         self.sync_trade_interactions();
         let pickers: Vec<Option<Picker>> = (0..self.slots.len())
             .map(|index| self.slots[index].as_ref().and_then(|_| self.area.picker(&self.game, index)).map(|(_, picker)| picker))
@@ -604,7 +607,13 @@ impl TradeItems for CarriedTrade<'_> {
         let corpse_items: Vec<Vec<crate::item::generate::Item>> =
             loot.corpses.iter().filter(|c| c.owner_client == receiver).map(|c| c.inventory.items.clone()).collect();
         let corpse_refs: Vec<&[crate::item::generate::Item]> = corpse_items.iter().map(Vec::as_slice).collect();
+        // An item that no save can hold would leave the owner's save without joining the receiver's.
+        let save_tables = self.slots.get(receiver).and_then(Option::as_ref).and_then(|slot| slot.save_tables.as_deref());
         loot.offer_pickable(owner, |item| {
+            if let Some(reason) = save_tables.and_then(|save| unstorable(&data, save, item)) {
+                eprintln!("live world: client {owner} cannot trade unit {} to client {receiver}, no save can hold it: {reason}", item.guid);
+                return false;
+            }
             check_if_pickable(&data.tables, item, &carried, &picker.quest_record, &corpse_refs) != Pickable::No
         })
     }

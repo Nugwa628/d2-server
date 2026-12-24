@@ -165,7 +165,7 @@ pub(crate) struct Inventory {
     /// Whether the area uses expansion rules.
     pub(crate) expansion: bool,
     /// Edition 3 is selected by native character admission, independently of expansion rules.
-    pub(super) rotw: bool,
+    pub(crate) rotw: bool,
     /// Backup inventory and pending trade operations.
     pub(crate) trade: super::trade::TradeItems,
     /// Pending cutscene status used by busy and item movement checks.

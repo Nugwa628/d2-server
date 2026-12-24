@@ -1055,6 +1055,8 @@ pub(super) struct LinkSeat {
     last_stash: Option<Vec<u8>>,
     /// The world has admitted the player, so its state can be sealed.
     live: bool,
+    /// The live state could not be sealed: the seat keeps its last image to the end and its player is disconnected.
+    held: bool,
     join_audited: bool,
     leave_audited: bool,
     last_level: u8,
@@ -1201,6 +1203,8 @@ pub(super) struct LinkBarrier {
     pub(super) seats: [Option<LinkSeat>; MAX_REALM_SEATS],
     /// A capture whose sealing or queueing failed: the next barrier seals it again.
     retry_seal: Option<SaveReason>,
+    /// Items or gold changed hands since the hub took the last capture: every image must be from after that.
+    exchanged: bool,
     /// How long a departure or sale waits for a free slot in the hub's queue.
     backpressure_wait: Duration,
 }
@@ -1248,6 +1252,7 @@ impl LinkBarrier {
             shared,
             seats: [const { None }; MAX_REALM_SEATS],
             retry_seal: None,
+            exchanged: false,
             backpressure_wait: DEPART_BACKPRESSURE_WAIT,
         }
     }
@@ -1416,6 +1421,7 @@ impl LinkBarrier {
 
     /// The link queued the group: its images are the next baseline and its handles wait for the hub's receipt.
     fn accepted(&mut self, group_id: [u8; 16], capture: &mut Capture) {
+        self.exchanged = false;
         let mut receipts = Vec::new();
         let mut audit_events = Vec::new();
         for s in std::mem::take(&mut capture.sealed) {
@@ -1656,6 +1662,7 @@ impl RealmApplication<'_> {
             checksum,
             last_stash: record.stash.map(|(_, _, bytes)| bytes),
             live: false,
+            held: false,
             join_audited: false,
             leave_audited: false,
             last_level: 0,
@@ -1778,8 +1785,62 @@ impl RealmApplication<'_> {
         peers
     }
 
-    /// Seals one seat: its live state at this barrier, or its baseline while the world has not admitted it.
+    /// Seals one seat. A seat whose live state cannot be sealed keeps its last image, so the others still save.
     fn link_seal(&mut self, index: usize, refresh: bool) -> io::Result<Sealed> {
+        match self.link_seal_live(index, refresh) {
+            Err(error) => self.link_hold(index, error),
+            sealed => sealed,
+        }
+    }
+
+    /// Holds a seat at its last image, unless that image would duplicate or lose an exchange not saved yet.
+    fn link_hold(&mut self, index: usize, error: io::Error) -> io::Result<Sealed> {
+        let world = self.live.as_mut().and_then(LiveRealm::installed);
+        let (Some(world), Some(game), Some(character)) = (world, self.link.as_mut(), self.attached[index].as_ref()) else {
+            return Err(error);
+        };
+        let exchanged = game.exchanged || world.exchange_pending();
+        let Some(seat) = game.seats[index].as_mut().filter(|_| !exchanged) else {
+            return Err(error);
+        };
+        eprintln!(
+            "realm link: seat {index} ({}, lease {}) cannot be saved, it keeps its last save and leaves the game: {error}",
+            seat.character, seat.lease_id
+        );
+        seat.held = true;
+        if let Some(stash) = character.application.stash() {
+            stash.image().fail();
+        }
+        world.retire_unsaved(character.peer);
+        Ok(Sealed::unchanged(seat))
+    }
+
+    /// Finds out whether a leaving player can be saved while the world can still take back what they dropped.
+    pub(super) fn link_check_leaver(&mut self, leaver: Peer) {
+        if !self.link_halted()
+            && let Ok(index) = seat_index(leaver.identity)
+        {
+            let _ = self.link_seal(index, true);
+        }
+    }
+
+    /// A Stone sale whose snapshot failed: the seller goes back to the last save, which still has the Stone.
+    pub(super) fn link_refuse_sale(&mut self, seller: Peer, error: io::Error) {
+        let held = seat_index(seller.identity).is_ok_and(|index| self.link_hold(index, error).is_ok());
+        if !held {
+            self.link_abort_game("stone sale could not be captured");
+        }
+    }
+
+    /// Items or gold changed hands: the next accepted capture must show every seat after that.
+    pub(super) fn link_exchanged(&mut self) {
+        if let Some(game) = self.link.as_mut() {
+            game.barrier.exchanged = true;
+        }
+    }
+
+    /// Seals one seat's live state at this barrier, or its last image while the world has not admitted it or it is held.
+    fn link_seal_live(&mut self, index: usize, refresh: bool) -> io::Result<Sealed> {
         let Some(game) = self.link.as_ref() else {
             return Err(io::Error::other("not a link game"));
         };
@@ -1787,7 +1848,7 @@ impl RealmApplication<'_> {
             return Err(io::Error::other("no link seat"));
         };
         let unchanged = Sealed::unchanged(seat);
-        let Some(character) = self.attached[index].as_mut().filter(|_| seat.live) else {
+        let Some(character) = self.attached[index].as_mut().filter(|_| seat.live && !seat.held) else {
             return Ok(unchanged);
         };
         let peer = character.peer;
@@ -1831,6 +1892,10 @@ impl RealmApplication<'_> {
             audit_vitals,
             audit_stash_gold,
         })
+    }
+
+    fn link_held(&self, index: usize) -> bool {
+        self.link.as_ref().and_then(|game| game.seats[index].as_ref()).is_some_and(|seat| seat.held)
     }
 
     /// Seals every seat but `skip` (the leaving one), in seat order.
@@ -1905,6 +1970,11 @@ impl RealmApplication<'_> {
         }
         let sealed = match self.link_seal_others(Some(index)) {
             Ok(mut sealed) => match self.link_seal(index, false) {
+                // The seller's last image still has the Stone: dropping the sale's handle retires the seller.
+                Ok(own) if self.link_held(index) => {
+                    sealed.push(own);
+                    return self.link_submit(SaveReason::Periodic, sealed, None, true);
+                }
                 Ok(mut own) => {
                     own.sale = Some((block, handle));
                     sealed.push(own);
@@ -2024,6 +2094,8 @@ pub(super) mod tests {
         GAME, Hub, HubConn, MANIFEST, USER_HASH, WAIT, hub_for, sha, signer, start_node, unix_ms, wait_unfenced,
     };
     use super::*;
+
+    mod save_isolation;
 
     struct Fixture {
         _hub: Hub,
@@ -2325,6 +2397,7 @@ pub(super) mod tests {
             checksum: 0,
             last_stash: None,
             live: true,
+            held: false,
             join_audited: false,
             leave_audited: false,
             last_level: 1,

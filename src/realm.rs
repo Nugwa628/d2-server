@@ -3167,10 +3167,10 @@ impl MultiPeerApplication for RealmApplication<'_> {
                             // persist the inventory change in a separate terminal save.
                             seller.saves = None;
                             eprintln!("realm could not submit a Stone sale: {error}");
-                            // Only a halted game stops the seller's departure from capturing the changed inventory.
+                            // A held seat's departure cannot capture the changed inventory.
                             #[cfg(feature = "quic")]
                             if linked {
-                                self.link_abort_game("stone sale could not be captured");
+                                self.link_refuse_sale(input.peer, error);
                             }
                         }
                     }
@@ -3320,6 +3320,7 @@ impl MultiPeerApplication for RealmApplication<'_> {
         if self.linked(peer) {
             // The survivors are sealed before the leaver's cleanup changes them; the leaver's
             // final capture follows its removal, and its terminal save has then been taken.
+            self.link_check_leaver(peer);
             let survivors = self.link_survivors(peer);
             if let Some(world) = self.live.as_mut().and_then(|live| live.world.as_mut()) {
                 world.depart(peer, departure);
@@ -3407,6 +3408,9 @@ impl MultiPeerApplication for RealmApplication<'_> {
         if self.link.is_some() {
             use d2_link::streams::SaveReason;
             let audit = world.take_audit_events();
+            if traded || moved {
+                self.link_exchanged();
+            }
             if !audit.is_empty() {
                 self.link_emit_world_audit(audit);
             }

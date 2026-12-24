@@ -11,7 +11,7 @@
 
 use std::{
     cell::RefCell,
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     io,
     sync::Arc,
 };
@@ -300,6 +300,8 @@ pub struct LiveSave {
     pub(super) active_states: crate::monster::states::StateMask,
     /// Keep a projection failure with the snapshot so the writer cannot save a partial inventory.
     pub(crate) native_items: Option<Result<super::native_items::Snapshot, String>>,
+    /// The snapshot lacks an item that no save can hold.
+    pub(crate) items_left_out: bool,
     /// Serialized items and carried gold once the inventory is live.
     pub(crate) carried: Option<(Vec<u8>, i32)>,
     pub(crate) hands: Option<super::save_file::SavedHands>,
@@ -516,6 +518,8 @@ struct Slot {
     /// Edition comes from admission and must survive an empty or missing inventory.
     native_items: bool,
     stash_source: Option<Box<shared_stash::Source>>,
+    /// The tables a native character is saved with.
+    save_tables: Option<Arc<d2_tables::TxtSaveTables>>,
     /// The save's corpse list is the player's live one: the block decoded and its body, if any,
     /// was loaded with every item.
     corpse_live: bool,
@@ -2232,6 +2236,8 @@ pub struct LiveWorld {
     tohit_factors: Vec<i32>,
     /// Death saves the area requested since the last drain.
     death_saves: Vec<Peer>,
+    /// Items already reported as left out of their owner's save.
+    unsaved_items: BTreeSet<u32>,
     /// The clients a command disconnected since the last drain, with their event's type.
     disconnects: Vec<(Peer, u8)>,
     /// The last save state of each departed seat, for its leave save.
@@ -2422,6 +2428,7 @@ impl LiveWorld {
             slots: Vec::new(),
             tohit_factors,
             death_saves: Vec::new(),
+            unsaved_items: BTreeSet::new(),
             disconnects: Vec::new(),
             departed: BTreeMap::new(),
             difficulty,
@@ -2524,6 +2531,33 @@ impl LiveWorld {
     #[cfg(feature = "test-support")]
     pub fn with_quest_fixture(&mut self, run: impl FnOnce(&mut crate::quest::Quests)) {
         self.area.with_quests_queued(&mut self.game, |quests, _| run(quests)).expect("live quests");
+    }
+
+    /// Damage the player's first item with a full record so that no save field holds it. Returns its unit ID.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn spoil_item(&mut self, peer: Peer) -> Option<u32> {
+        let index = self.index(peer)?;
+        let loot = self.area.st.loot.as_mut()?;
+        let data = Arc::clone(&loot.data);
+        let full = |item: &&mut crate::item::generate::Item| data.tables.item(item.class_id).is_some_and(|row| !row.compact_save());
+        let item = loot.inventory(index).items.iter_mut().find(full)?;
+        item.item_level = 1000;
+        Some(item.guid)
+    }
+
+    /// Make every later inventory snapshot of the player fail.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn spoil_inventory(&mut self, peer: Peer) {
+        if let (Some(index), Some(loot)) = (self.index(peer), self.area.st.loot.as_mut()) {
+            loot.inventory(index).trade.native_restore_failed = true;
+        }
+    }
+
+    /// Unit IDs of the items the player carries.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn carried_units(&mut self, peer: Peer) -> Vec<u32> {
+        let (Some(index), Some(loot)) = (self.index(peer), self.area.st.loot.as_mut()) else { return Vec::new() };
+        loot.inventory(index).items.iter().map(|item| item.guid).collect()
     }
 
     /// The game settings the world was built for: expansion, difficulty and ladder.
@@ -2976,6 +3010,7 @@ impl LiveWorld {
             items_live,
             native_items: player.native_items.is_some(),
             stash_source: None,
+            save_tables: player.native_items.as_ref().and_then(|items| items.save_tables.clone()),
             corpse_live,
             hotkeys: live_hotkeys,
             cutscene_pending: false,
@@ -4788,6 +4823,24 @@ impl LiveWorld {
         (traded, moved)
     }
 
+    /// Whether items or gold changed hands since [`Self::take_link_capture_triggers`] last drained.
+    pub fn exchange_pending(&self) -> bool {
+        self.trade.has_completed() || self.area.st.loot.as_ref().is_some_and(|loot| loot.cross_player_pickups > 0)
+    }
+
+    /// Disconnect a player who goes back to an older save, which still has what they dropped since.
+    pub fn retire_unsaved(&mut self, peer: Peer) {
+        let Some(index) = self.index(peer) else { return };
+        if let Some(loot) = self.area.st.loot.as_mut() {
+            while let Some(at) = loot.items.iter().position(|ground| ground.dropped_by == Some(index)) {
+                let item = loot.take_from_ground(&mut self.area.st.map, at);
+                loot.cancel_item_replenish(&item);
+            }
+        }
+        self.abort_trade(index);
+        self.kick(index, "the character cannot be saved");
+    }
+
     /// Drain command-triggered disconnects with their departure event types.
     pub fn take_disconnect_requests(&mut self) -> Vec<(Peer, u8)> {
         std::mem::take(&mut self.disconnects)
@@ -4903,11 +4956,14 @@ impl LiveWorld {
         // A player can still change selections without a restored item list. No live item
         // ID can refer to a carried index in that case.
         let loot = self.area.st.loot.as_mut().expect("the live area has items");
+        let (data, save_tables) = (Arc::clone(&loot.data), self.slots[index].as_ref().and_then(|slot| slot.save_tables.clone()));
+        let mut filter = super::native_items::Filter::new(&data, save_tables.as_deref().map(|tables| tables as &dyn d2_tables::SaveTables));
         let inventory = staged.unwrap_or_else(|| loot.inventory(index));
         // Resolve item indices in the same order used for the native snapshot. During an
         // unfinished trade the backup excludes mirrored offers and retains the owner's originals.
         let native = self.slots[index].as_ref().is_some_and(|slot| slot.native_items).then(|| {
-            inventory.trade.native_backup.clone().unwrap_or_else(|| crate::item::native::ordered(&inventory.items, inventory.primary_weapon))
+            let items = inventory.trade.native_backup.clone().unwrap_or_else(|| crate::item::native::ordered(&inventory.items, inventory.primary_weapon));
+            filter.keep(inventory, items)
         });
         let items = if items_live { native.as_deref().unwrap_or(&inventory.items) } else { &[] };
         let guids: Vec<_> = live_world_cmds::carried_guids(items).collect();
@@ -4928,8 +4984,18 @@ impl LiveWorld {
             save.native_items = Some(
                 self.chosen_corpse(index)
                     .map_err(|_| "cannot select native corpse".to_owned())
-                    .and_then(|body| super::native_items::capture(&self.area, index, items, body)),
+                    .and_then(|body| super::native_items::capture(&self.area, index, items, body, &mut filter)),
             );
+            save.items_left_out = !filter.unsaved.is_empty();
+            for item in filter.unsaved {
+                if self.unsaved_items.insert(item.guid) {
+                    let name = String::from_utf8_lossy(&self.game.clients[index].char_name).trim_end_matches('\0').to_owned();
+                    eprintln!(
+                        "live world: client {index} ({name}) carries item {} (unit {}) that cannot be saved, its saves leave it out: {}",
+                        item.code, item.guid, item.reason
+                    );
+                }
+            }
         } else if items_live {
             save.carried = Some((loot.carried_item_list(index), gold));
             // Save the most valuable body or an empty list. Preserve an unloaded corpse block
@@ -5100,6 +5166,10 @@ mod prepare_tests;
 #[cfg(test)]
 #[path = "live_world_interact_tests.rs"]
 mod interact_tests;
+
+#[cfg(test)]
+#[path = "live_world_unsaved_tests.rs"]
+mod unsaved_tests;
 
 #[cfg(test)]
 #[path = "live_world_corpse_tests.rs"]

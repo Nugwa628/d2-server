@@ -293,6 +293,10 @@ impl PairedTrade {
         std::mem::take(&mut self.completed)
     }
 
+    pub(super) fn has_completed(&self) -> bool {
+        self.completed > 0
+    }
+
     /// Sample the millisecond clock for this frame's handlers and timers.
     pub(super) fn sample_clock(&mut self, elapsed_millis: u64) {
         self.tick = self.tick_origin.wrapping_add(elapsed_millis as u32);
