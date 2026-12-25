@@ -179,6 +179,7 @@ fn synthetic_world() -> LiveWorld {
             unlock_act_tabs_all_difficulties: false,
             died: false,
             coordinate_movement: CoordinateMovement::default(),
+            last_unsaved_notice: 0,
         }));
     }
 

@@ -1083,6 +1083,7 @@ impl LiveWorld {
         let (actual, blocked) = local_items(result, tables, save)?;
         if blocked.len() != unsaved {
             eprintln!("live world: client {index} stash transfer refused, no save can hold the transferred item");
+            self.send_system_chat(Some(index), b"1 item could not be moved to shared stash because it cannot be saved.");
             return Ok(false);
         }
         if actual.len() != next.len() || actual.iter().any(|(_, r)| !next.contains(&r)) {

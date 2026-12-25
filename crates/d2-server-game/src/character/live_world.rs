@@ -536,6 +536,7 @@ struct Slot {
     pub(super) died: bool,
     /// Frame of the last accepted movement coordinate.
     coordinate_movement: super::coordinate_movement::CoordinateMovement,
+    last_unsaved_notice: usize,
 }
 
 /// Frame state shared by all loaded acts.
@@ -2771,6 +2772,8 @@ impl LiveWorld {
         // (the list stays as saved) and is disconnected after the join.
         let mut oversized_item = false;
         let wearer = (!player.created).then(|| join_wearer(&client, player));
+        let mut load_kept_in_save = 0usize;
+        let mut load_dropped = 0usize;
         if let Some(native) = &player.native_items {
             item_messages = native.restore_worn(loot, index, player.gold, guid, wearer.as_ref())?;
             client.refresh_inventory = !loot.inventory(index).items.is_empty();
@@ -2792,6 +2795,9 @@ impl LiveWorld {
             } else {
                 eprintln!("live world: item list kept as saved: {} records, {:?}", records.len(), loot.unported);
                 oversized_item = loot.unported[reported..].iter().any(|&(_, note)| note == crate::item::serialize::OVERSIZED_ITEM);
+                if !oversized_item {
+                    load_kept_in_save += records.len();
+                }
                 let cleared = {
                     let inventory = loot.inventory(index);
                     let cleared = std::mem::take(&mut inventory.items);
@@ -2835,7 +2841,13 @@ impl LiveWorld {
             };
             (body, true)
         } else {
-            self.load_corpse(index, guid, player, items_live, &mut client)
+            let result = self.load_corpse(index, guid, player, items_live, &mut client);
+            if !result.1 && !oversized_item
+                && let Some(Some((records, _))) = &player.corpse
+            {
+                load_kept_in_save += records.len();
+            }
+            result
         };
         // Create the hireling and send its load packets after the player's inventory.
         let hireling = self.load_merc(guid, player, &mut client);
@@ -2860,6 +2872,7 @@ impl LiveWorld {
                 let guid = loot.restore_golem_item(record, (0, 0), Some(self.area.st.ladder));
                 if guid.is_none() {
                     eprintln!("live world: golem item not restored: {:?}", loot.unported);
+                    load_dropped += 1;
                 }
                 guid
             })
@@ -3032,6 +3045,7 @@ impl LiveWorld {
             unlock_act_tabs_all_difficulties: false,
             died: false,
             coordinate_movement: Default::default(),
+            last_unsaved_notice: 0,
         }));
         self.admit_trade(index);
         // Send the spawn room's tile rectangle (0x07) before assigning the room. Revealing adjacent
@@ -3205,6 +3219,9 @@ impl LiveWorld {
         // population runs during the next frame, after this initial selection.
         self.refresh_terror_zone(Some(index))?;
         self.notify_difficulty_scaling_on_join(index);
+        if !oversized_item {
+            self.notify_load_items_omitted(index, load_kept_in_save, load_dropped);
+        }
         // Only a new admission can reset a fight in progress. Returning to
         // the summit through a portal or joining a finished game preserves it.
         if self.area.st.rules.runs_d2r_added_content() && !self.area.st.colossal.living.is_empty()
@@ -3391,6 +3408,45 @@ impl LiveWorld {
             let notice = format!("Players set to {n}.");
             self.send_system_chat(Some(joining), notice.as_bytes());
         }
+    }
+
+    fn notify_load_items_omitted(&mut self, index: usize, kept_in_save: usize, dropped: usize) {
+        let total = kept_in_save + dropped;
+        if total == 0 {
+            return;
+        }
+        let notice = if dropped == 0 {
+            if total == 1 {
+                "1 item could not be loaded; it is still kept in your save file.".to_owned()
+            } else {
+                format!("{total} items could not be loaded; they are still kept in your save file.")
+            }
+        } else if total == 1 {
+            "1 item could not be loaded.".to_owned()
+        } else {
+            format!("{total} items could not be loaded.")
+        };
+        self.send_system_chat(Some(index), notice.as_bytes());
+    }
+
+    fn notify_save_items_omitted(&mut self, index: usize, left_out: usize) {
+        let Some(slot) = self.slots.get_mut(index).and_then(Option::as_mut) else {
+            return;
+        };
+        if left_out == 0 {
+            slot.last_unsaved_notice = 0;
+            return;
+        }
+        if slot.last_unsaved_notice == left_out {
+            return;
+        }
+        slot.last_unsaved_notice = left_out;
+        let notice = if left_out == 1 {
+            "1 item could not be saved and was left out of your character save.".to_owned()
+        } else {
+            format!("{left_out} items could not be saved and were left out of your character save.")
+        };
+        self.send_system_chat(Some(index), notice.as_bytes());
     }
 
     fn notify_difficulty_scaling_on_leave(&mut self) {
@@ -4998,7 +5054,8 @@ impl LiveWorld {
                     .map_err(|_| "cannot select native corpse".to_owned())
                     .and_then(|body| super::native_items::capture(&self.area, index, items, body, &mut filter)),
             );
-            save.items_left_out = !filter.unsaved.is_empty();
+            let left_out = filter.unsaved.len();
+            save.items_left_out = left_out > 0;
             for item in filter.unsaved {
                 if self.unsaved_items.insert(item.guid) {
                     let name = String::from_utf8_lossy(&self.game.clients[index].char_name).trim_end_matches('\0').to_owned();
@@ -5008,6 +5065,7 @@ impl LiveWorld {
                     );
                 }
             }
+            self.notify_save_items_omitted(index, left_out);
         } else if items_live {
             save.carried = Some((loot.carried_item_list(index), gold));
             // Save the most valuable body or an empty list. Preserve an unloaded corpse block
