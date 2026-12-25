@@ -190,6 +190,8 @@ pub(crate) struct Graph {
     /// Root stat list for each unit.
     pub(crate) roots: Vec<(UnitRef, usize)>,
     pub(crate) env: Env,
+    complex_visiting: Vec<(usize, usize)>,
+    op45_visiting: Vec<(usize, usize)>,
 }
 
 /// `(stat << 16) | layer`.
@@ -220,7 +222,7 @@ pub(crate) fn by_time_adjustment(packed: i32, time_of_day: i32) -> i32 {
 
 impl Graph {
     pub(crate) fn new(env: Env) -> Self {
-        Self { lists: Vec::new(), roots: Vec::new(), env }
+        Self { lists: Vec::new(), roots: Vec::new(), env, complex_visiting: Vec::new(), op45_visiting: Vec::new() }
     }
 
     /// Look up the unit's root list.
@@ -496,6 +498,17 @@ impl Graph {
 
     /// Recalculate stats affected by a formula.
     fn apply_complex(&mut self, costs: &[StatCost], list: usize, k: u32, stat: usize) -> i32 {
+        if self.complex_visiting.contains(&(list, stat)) {
+            eprintln!("statlist: op cycle detected in apply_complex on list {list} stat {stat}; stopping recursion");
+            return self.lists[list].full.get(&k).copied().unwrap_or(0);
+        }
+        self.complex_visiting.push((list, stat));
+        let value = self.apply_complex_inner(costs, list, k, stat);
+        self.complex_visiting.pop();
+        value
+    }
+
+    fn apply_complex_inner(&mut self, costs: &[StatCost], list: usize, k: u32, stat: usize) -> i32 {
         let value = self.combined(costs, list, k);
         let cost = &costs[stat];
         if !cost.has_op_base_deps {
@@ -638,6 +651,11 @@ impl Graph {
         if children.is_empty() {
             return;
         }
+        if self.op45_visiting.contains(&(parent, base_stat)) {
+            eprintln!("statlist: op 4/5 cycle detected on list {parent} base stat {base_stat}; stopping recursion");
+            return;
+        }
+        self.op45_visiting.push((parent, base_stat));
         let deps: Vec<usize> = costs[base_stat]
             .dependents
             .iter()
@@ -675,6 +693,7 @@ impl Graph {
                 self.propagate(costs, parent, tk, delta);
             }
         }
+        self.op45_visiting.pop();
     }
 
     /// Detach the list and recalculate affected stats.
@@ -938,5 +957,39 @@ mod op45_propagation_tests {
         // Raising op_base on player (e.g. passive state) from 4 to 12 updates both attached items to 12 each.
         g.set_stat(&costs, root, 3, 8, 0);
         assert_eq!(g.current_stat(&costs, player, 5), 24);
+    }
+
+    #[test]
+    fn op45_cycle_stops_without_recursing_forever() {
+        let mut rows = vec![vec![0u8; 0x144]; 8];
+        for r in &mut rows {
+            r[0x32..0x34].copy_from_slice(&0xFFFFu16.to_le_bytes());
+            r[0x56..0x58].copy_from_slice(&0xFFFFu16.to_le_bytes());
+            r[0x58..0x5A].copy_from_slice(&0xFFFFu16.to_le_bytes());
+            r[0x5A..0x5C].copy_from_slice(&0xFFFFu16.to_le_bytes());
+            r[0x5C..0x5E].copy_from_slice(&0xFFFFu16.to_le_bytes());
+        }
+        // Two-stat op 4 cycle: stat 4 reads base 3 -> writes 5; stat 6 reads base 5 -> writes 3.
+        rows[4][0x54] = 4;
+        rows[4][0x56..0x58].copy_from_slice(&3u16.to_le_bytes());
+        rows[4][0x58..0x5A].copy_from_slice(&5u16.to_le_bytes());
+        rows[6][0x54] = 4;
+        rows[6][0x56..0x58].copy_from_slice(&5u16.to_le_bytes());
+        rows[6][0x58..0x5A].copy_from_slice(&3u16.to_le_bytes());
+        let costs = build_stat_costs(&rows);
+
+        let mut g = Graph::new(Env::default());
+        let player = UnitRef { kind: unit_type::PLAYER, guid: 1, class_id: 4 };
+        let root = g.alloc_ex(player, 0);
+        let item = UnitRef { kind: unit_type::ITEM, guid: 10, class_id: 1 };
+        let list = g.alloc_ex(item, 0);
+        g.set_stat(&costs, list, 4, 1, 0);
+        g.set_stat(&costs, list, 6, 1, 0);
+        g.attach(&costs, player, list, true);
+        g.set_stat(&costs, root, 3, 2, 0);
+        assert!(g.complex_visiting.is_empty());
+        assert!(g.op45_visiting.is_empty());
+        assert!(g.current_stat(&costs, player, 3) >= 2);
+        assert!(g.current_stat(&costs, player, 5) >= 2);
     }
 }
