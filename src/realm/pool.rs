@@ -119,12 +119,29 @@ pub(super) fn serve(
 }
 
 impl PoolGame {
+    #[cfg(test)]
     fn new(slot: usize, game_id: u16, capacity: usize, create: &wire::Create) -> Self {
+        Self::with_max_level(
+            slot,
+            game_id,
+            capacity,
+            create,
+            d2_tables::profile::VANILLA_MAX_CHARACTER_LEVEL,
+        )
+    }
+
+    fn with_max_level(
+        slot: usize,
+        game_id: u16,
+        capacity: usize,
+        create: &wire::Create,
+        max_level: u8,
+    ) -> Self {
         let (lifecycle, events) = sync_channel(lifecycle_capacity(capacity));
         let identity_offset = slot * MAX_REALM_SEATS;
         let mut bank = SeatBank::with_identity_offset(capacity, identity_offset);
         let window = Arc::clone(&bank.initial_frame_window);
-        let mut hosted = HostedGame::new(game_id, identity_offset);
+        let mut hosted = HostedGame::with_max_level(game_id, identity_offset, max_level);
         hosted.create(create, &mut bank);
         let claim = Arc::new(ClaimSlot {
             slot,
@@ -209,7 +226,13 @@ impl Pool<'_> {
                         .backend
                         .put_reply(request.seqno, &request.reply(SERVER_FULL, 0));
                 };
-                let game = PoolGame::new(slot, id, self.capacity, create);
+                let game = PoolGame::with_max_level(
+                    slot,
+                    id,
+                    self.capacity,
+                    create,
+                    tables.max_character_level(),
+                );
                 let claim = Arc::clone(&game.claim);
                 // Record creation before an operation whose result might be lost. Cleanup can
                 // still close this exact game even if its CREATE reply fails.

@@ -515,7 +515,11 @@ impl<'scope, 'env> LivePool<'scope, 'env> {
         });
         let mut bank = SeatBank::new(self.capacity);
         let window = Arc::clone(&bank.initial_frame_window);
-        let mut hosted = HostedGame::new(game_id, 0);
+        let mut hosted = HostedGame::with_max_level(
+            game_id,
+            0,
+            self.runtime_profile.data_profile.max_character_level(),
+        );
         hosted.create(create, &mut bank);
         let shared = Arc::new(LiveGameShared {
             game_id,

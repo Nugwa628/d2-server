@@ -1206,7 +1206,11 @@ pub fn serve_until_with_options(
         .ok_or_else(|| invalid_input("the QUIC realm host needs the live world"))?;
     let mut first_game = true;
     while let Some(game_id) = id_pool.allocate(|_| false) {
-        let mut game = HostedGame::new(game_id, 0);
+        let mut game = HostedGame::with_max_level(
+            game_id,
+            0,
+            runtime_profile.data_profile.max_character_level(),
+        );
         if !first_game {
             if stop_at.due(Instant::now()) {
                 return control.finish(&mut game).map(|()| None);
@@ -2193,11 +2197,20 @@ impl Control {
 }
 
 impl HostedGame {
+    #[cfg(test)]
     fn new(game_id: u16, identity_offset: usize) -> Self {
+        Self::with_max_level(
+            game_id,
+            identity_offset,
+            d2_tables::profile::VANILLA_MAX_CHARACTER_LEVEL,
+        )
+    }
+
+    fn with_max_level(game_id: u16, identity_offset: usize, max_level: u8) -> Self {
         Self {
             game_id,
             game: None,
-            membership: Ledger::with_identity_offset(identity_offset),
+            membership: Ledger::with_limits(identity_offset, max_level),
             committed: [const { None }; MAX_REALM_SEATS],
         }
     }
