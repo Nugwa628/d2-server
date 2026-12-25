@@ -104,6 +104,7 @@ impl LootData {
         let lowqualityitems = read(tbl::LOWQUALITYITEMS_MEMBER)?;
         let books = read(tbl::BOOKS_MEMBER)?;
         let skills = read(tbl::SKILLS_MEMBER)?;
+        let experience = read(crate::monster::tables::EXPERIENCE_MEMBER)?;
         let tables = ItemTables::parse(&ItemTableBytes {
             weapons: &weapons,
             armor: &armor,
@@ -127,6 +128,7 @@ impl LootData {
             lowqualityitems: &lowqualityitems,
             books: &books,
             skills: &skills,
+            experience: &experience,
         }, roster)?;
         let mut tables = tables;
         tables.set_runtime_profile(crate::RuntimeProfile::from_data_profile(data_profile));

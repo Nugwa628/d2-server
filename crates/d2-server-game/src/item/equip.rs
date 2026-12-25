@@ -19,8 +19,6 @@ const STAT_THROWABLE: u32 = 125;
 const FLAG_BROKEN: u32 = 0x100;
 const CLASS_BARBARIAN: i32 = 4;
 const CLASS_ASSASSIN: i32 = 6;
-/// Crafted items cap at one level below the class maximum in experience.txt.
-const EXPERIENCE_MAX_LEVEL: i32 = 99;
 /// Required level offsets in unique (0x36) and set (0x32) rows.
 const UNIQUE_LVLREQ: usize = 0x36;
 const SET_LVLREQ: usize = 0x32;
@@ -120,8 +118,9 @@ pub(crate) fn required_level(tables: &ItemTables, item: &Item, children: &[Item]
                 }
             }
             max += bonus;
-            if max > EXPERIENCE_MAX_LEVEL - 1 {
-                max = EXPERIENCE_MAX_LEVEL - 1;
+            let cap = (tables.experience_max_level(wearer.class_id) - 1).max(0);
+            if max > cap {
+                max = cap;
             }
         }
         quality::UNIQUE if item.file_index >= 0 => {
@@ -546,6 +545,54 @@ mod tests {
         item.suffixes[1] = 340;
         assert_eq!(affix_level_req(tables, item.suffixes[1], &wearer), Some(97));
         assert_eq!(required_level(tables, &item, &[], &wearer), 98);
+    }
+
+    #[test]
+    fn crafted_level_cap_uses_active_experience_table() {
+        let mut tables = ItemTables::synthetic(vec![], vec![], vec![]);
+        let mut affix = vec![0u8; 0x90];
+        affix[0x65] = 110;
+        affix[0x67] = 0xFF;
+        tables.affix.magic.push(crate::item::tables::MagicAffix(affix));
+        let item = Item {
+            guid: 1,
+            class_id: 0,
+            code: 0,
+            item_type: 0,
+            quality: quality::CRAFTED,
+            file_index: -1,
+            item_level: 1,
+            version: 100,
+            flags: 0,
+            mode: mode::CONTAINER,
+            page: 0,
+            previous_page: 0,
+            body_loc: 0,
+            pos: (0, 0),
+            seed: crate::seed::Seed::from_initial(1),
+            item_seed: crate::seed::Seed::from_initial(1),
+            init_seed: 0,
+            mod_seed: 0,
+            stats: std::collections::BTreeMap::new(),
+            variant: 0,
+            prefixes: [0; 3],
+            suffixes: [1, 0, 0],
+            rare_prefix: 0,
+            rare_suffix: 0,
+            auto_magic: 0,
+            mods: Vec::new(),
+            action_stamp: 0,
+            unported: Vec::new(),
+            socketed: Vec::new(),
+            native: None,
+            named: Default::default(),
+        };
+        let wearer = Wearer { class_id: 0, level: 120, strength: 100, dexterity: 100, weapon_req_percent: 0, expansion: true };
+        assert_eq!(required_level(&tables, &item, &[], &wearer), 98);
+        tables.experience_max_levels = vec![120; 7];
+        assert_eq!(required_level(&tables, &item, &[], &wearer), 119);
+        tables.experience_max_levels[0] = 150;
+        assert_eq!(required_level(&tables, &item, &[], &wearer), 123);
     }
 
     #[test]
