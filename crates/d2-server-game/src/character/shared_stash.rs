@@ -1221,6 +1221,34 @@ mod tests {
     }
 
     #[test]
+    fn stash_moves_follow_the_bag_height_of_the_tables() {
+        let tables = fixtures();
+        for (rows, y) in [4u8, 6].into_iter().flat_map(|rows| [3u8, 4, 5, 6, 9].map(|y| (rows, y))) {
+            for tab in [Tab::Personal, Tab::Shared(1)] {
+                let mut draft = Draft {
+                    backpack: vec![],
+                    personal: vec![],
+                    backpack_bounds: (10, rows),
+                    personal_bounds: (10, 10),
+                    stash: Stash::empty(),
+                    blocked: Vec::new(),
+                    local_moves: Vec::new(),
+                };
+                let (bag, cell) = (Slot { tab: Tab::Backpack, x: 0, y }, Slot { tab, x: 7, y: 0 });
+                assert!(!draft.edit(&tables, &[], Action::Move { from: bag, to: cell, count: 0 }).unwrap(), "empty cell in row {y} of {rows}");
+                draft.items(tab).unwrap().push(stored(b"r01 ", 5, 7));
+                assert_eq!(draft.edit(&tables, &[], Action::Move { from: cell, to: bag, count: 0 }).unwrap(), y < rows, "to row {y} of {rows}");
+                if y < rows {
+                    assert_eq!(position(&draft.backpack[0]).unwrap(), (0, y));
+                    draft.local_moves.clear();
+                    assert!(draft.edit(&tables, &[], Action::Move { from: bag, to: cell, count: 0 }).unwrap(), "from row {y} of {rows}");
+                    assert_eq!(position(&draft.items(tab).unwrap()[0]).unwrap(), (7, 0));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn stash_withdraw_only_page_rejects_writes_and_allows_removal() {
         use d2_save::{layout::d2r_stash::D2rStash, stash::sections};
         let tables = fixtures();

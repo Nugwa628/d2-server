@@ -11,10 +11,10 @@ use d2_transport::PeerStream;
 
 use crate::{host::StopHandle, session::SOCKET_POLL};
 
-/// The active mods, plus wide unit states for the data profile whose tables can hold more than 255.
+/// The active mods, plus wide unit states and tall bags for the data profile whose tables can hold them.
 pub(super) fn offered_manifest(profile: Profile) -> ModManifest {
     let manifest = crate::mods::active_mod_manifest();
-    if profile.data_profile().is_extended() { manifest.offering_wide_states() } else { manifest }
+    if profile.data_profile().is_extended() { manifest.offering_wide_states().offering_bag_rows() } else { manifest }
 }
 
 pub(super) fn negotiate(
@@ -86,9 +86,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_the_extended_data_profile_offers_wide_states() {
+    fn only_the_extended_data_profile_offers_wide_states_and_bag_rows() {
         let mods = crate::mods::active_mod_manifest();
         assert_eq!(offered_manifest(Profile::new(1, ALL_CAPABILITIES)), mods, "plain data: the manifest is unchanged");
-        assert_eq!(offered_manifest(Profile::new(1, EXTENDED_CAPABILITIES)), mods.offering_wide_states());
+        assert_eq!(offered_manifest(Profile::new(1, EXTENDED_CAPABILITIES)), mods.offering_wide_states().offering_bag_rows());
     }
 }
