@@ -593,6 +593,12 @@ impl Graph {
             } else {
                 self.apply_complex(costs, l, k, stat);
             }
+            if k & 0xFFFF == 0
+                && self.lists[l].ex()
+                && cost.dependents.iter().take_while(|&&d| usize::from(d) < costs.len()).any(|&d| costs[usize::from(d)].has_op45)
+            {
+                self.refresh_child_op45(costs, l, stat);
+            }
             let f = self.lists[l].flags;
             cur = self.lists[l].parent;
             if f & lflag::INACTIVE != 0 {
@@ -615,6 +621,59 @@ impl Graph {
             .collect();
         for k in keys {
             self.apply_complex(costs, list, k, (k >> 16) as usize);
+        }
+    }
+
+    /// Re-evaluate `op 4/5` on active attached extended child lists when an `op_base` stat changes on `parent`.
+    fn refresh_child_op45(&mut self, costs: &[StatCost], parent: usize, base_stat: usize) {
+        let mut children = Vec::new();
+        let mut cur = self.lists[parent].active_head;
+        while let Some(c) = cur {
+            let l = &self.lists[c];
+            if l.flags & (lflag::EX | lflag::OP45) == (lflag::EX | lflag::OP45) && l.flags & lflag::INACTIVE == 0 {
+                children.push(c);
+            }
+            cur = l.prev;
+        }
+        if children.is_empty() {
+            return;
+        }
+        let deps: Vec<usize> = costs[base_stat]
+            .dependents
+            .iter()
+            .copied()
+            .take_while(|&d| usize::from(d) < costs.len())
+            .map(usize::from)
+            .filter(|&d| costs[d].has_op45)
+            .collect();
+        for child in children {
+            let mut deltas = Vec::new();
+            let no_calc = self.lists[child].flags & lflag::NO_CALC_BONUS != 0;
+            for &dep in &deps {
+                let dk = (dep as u32) << 16;
+                if !self.lists[child].full.contains_key(&dk) {
+                    continue;
+                }
+                let targets: Vec<u32> = costs[dep]
+                    .op_stat
+                    .iter()
+                    .copied()
+                    .take_while(|&t| usize::from(t) < costs.len())
+                    .map(|t| u32::from(t) << 16)
+                    .collect();
+                let before: Vec<(u32, i32)> = targets.iter().map(|&tk| (tk, self.lists[child].full.get(&tk).copied().unwrap_or(0))).collect();
+                self.apply_complex(costs, child, dk, dep);
+                for (tk, old) in before {
+                    let new = self.lists[child].full.get(&tk).copied().unwrap_or(0);
+                    let delta = new.wrapping_sub(old);
+                    if delta != 0 && (!no_calc || costs.get((tk >> 16) as usize).is_some_and(|c| !c.damage_related())) {
+                        deltas.push((tk, delta));
+                    }
+                }
+            }
+            for (tk, delta) in deltas {
+                self.propagate(costs, parent, tk, delta);
+            }
         }
     }
 
@@ -829,5 +888,55 @@ impl Graph {
                 self.propagate(costs, root, k, if on { v } else { v.wrapping_neg() });
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod op45_propagation_tests {
+    use super::*;
+
+    fn synthetic_costs() -> Vec<StatCost> {
+        let mut rows = vec![vec![0u8; 0x144]; 6];
+        for r in &mut rows {
+            r[0x32..0x34].copy_from_slice(&0xFFFFu16.to_le_bytes());
+            r[0x56..0x58].copy_from_slice(&0xFFFFu16.to_le_bytes());
+            r[0x58..0x5A].copy_from_slice(&0xFFFFu16.to_le_bytes());
+            r[0x5A..0x5C].copy_from_slice(&0xFFFFu16.to_le_bytes());
+            r[0x5C..0x5E].copy_from_slice(&0xFFFFu16.to_le_bytes());
+        }
+        // stat 3: op_base (e.g. runemaster skill), stat 4: op 4 param 5 targeting stat 5 (override %).
+        rows[4][0x54] = 4;
+        rows[4][0x55] = 5;
+        rows[4][0x56..0x58].copy_from_slice(&3u16.to_le_bytes());
+        rows[4][0x58..0x5A].copy_from_slice(&5u16.to_le_bytes());
+        build_stat_costs(&rows)
+    }
+
+    #[test]
+    fn attached_ex_items_refresh_op45_when_parent_op_base_changes() {
+        let costs = synthetic_costs();
+        let mut g = Graph::new(Env::default());
+        let player = UnitRef { kind: unit_type::PLAYER, guid: 1, class_id: 4 };
+        let root = g.alloc_ex(player, 0);
+
+        // Item A carries only the op 4 source (32), attached before op_base becomes nonzero.
+        let item_a = UnitRef { kind: unit_type::ITEM, guid: 10, class_id: 1 };
+        let list_a = g.alloc_ex(item_a, 0);
+        g.set_stat(&costs, list_a, 4, 32, 0);
+        g.attach(&costs, player, list_a, true);
+        assert_eq!(g.current_stat(&costs, player, 5), 0);
+
+        // Item B carries both op_base = 4 and op 4 source = 32; attaching it updates both B (+4) and A (+4).
+        let item_b = UnitRef { kind: unit_type::ITEM, guid: 20, class_id: 1 };
+        let list_b = g.alloc_ex(item_b, 0);
+        g.set_stat(&costs, list_b, 3, 4, 0);
+        g.set_stat(&costs, list_b, 4, 32, 0);
+        g.attach(&costs, player, list_b, true);
+        assert_eq!(g.current_stat(&costs, player, 3), 4);
+        assert_eq!(g.current_stat(&costs, player, 5), 8);
+
+        // Raising op_base on player (e.g. passive state) from 4 to 12 updates both attached items to 12 each.
+        g.set_stat(&costs, root, 3, 8, 0);
+        assert_eq!(g.current_stat(&costs, player, 5), 24);
     }
 }
