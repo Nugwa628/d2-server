@@ -2333,6 +2333,7 @@ fn admit_stream(
     };
     #[cfg(feature = "quic")]
     let mut ticket = None;
+    let mut wide_states = false;
     let (socket, verified_login, session_guard, connection_slot) = if socket.is_quic() {
         let Some((socket, established)) =
             quic_admission::admit_quic(socket, quic, slot, profile, stop, deadline, catalogue)
@@ -2343,27 +2344,30 @@ fn admit_stream(
         {
             ticket = established.ticket;
         }
+        wide_states = established.wide_states;
         (socket, established.login, established.guard, established.slot)
     } else if let Some(gate) = catalogue.realm_proof.as_deref() {
         let Some(profile) = profile else {
             return reject(quic);
         };
-        let manifest = crate::mods::active_mod_manifest();
+        let manifest = negotiation::offered_manifest(profile);
         // The TLS bridge serves TCP sockets only.
         let Ok(tcp) = socket.into_tcp() else {
             return reject(quic);
         };
-        let Ok((bridged, login, guard)) =
+        let Ok((bridged, login, guard, handshake)) =
             gate.authenticate_and_bridge(tcp, profile, &manifest, stop, deadline)
         else {
             return reject(quic);
         };
+        wide_states = handshake.accepts_wide_states();
         (PeerStream::from(bridged), Some(login), Some(guard), None)
     } else {
-        if let Some(profile) = profile
-            && negotiation::negotiate(&mut socket, profile, stop, deadline).is_err()
-        {
-            return reject(quic);
+        if let Some(profile) = profile {
+            match negotiation::negotiate(&mut socket, profile, stop, deadline) {
+                Ok(handshake) => wide_states = handshake.accepts_wide_states(),
+                Err(_) => return reject(quic),
+            }
         }
         (socket, None, None, None)
     };
@@ -2381,6 +2385,7 @@ fn admit_stream(
         profile.is_some_and(|p| p.supports(d2_gs::d2r::CAP_DIFFICULTY_SCALING));
     connection.mod_protocol =
         profile.is_some_and(|p| p.supports(d2_gs::d2r::CAP_MOD_PROTOCOL));
+    connection.wide_states = wide_states;
     while Instant::now() < deadline {
         if stop.is_requested() {
             return Admission::Stopped(connection);
@@ -2839,6 +2844,7 @@ impl Session<'_> {
             self.stop_notice(application);
         } else if let Some((mut client, priming_at)) = application.egress_client(self.peer) {
             client.registration = self.registration;
+            client.wide_states = self.io.wide_states;
             self.queue_active_pongs = application.queue_active_pongs(self.peer);
             let bootstrap = match bootstrap {
                 ApplicationLoad::Ready(packets)

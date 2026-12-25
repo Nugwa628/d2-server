@@ -17,8 +17,8 @@ const DIFFICULTYLEVELS_STRIDE: usize = 0x58;
 const ITEMSTATCOST_STRIDE: usize = 0x144;
 /// Sixteen words hold up to 512 states.
 const WORDS: usize = 16;
-/// The 0xA7-0xAA wire carries `u8` state ids and ends a 0xAA list with 0xFF.
-const WIRE_STATE_LIMIT: u32 = 0xFF;
+/// First state id the 0xAA list cannot name: its ids are bytes and 0xFF ends it.
+const LIST_STATE_LIMIT: u32 = 0xFF;
 pub(crate) type StateMask = [u32; WORDS];
 /// Number of indexed state flags.
 const FLAG_BITS: u32 = 44;
@@ -420,18 +420,22 @@ fn wire_stats(rules: &StateRules, list: &StatList) -> Vec<StateStat> {
 /// the encoder accepts every message the writers build.
 fn encode(message: &StateMessage, rules: &StateRules) -> Vec<u8> {
     message
-        .to_server_message_for_profile(rules.profile, |stat| send_width(rules, stat))
+        .encode_for_profile(rules.profile, |stat| send_width(rules, stat))
         .expect("projected state stats fit their widths")
-        .encode()
 }
 
-/// The wire id of `state`, or `None` for states the `u8` opcodes cannot name.
-fn wire_state(state: u32) -> Option<u8> {
-    (state < WIRE_STATE_LIMIT).then_some(state as u8)
+/// The set message of an active state: 0xA8 with stats, 0xA7 without.
+fn set_message(unit_type: u8, unit_id: u32, state: u32, states: &UnitStates, rules: &StateRules) -> StateMessage {
+    let list = states.by_state(state).map(|i| &states.lists[i]).filter(|l| !l.stats.is_empty());
+    let state = state as u16;
+    match list {
+        Some(list) => StateMessage::Set { unit_type, unit_id, state, stats: wire_stats(rules, list) },
+        None => StateMessage::On { unit_type, unit_id, state },
+    }
 }
 
-/// Send changed states in ID order, skipping hidden states. Use 0xA8 with stats, 0xA7 without
-/// stats and 0xA9 for removal.
+/// Send changed states in ID order, skipping hidden states: set messages and 0xA9 for removal. States from
+/// 255 up take the wide form, which only the clients that accepted it receive (`Client::queue_packet`).
 pub(crate) fn delta_packets(unit_type: u8, guid: u32, states: &UnitStates, rules: &StateRules) -> Vec<Vec<u8>> {
     let mut packets = Vec::new();
     for word in 0..rules.words() {
@@ -443,15 +447,10 @@ pub(crate) fn delta_packets(unit_type: u8, guid: u32, states: &UnitStates, rules
             if !rules.valid(state) || rules.flag(state, flag::NOSEND) {
                 continue;
             }
-            let Some(state_id) = wire_state(state) else { continue };
-            let unit_id = guid;
-            let message = if !states.get(state) {
-                StateMessage::Off { unit_type, unit_id, state: state_id }
+            let message = if states.get(state) {
+                set_message(unit_type, guid, state, states, rules)
             } else {
-                match states.by_state(state).map(|i| &states.lists[i]).filter(|l| !l.stats.is_empty()) {
-                    Some(list) => StateMessage::Set { unit_type, unit_id, state: state_id, stats: wire_stats(rules, list) },
-                    None => StateMessage::On { unit_type, unit_id, state: state_id },
-                }
+                StateMessage::Off { unit_type, unit_id: guid, state: state as u16 }
             };
             packets.push(encode(&message, rules));
         }
@@ -460,9 +459,10 @@ pub(crate) fn delta_packets(unit_type: u8, guid: u32, states: &UnitStates, rules
 }
 
 /// Encode active sendable states and stats in 0xAA, terminated by 0xFF. At byte position `0xDB -
-/// 7` skip the rest of the current state word.
-pub(crate) fn list_packet(unit_type: u8, guid: u32, states: &UnitStates, rules: &StateRules) -> Vec<u8> {
+/// 7` skip the rest of the current state word. Each state from 255 up follows in its own wide message.
+pub(crate) fn list_packets(unit_type: u8, guid: u32, states: &UnitStates, rules: &StateRules) -> Vec<Vec<u8>> {
     let mut entries = Vec::new();
+    let mut wide = Vec::new();
     let mut position = 0usize;
     'words: for word in 0..rules.words() {
         let mut bits = states.active[word];
@@ -473,7 +473,10 @@ pub(crate) fn list_packet(unit_type: u8, guid: u32, states: &UnitStates, rules: 
             if !rules.valid(state) || rules.flag(state, flag::NOSEND) {
                 continue;
             }
-            let Some(state_id) = wire_state(state) else { continue };
+            if state >= LIST_STATE_LIMIT {
+                wide.push(encode(&set_message(unit_type, guid, state, states, rules), rules));
+                continue;
+            }
             if position.div_ceil(8) + 7 >= 0xDB {
                 // Only the inner loop stops. Continue with the next word.
                 continue 'words;
@@ -481,10 +484,12 @@ pub(crate) fn list_packet(unit_type: u8, guid: u32, states: &UnitStates, rules: 
             let stats = states.by_state(state).map(|i| &states.lists[i]).filter(|l| !l.stats.is_empty()).map(|list| wire_stats(rules, list));
             position +=
                 9 + stats.as_ref().map_or(0, |s| s.iter().map(|stat| stat_bits(stat, rules)).sum::<usize>() + id_bits(rules));
-            entries.push((state_id, stats));
+            entries.push((state as u16, stats));
         }
     }
-    encode(&StateMessage::All { unit_type, unit_id: guid, states: entries }, rules)
+    let mut packets = vec![encode(&StateMessage::All { unit_type, unit_id: guid, states: entries }, rules)];
+    packets.append(&mut wide);
+    packets
 }
 
 #[cfg(test)]
@@ -584,12 +589,12 @@ mod tests {
     }
 
     #[test]
-    fn list_packet_skips_nosend_and_ends_with_ff() {
+    fn list_packets_skip_nosend_and_ends_with_ff() {
         let rules = rules();
         let mut s = UnitStates::default();
         s.set(&rules, 3, true);
         s.set(&rules, 21, true);
-        let p = list_packet(1, 7, &s, &rules);
+        let [p] = <[_; 1]>::try_from(list_packets(1, 7, &s, &rules)).unwrap();
         // state 21 (8 bits), no stats (1 bit), 0xff (8 bits): 17 bits, 3 bytes.
         let mut bits = Bits::new(4);
         bits.write(21, 8);
@@ -627,7 +632,7 @@ mod tests {
         a8.extend_from_slice(&body);
         assert_eq!(packets[0], a8);
 
-        let p = list_packet(1, 7, &s, &rules);
+        let [p] = <[_; 1]>::try_from(list_packets(1, 7, &s, &rules)).unwrap();
         let mut bits = Bits::new(16);
         bits.write(11, 8);
         bits.write(1, 1);
@@ -745,21 +750,24 @@ mod tests {
     }
 
     #[test]
-    fn wire_packets_skip_states_the_u8_opcodes_cannot_name() {
+    fn states_from_255_up_take_the_wide_message() {
         let rules = wide_rules(314);
         let mut s = UnitStates::default();
         for state in [44, 254, 255, 256, 300] {
             s.set(&rules, state, true);
         }
-        let ids = |packets: &[Vec<u8>]| packets.iter().map(|p| *p.last().unwrap()).collect::<Vec<_>>();
+        let wide = |op: u8, state: u16| {
+            let [low, high] = state.to_le_bytes();
+            vec![0xEC, 0xFF, 0xFF, 8, 0, op, 1, 7, 0, 0, 0, low, high]
+        };
         let delta = delta_packets(1, 7, &s, &rules);
-        assert_eq!(delta, vec![vec![0xA7, 1, 7, 0, 0, 0, 44], vec![0xA7, 1, 7, 0, 0, 0, 254]]);
-        assert_eq!(ids(&delta), [44, 254]);
+        assert_eq!(delta[..2], [vec![0xA7, 1, 7, 0, 0, 0, 44], vec![0xA7, 1, 7, 0, 0, 0, 254]]);
+        assert_eq!(delta[2..], [wide(0xA7, 255), wide(0xA7, 256), wide(0xA7, 300)]);
         s.clear_changes();
         for state in [255, 256, 300] {
             s.set(&rules, state, false);
         }
-        assert!(delta_packets(1, 7, &s, &rules).is_empty());
+        assert_eq!(delta_packets(1, 7, &s, &rules), [wide(0xA9, 255), wide(0xA9, 256), wide(0xA9, 300)]);
         for state in [255, 256, 300] {
             s.set(&rules, state, true);
         }
@@ -772,7 +780,16 @@ mod tests {
         let body = bits.finish();
         let mut expected = vec![0xAA, 1, 7, 0, 0, 0, (body.len() + 7) as u8];
         expected.extend_from_slice(&body);
-        assert_eq!(list_packet(1, 7, &s, &rules), expected);
+        assert_eq!(list_packets(1, 7, &s, &rules), [expected, wide(0xA7, 255), wide(0xA7, 256), wide(0xA7, 300)]);
+
+        let mut list = StatList::new(2, 100, 0, 1);
+        list.state = 300;
+        list.set_stat(67, -50, 0);
+        s.attach(list);
+        let sent = list_packets(1, 7, &s, &rules);
+        let decoded = d2_gs::unit_states::decode_state_message(&sent[3], |stat| send_width(&rules, stat)).unwrap().0;
+        let stats = vec![StateStat { stat: 67, param: 0, value: -50 }];
+        assert_eq!(decoded, StateMessage::Set { unit_type: 1, unit_id: 7, state: 300, stats }, "with its stats");
     }
 
     /// Flags above 31 include both legacy and native states.

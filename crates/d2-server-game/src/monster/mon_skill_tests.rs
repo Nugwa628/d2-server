@@ -707,7 +707,7 @@ fn population_aura_reaches_later_spawns_only_on_the_periodic_pulse() {
 #[test]
 #[ignore = "requires a local Legacy Diablo II install via D2_SERVER_TEST_DATA"]
 fn blessed_aim_monster_keeps_the_passive_state_without_its_bonus() {
-    use crate::monster::states::{list_packet, send_width};
+    use crate::monster::states::{list_packets, send_width};
     use d2_gs::unit_states::{StateMessage, decode_state_message};
 
     let (mut area, ids) = class_area(2, &[], 20, &[(110, 100), (112, 100)]);
@@ -720,7 +720,7 @@ fn blessed_aim_monster_keeps_the_passive_state_without_its_bonus() {
     let rules = &area.st.rules.states;
     for id in [boss, ally] {
         let u = &area.st.units[id as usize];
-        let packet = list_packet(u.kind as u8, u.guid, &u.states, rules);
+        let packet = list_packets(u.kind as u8, u.guid, &u.states, rules).remove(0);
         let (StateMessage::All { states, .. }, _) = decode_state_message(&packet, |s| send_width(rules, s)).unwrap() else {
             panic!("expected full monster states");
         };
@@ -2423,7 +2423,7 @@ fn do91_lethal_hit_finishes_the_spawn_and_releases_death() {
             decode_state_message(packet, |s| crate::monster::states::send_width(rules, s)).unwrap().0
         }).collect();
         assert_eq!(deltas, [STATE_UNINTERRUPTABLE, STATE_DEATH_DELAY].map(|state| StateMessage::Off {
-            unit_type: UNIT_MONSTER as u8, unit_id: guid, state: state as u8,
+            unit_type: UNIT_MONSTER as u8, unit_id: guid, state: state as u16,
         }));
     }
 }
@@ -3322,7 +3322,7 @@ fn do129_imp_attach_states_and_host_death() {
         let host_sent = state_messages(&mut area, host);
         assert_eq!(host_sent, vec![set98(host_guid, imp_guid)], "{how}");
 
-        let off = |guid: u32, state: u8| M::Off { unit_type: UNIT_MONSTER as u8, unit_id: guid, state };
+        let off = |guid: u32, state: u16| M::Off { unit_type: UNIT_MONSTER as u8, unit_id: guid, state };
         match how {
             "jump" => {
                 area.st.units[imp as usize].target = Some(PLAYER);

@@ -5296,7 +5296,7 @@ mod player_reveal_tests {
         let profile = DataProfile::D2r34Extended;
         let (mut game, area, mut players) = fixture();
         game.clients[1].data_profile = profile;
-        for (label, state_list) in [("live list", Some(vec![0xAA, 0, 11, 0, 0, 0, 8, 0xFF])), ("empty fallback", None)] {
+        for (label, state_list) in [("live list", Some(vec![vec![0xAA, 0, 11, 0, 0, 0, 8, 0xFF]])), ("empty fallback", None)] {
             players[0].state_list = state_list;
             let bytes = transition::player_init(&game, Some(&area), &players, 0, 1).concat();
             let mut rest = bytes.as_slice();

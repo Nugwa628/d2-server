@@ -14,7 +14,7 @@ enum Update {
     Death(u32),
     Source(u32),
     Attached(u32),
-    Off(u32, u8),
+    Off(u32, u16),
     Object,
 }
 

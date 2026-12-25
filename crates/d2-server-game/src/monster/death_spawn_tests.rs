@@ -31,7 +31,7 @@ fn do133_host_death_spawns_one_level_variant_after_caster_death() {
     assert_eq!((list.skill, list.skill_level, list.expire), (IMPREGNATE as u32, 3, Expire::DeathSpawn));
     assert_eq!((list.flags, list.timeout), (0, 0));
     assert!(list.stats.is_empty());
-    assert!(state_messages(&mut area, host).contains(&StateMessage::On { unit_type: UNIT_MONSTER as u8, unit_id: guid, state: PREGNANT as u8 }));
+    assert!(state_messages(&mut area, host).contains(&StateMessage::On { unit_type: UNIT_MONSTER as u8, unit_id: guid, state: PREGNANT as u16 }));
 
     area.with_ctx(|c| c.kill_monster_by(caster, None, true));
     assert_eq!(area.st.units[caster as usize].mode, mode::DEATH);
@@ -44,7 +44,7 @@ fn do133_host_death_spawns_one_level_variant_after_caster_death() {
         assert!(!c.u(host).state(PREGNANT));
         assert!(c.u(host).states.by_state(PREGNANT).is_none());
     });
-    assert!(state_messages(&mut area, host).contains(&StateMessage::Off { unit_type: UNIT_MONSTER as u8, unit_id: guid, state: PREGNANT as u8 }));
+    assert!(state_messages(&mut area, host).contains(&StateMessage::Off { unit_type: UNIT_MONSTER as u8, unit_id: guid, state: PREGNANT as u16 }));
     let worms = monsters_of(&area, WORM + 1);
     assert_eq!(worms.len(), 1);
     let worm = worms[0];

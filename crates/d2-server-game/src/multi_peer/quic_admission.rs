@@ -124,6 +124,7 @@ pub(super) struct Established {
     pub login: Option<VerifiedLogin>,
     pub guard: Option<ActiveSessionGuard>,
     pub slot: Option<ConnectionSlot>,
+    pub wide_states: bool,
     #[cfg(feature = "quic")]
     pub ticket: Option<TicketSeat>,
 }
@@ -176,11 +177,13 @@ fn establish(
             conn.close(TICKET_REJECTED_CODE, b"ticket refused");
             return None;
         }
+        let wide_states = admission.mod_handshake.accepts_wide_states();
         let QuicAdmission { login, session_guard, manifest_digest, .. } = admission;
         return Some(Established {
             login: Some(login),
             guard: Some(session_guard),
             slot: None,
+            wide_states,
             ticket: Some(TicketSeat { claim, manifest_digest }),
         });
     }
@@ -194,16 +197,21 @@ fn establish(
             login: Some(admission.login),
             guard: Some(admission.session_guard),
             slot: None,
+            wide_states: admission.mod_handshake.accepts_wide_states(),
             ticket: None,
         });
     }
-    if let Some(profile) = profile
-        && let Err(error) = super::negotiation::negotiate(socket, profile, stop, deadline)
-    {
-        crate::realm_proof::drain_rejection(socket, &error, deadline);
-        return None;
+    let mut wide_states = false;
+    if let Some(profile) = profile {
+        match super::negotiation::negotiate(socket, profile, stop, deadline) {
+            Ok(handshake) => wide_states = handshake.accepts_wide_states(),
+            Err(error) => {
+                crate::realm_proof::drain_rejection(socket, &error, deadline);
+                return None;
+            }
+        }
     }
-    Some(Established { login: None, guard: None, slot, ticket: None })
+    Some(Established { login: None, guard: None, slot, wide_states, ticket: None })
 }
 
 /// Without the `quic` feature no peer is a QUIC peer.
@@ -231,7 +239,7 @@ pub(super) fn negotiate_after_preface(
     stop: &StopHandle,
     deadline: Instant,
 ) -> io::Result<QuicAdmission> {
-    let manifest = crate::mods::active_mod_manifest();
+    let manifest = super::negotiation::offered_manifest(profile);
     let admission = gate.authenticate_quic(stream, conn, profile, &manifest, stop, deadline)?;
     Ok(QuicAdmission { session_guard: admission.session_guard.holding(slot), ..admission })
 }

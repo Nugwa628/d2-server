@@ -845,7 +845,7 @@ impl PreparedResidentStateStatSpec {
                 .to_server_message(|id| (id == stat.stat).then_some(width))
                 .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))
         };
-        let unit_id = unit_id.get();
+        let (unit_id, state) = (unit_id.get(), u16::from(state));
         Ok(PreparedResidentStateStatPackets {
             activation: encode(StateMessage::Set {
                 unit_type: UNIT_MONSTER,
@@ -1489,7 +1489,7 @@ impl PairedRoomResident {
                                     state_packet(StateMessage::All {
                                         unit_type: UNIT_MONSTER,
                                         unit_id: unit_id.get(),
-                                        states: vec![(state, None)],
+                                        states: vec![(u16::from(state), None)],
                                     })
                                 },
                                 |packets| packets.snapshot.clone(),
@@ -1504,7 +1504,7 @@ impl PairedRoomResident {
                             state_packet(StateMessage::On {
                                 unit_type: UNIT_MONSTER,
                                 unit_id: unit_id.get(),
-                                state,
+                                state: u16::from(state),
                             })
                         },
                         |packets| packets.activation.clone(),
@@ -1515,7 +1515,7 @@ impl PairedRoomResident {
                     state_packet(StateMessage::Off {
                         unit_type: UNIT_MONSTER,
                         unit_id: unit_id.get(),
-                        state,
+                        state: u16::from(state),
                     }),
                 ),
                 ResidentChange::Withdraw => recipient.push(
