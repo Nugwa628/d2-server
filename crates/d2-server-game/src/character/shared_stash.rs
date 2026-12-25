@@ -122,6 +122,13 @@ fn local_grid_bounds(tables: &ItemTables, inv: &Inventory, class: u8) -> ((u8, u
     (backpack, personal)
 }
 
+fn item_code_str(r: &Record) -> String {
+    item_code(&r.item)
+        .ok()
+        .and_then(|bytes| std::str::from_utf8(&bytes).ok().map(|s| s.trim().to_owned()))
+        .unwrap_or_else(|| "?".to_owned())
+}
+
 fn material(tables: &ItemTables, r: &Record) -> io::Result<Option<u16>> {
     let id = class(tables, r)?;
     if !tables.advanced_stash_stackable(id) || !r.socketed.is_empty() {
@@ -653,22 +660,31 @@ impl Draft {
         from: Slot,
         to: Option<Slot>,
         count: u32,
-    ) -> io::Result<bool> {
-        if Some(from) == to || (from.tab != Tab::Materials && count != 0) || (to.is_none() && !matches!(from.tab, Tab::Backpack | Tab::Personal)) {
-            return Ok(false);
+    ) -> io::Result<Result<(), String>> {
+        if Some(from) == to {
+            return Ok(Err("source and destination slots are identical".into()));
         }
-        let Some(items) = self.items(from.tab) else { return Ok(false) };
+        if from.tab != Tab::Materials && count != 0 {
+            return Ok(Err(format!("split count {count} is only valid from materials tab")));
+        }
+        if to.is_none() && !matches!(from.tab, Tab::Backpack | Tab::Personal) {
+            return Ok(Err(format!("deposit source {:?} must be backpack or personal", from.tab)));
+        }
+        let Some(items) = self.items(from.tab) else {
+            return Ok(Err(format!("unknown source tab {:?}", from.tab)));
+        };
         let Some(index) = items.iter().position(|r| match from.material_class() {
             Some(id) => class(tables, r).ok() == Some(i32::from(id)),
             None => position(r).ok() == Some((from.x, from.y)),
         }) else {
-            return Ok(false);
+            return Ok(Err(format!("no item at source slot {from:?}")));
         };
         let mut r = items[index].clone();
+        let code = item_code_str(&r);
         let available = u32::from(stack_count(&r.item)?.unwrap_or(1).max(1));
         let take = if count == 0 { available } else { count };
         if take > available {
-            return Ok(false);
+            return Ok(Err(format!("requested count {take} exceeds available {available} for '{code}'")));
         }
         if take == available {
             items.remove(index);
@@ -681,35 +697,46 @@ impl Draft {
             set_stack_count(&mut r.item, Some(0))?;
         }
         let Some(to) = to.or_else(|| id.map(Slot::material)) else {
-            return Ok(false);
+            let why = if !r.socketed.is_empty() {
+                format!("item '{code}' has socketed fillers")
+            } else {
+                format!("item '{code}' is not advanced-stash stackable in active tables")
+            };
+            return Ok(Err(why));
         };
         if !self.writable(to.tab) {
-            return Ok(false);
+            return Ok(Err(format!("destination tab {:?} is withdraw-only", to.tab)));
         }
         if let Tab::Shared(page) = to.tab {
             if let Some(filter) = filters.get(usize::from(page)) {
                 if !filter.permits_class(tables, class(tables, &r)?)? {
-                    return Ok(false);
+                    return Ok(Err(format!("shared page {page} filter refuses item '{code}'")));
                 }
             }
         }
         let dest_bounds = self.tab_bounds(to.tab);
-        let Some(dest) = self.items(to.tab) else { return Ok(false) };
+        let Some(dest) = self.items(to.tab) else {
+            return Ok(Err(format!("unknown destination tab {:?}", to.tab)));
+        };
         if let Some(key) = to.material_class() {
             if Some(key) != id || from.tab == Tab::Materials {
-                return Ok(false);
+                return Ok(Err(format!("material destination class {key} does not match '{code}'")));
             }
             place(&mut r, to.tab, 0, 0)?;
             if let Some(existing) = dest.iter_mut().find(|e| class(tables, e).ok() == Some(i32::from(key))) {
-                let Some(next) = stack_count(&existing.item)?.filter(|&n| n < MATERIAL_LIMIT).map(|n| n + 1) else {
-                    return Ok(false);
+                let held = stack_count(&existing.item)?;
+                let Some(next) = held.filter(|&n| n < MATERIAL_LIMIT).map(|n| n + 1) else {
+                    return Ok(Err(format!(
+                        "material stack '{code}' is full ({}/{MATERIAL_LIMIT})",
+                        held.unwrap_or(0)
+                    )));
                 };
                 // A counted stack has only one copy of the metadata. Never discard a differing unit.
                 let mut sample = existing.clone();
                 place(&mut sample, to.tab, 0, 0)?;
                 set_stack_count(&mut sample.item, stack_count(&r.item)?)?;
                 if sample != r {
-                    return Ok(false);
+                    return Ok(Err(format!("material '{code}' metadata differs from existing stack")));
                 }
                 set_stack_count(&mut existing.item, Some(next))?;
             } else {
@@ -719,32 +746,39 @@ impl Draft {
         } else {
             let grid = Grid::load(tables, dest, to.tab, dest_bounds)?;
             let mut grid = self.block(to.tab, grid)?;
-            let Some(dest) = self.items(to.tab) else { return Ok(false) };
+            let Some(dest) = self.items(to.tab) else {
+                return Ok(Err(format!("unknown destination tab {:?}", to.tab)));
+            };
             let size = shape(tables, &r)?;
             if !grid.reserve((to.x, to.y), size, dest_bounds) {
-                return Ok(false);
+                return Ok(Err(format!(
+                    "destination {:?} ({},{}) occupied or outside {}x{} for '{}' ({}x{})",
+                    to.tab, to.x, to.y, dest_bounds.0, dest_bounds.1, code, size.0, size.1
+                )));
             }
             // Ordinary grids store individual units. Anchor the first at the requested cell.
             place(&mut r, to.tab, to.x, to.y)?;
             dest.push(r.clone());
             for _ in 1..take {
-                let Some((x, y)) = grid.first(size, dest_bounds) else { return Ok(false) };
+                let Some((x, y)) = grid.first(size, dest_bounds) else {
+                    return Ok(Err(format!("destination {:?} has no room for split stack of '{code}'", to.tab)));
+                };
                 place(&mut r, to.tab, x, y)?;
                 dest.push(r.clone());
             }
         }
-        Ok(true)
+        Ok(Ok(()))
     }
 
-    fn edit(&mut self, tables: &ItemTables, filters: &[named_tabs::ItemFilter], action: Action) -> io::Result<bool> {
+    fn edit(&mut self, tables: &ItemTables, filters: &[named_tabs::ItemFilter], action: Action) -> io::Result<Result<(), String>> {
         self.local_moves.clear();
         match action {
             Action::Move { from, to, count } => {
-                let moved = self.transfer(tables, filters, from, Some(to), count)?;
-                if moved && [from.tab, to.tab].into_iter().all(|tab| matches!(tab, Tab::Backpack | Tab::Personal)) {
+                let result = self.transfer(tables, filters, from, Some(to), count)?;
+                if result.is_ok() && [from.tab, to.tab].into_iter().all(|tab| matches!(tab, Tab::Backpack | Tab::Personal)) {
                     self.local_moves.push((from, to));
                 }
-                Ok(moved)
+                Ok(result)
             }
             Action::Deposit { from } => self.transfer(tables, filters, from, None, 0),
             Action::DepositAll => {
@@ -755,20 +789,25 @@ impl Draft {
                         sources.push(Slot { tab: Tab::Backpack, x, y });
                     }
                 }
+                if sources.is_empty() {
+                    return Ok(Err("no advanced-stash stackable items in backpack".into()));
+                }
                 for &from in &sources {
-                    if !self.transfer(tables, filters, from, None, 0)? {
-                        return Ok(false);
+                    if let Err(reason) = self.transfer(tables, filters, from, None, 0)? {
+                        return Ok(Err(reason));
                     }
                 }
-                Ok(!sources.is_empty())
+                Ok(Ok(()))
             }
             Action::Sort { tab } => {
                 if !self.writable(tab) {
-                    return Ok(false);
+                    return Ok(Err(format!("tab {tab:?} is withdraw-only")));
                 }
                 let tab_bounds = self.tab_bounds(tab);
                 let mut grid = self.block(tab, Grid::default())?;
-                let Some(items) = self.items(tab) else { return Ok(false) };
+                let Some(items) = self.items(tab) else {
+                    return Ok(Err(format!("unknown tab {tab:?}")));
+                };
                 let mut order = Vec::new();
                 for r in items.drain(..) {
                     let size = shape(tables, &r)?;
@@ -779,7 +818,9 @@ impl Draft {
                 let mut moves = Vec::new();
                 for (_, _, size, mut r) in order {
                     if tab != Tab::Materials {
-                        let Some((x, y)) = grid.first(size, tab_bounds) else { return Ok(false) };
+                        let Some((x, y)) = grid.first(size, tab_bounds) else {
+                            return Ok(Err(format!("tab {tab:?} could not fit sorted items")));
+                        };
                         let (old_x, old_y) = position(&r)?;
                         if matches!(tab, Tab::Backpack | Tab::Personal) && (old_x, old_y) != (x, y) {
                             moves.push((Slot { tab, x: old_x, y: old_y }, Slot { tab, x, y }));
@@ -789,9 +830,9 @@ impl Draft {
                     items.push(r);
                 }
                 self.local_moves = moves;
-                Ok(true)
+                Ok(Ok(()))
             }
-            Action::Gold { .. } | Action::Reward { .. } => Ok(false),
+            Action::Gold { .. } | Action::Reward { .. } => Ok(Err("unsupported stash draft action".into())),
         }
     }
 
@@ -894,48 +935,66 @@ impl LiveWorld {
         validate(&loot.data.tables, save, stash)
     }
 
-    fn stash_session_ready(&self, index: usize, inv: &Inventory) -> Option<(i32, i32)> {
-        let slot = self.slots[index].as_ref()?;
-        if self.game.clients[index].connection_state != super::STATE_IN_GAME
-            || self.travel_pending(index)
-            || self.disconnects.iter().any(|&(peer, _)| peer == slot.peer)
-            || slot.pending_sale.is_some()
-            || slot.terminal_save_taken
-            || slot.cutscene_pending
+    fn stash_session_ready(&self, index: usize, inv: &Inventory) -> Result<(i32, i32), &'static str> {
+        let slot = self.slots[index].as_ref().ok_or("missing player slot")?;
+        if self.game.clients[index].connection_state != super::STATE_IN_GAME {
+            return Err("player not in game");
+        }
+        if self.travel_pending(index) || slot.cutscene_pending {
+            return Err("travel or cutscene pending");
+        }
+        if self.disconnects.iter().any(|&(peer, _)| peer == slot.peer) || slot.terminal_save_taken {
+            return Err("player leaving game");
+        }
+        if slot.pending_sale.is_some()
             || inv.trade_busy()
             || inv.trade.native_backup.is_some()
             || inv.trade.gate.partner.is_some()
             || inv.trade.gate.settling
             || !inv.trade.requests.is_empty()
             || self.trade.interaction(index).is_some()
-            || !self.area.player_packet_gate(index, 0x19)
         {
-            return None;
+            return Err("trade or interaction in progress");
         }
-        let unit = self.area.st.units.iter().find(|u| u.client == Some(index))?;
+        if !self.area.player_packet_gate(index, 0x19) {
+            return Err("player action gated");
+        }
+        let unit = self.area.st.units.iter().find(|u| u.client == Some(index)).ok_or("missing player unit")?;
         if unit.guid != self.game.clients[index].guid || matches!(unit.mode, pmode::DEATH | pmode::DEAD) {
-            return None;
+            return Err("player is dead");
         }
-        Some((unit.stat(stat::LEVEL), unit.base_stats().get(&STAT_GOLDBANK).copied().unwrap_or(0)))
+        Ok((unit.stat(stat::LEVEL), unit.base_stats().get(&STAT_GOLDBANK).copied().unwrap_or(0)))
     }
 
     pub(super) fn stash_access(&self, index: usize, inv: &Inventory) -> Option<(i32, i32)> {
+        self.stash_access_checked(index, inv).ok()
+    }
+
+    fn stash_access_checked(&self, index: usize, inv: &Inventory) -> Result<(i32, i32), &'static str> {
         let ready = self.stash_session_ready(index, inv)?;
         let world = &self.act_slot(self.client_act(index)).world;
-        let object = world.object(world.interact_info(index)?)?;
-        let unit = self.area.st.units.iter().find(|u| u.client == Some(index))?;
+        let object = world
+            .interact_info(index)
+            .and_then(|guid| world.object(guid))
+            .ok_or("stash chest not open")?;
+        let unit = self.area.st.units.iter().find(|u| u.client == Some(index)).ok_or("missing player unit")?;
         let map = &self.area.st.map;
-        let room = map.room_at_near(Some(unit.room? as usize), unit.pos.0, unit.pos.1)?;
-        let local = world.local_room(room)?;
-        if object.class != 0x10b
-            || world.rooms.get(object.room)?.level != world.town_level
-            || !map.room_in_town(Some(room))
-            || (local != object.room && !world.near(local).contains(&object.room))
+        let room = map
+            .room_at_near(Some(unit.room.ok_or("player room unknown")? as usize), unit.pos.0, unit.pos.1)
+            .ok_or("player room unknown")?;
+        let local = world.local_room(room).ok_or("player room unknown")?;
+        if object.class != 0x10b {
+            return Err("active interaction is not a stash chest");
+        }
+        if world.rooms.get(object.room).is_none_or(|r| r.level != world.town_level) || !map.room_in_town(Some(room)) {
+            return Err("stash chest is not in town");
+        }
+        if (local != object.room && !world.near(local).contains(&object.room))
             || distance_to_xy(unit.pos, object.position[0], object.position[1]) >= 0x33
         {
-            return None;
+            return Err("too far from town stash");
         }
-        Some(ready)
+        Ok(ready)
     }
 
     fn stash_checkpoint(&mut self, index: usize, peer: Peer, inventory: &Inventory, bank: i32) -> io::Result<()> {
@@ -967,9 +1026,13 @@ impl LiveWorld {
 
     fn apply_shared_stash_inner(&mut self, peer: Peer, stash: &mut Stash, action: Action, require_open: bool) -> io::Result<bool> {
         let (index, inv, save) = self.stash_owner(peer)?;
-        let access = if require_open { self.stash_access(index, inv) } else { self.stash_session_ready(index, inv) };
-        let Some((level, personal)) = access else {
-            return Ok(false);
+        let access = if require_open { self.stash_access_checked(index, inv) } else { self.stash_session_ready(index, inv) };
+        let (level, personal) = match access {
+            Ok(ready) => ready,
+            Err(reason) => {
+                eprintln!("shared stash: client {index} refused {action:?}: {reason}");
+                return Ok(false);
+            }
         };
         let loot = self.area.st.loot.as_ref().expect("checked stash inventory");
         let tables = &loot.data.tables;
@@ -978,18 +1041,24 @@ impl LiveWorld {
             let mut page = match tab {
                 Tab::Shared(i) => {
                     let Some(page) = stash.pages.get_mut(usize::from(i)) else {
+                        eprintln!("shared stash: client {index} refused {action:?}: unknown shared page {i}");
                         return Ok(false);
                     };
                     if amount > 0 && page.withdraw_only() {
+                        eprintln!("shared stash: client {index} refused {action:?}: shared page {i} is withdraw-only");
                         return Ok(false);
                     }
                     Some(page)
                 }
                 Tab::Personal => None,
-                _ => return Ok(false),
+                _ => {
+                    eprintln!("shared stash: client {index} refused {action:?}: invalid gold tab {tab:?}");
+                    return Ok(false);
+                }
             };
             let bank = page.as_ref().map_or(personal, |p| p.gold as i32);
             let Some((gold, stored)) = balances(inv.gold, bank, amount, level) else {
+                eprintln!("shared stash: client {index} refused {action:?}: gold balance out of bounds (carried={}, bank={bank})", inv.gold);
                 return Ok(false);
             };
             let mut staged = inv.clone();
@@ -1022,7 +1091,8 @@ impl LiveWorld {
         };
         draft.block(Tab::Backpack, Grid::load(tables, &draft.backpack, Tab::Backpack, backpack_bounds)?)?;
         draft.block(Tab::Personal, Grid::load(tables, &draft.personal, Tab::Personal, personal_bounds)?)?;
-        if !draft.edit(tables, &self.stash_filters, action)? {
+        if let Err(reason) = draft.edit(tables, &self.stash_filters, action)? {
+            eprintln!("shared stash: client {index} refused {action:?}: {reason}");
             return Ok(false);
         }
         validate(tables, save, &draft.stash)?;
@@ -1042,6 +1112,7 @@ impl LiveWorld {
         }
         if draft.local_moves.is_empty() && removed.is_empty() && added.is_empty() {
             if *stash == draft.stash {
+                eprintln!("shared stash: client {index} refused {action:?}: no-op stash edit");
                 return Ok(false);
             }
             self.stash_checkpoint(index, peer, &staged, personal)?;
@@ -1063,6 +1134,7 @@ impl LiveWorld {
             let personal = staged.items.iter().any(|i| i.guid == guid && i.page == 4);
             let previous = personal.then(|| std::mem::take(&mut staged.skills));
             if probe.take_item_to_cursor(index, guid, true, true, false).is_err() {
+                eprintln!("shared stash: client {index} refused {action:?}: could not remove item {guid} from inventory");
                 return Ok(false);
             }
             if let Some(skills) = previous {
@@ -1075,6 +1147,7 @@ impl LiveWorld {
         let start = probe.inventory(index).items.len();
         let trees: Vec<_> = added.iter().map(|r| r.tree()).collect();
         if probe.restore_loaded(index, &trees, inv.gold, owner).len() != added.len() {
+            eprintln!("shared stash: client {index} refused {action:?}: could not restore transferred item into inventory");
             return Ok(false);
         }
         let result = probe.inventory(index);
@@ -1200,24 +1273,135 @@ mod tests {
             blocked: Vec::new(),
             local_moves: Vec::new(),
         };
-        assert!(draft.edit(&tables, &[], Action::DepositAll).unwrap());
+        assert!(draft.edit(&tables, &[], Action::DepositAll).unwrap().is_ok());
         assert_eq!(draft.backpack, [stored(b"cap ", 1, 2)]);
         assert_eq!(draft.personal.len(), 1);
         let personal = Slot { tab: Tab::Personal, x: 0, y: 0 };
-        assert!(draft.edit(&tables, &[], Action::Deposit { from: personal }).unwrap());
+        assert!(draft.edit(&tables, &[], Action::Deposit { from: personal }).unwrap().is_ok());
         let from = Slot::material(2);
         let to = Slot { tab: Tab::Shared(4), x: 9, y: 9 };
-        assert!(!draft.edit(&tables, &[], Action::Move { from: Slot::material(258), to, count: 1 }).unwrap());
-        assert!(!draft.edit(&tables, &[], Action::Move { from, to, count: 4 }).unwrap());
-        assert!(draft.edit(&tables, &[], Action::Move { from, to, count: 2 }).unwrap());
+        assert!(draft.edit(&tables, &[], Action::Move { from: Slot::material(258), to, count: 1 }).unwrap().is_err());
+        assert!(draft.edit(&tables, &[], Action::Move { from, to, count: 4 }).unwrap().is_err());
+        assert!(draft.edit(&tables, &[], Action::Move { from, to, count: 2 }).unwrap().is_ok());
         assert_eq!(draft.stash.pages[4].items.len(), 2);
         assert_eq!(draft.stash.materials.projection().unwrap()[0].count, 1);
-        assert!(draft.edit(&tables, &[], Action::Move { from, to: personal, count: 0 }).unwrap());
+        assert!(draft.edit(&tables, &[], Action::Move { from, to: personal, count: 0 }).unwrap().is_ok());
         assert!(draft.stash.materials.items.is_empty());
         assert_eq!(draft.personal, [stored(b"r01 ", 5, 0)]);
         draft.personal.push(stored(b"axe ", 5, 3));
-        assert!(draft.edit(&tables, &[], Action::Sort { tab: Tab::Personal }).unwrap());
+        assert!(draft.edit(&tables, &[], Action::Sort { tab: Tab::Personal }).unwrap().is_ok());
         assert_eq!(draft.personal, [stored(b"axe ", 5, 0), stored(b"r01 ", 5, 2)]);
+    }
+
+    #[test]
+    fn stash_refusals_report_reasons_and_stackable_materials_deposit_across_tall_bags() {
+        let row = |code: &[u8; 4], w, h| {
+            let mut bytes = vec![0; ITEMS_STRIDE];
+            bytes[0x80..0x84].copy_from_slice(code);
+            bytes[0x10f..=0x110].copy_from_slice(&[w, h]);
+            ItemRow(bytes)
+        };
+        let codes: [([u8; 4], &str, u8, u8); 6] = [
+            (*b"r01 ", "r01", 1, 1),
+            (*b"gcv ", "gcv", 1, 1),
+            (*b"!@B ", "!@B", 1, 1),
+            (*b"q@q ", "q@q", 1, 1),
+            (*b"A0+ ", "A0+", 1, 2),
+            (*b"&01 ", "&01", 1, 1),
+        ];
+        let make_tables = |stackable: bool| {
+            let mut items = vec![row(b"axe ", 2, 3), row(b"cap ", 2, 2)];
+            items.extend(codes.iter().map(|(c, _, w, h)| row(c, *w, *h)));
+            let mut tables = ItemTables::synthetic(items, vec![], vec![]);
+            tables.weapons = 1;
+            tables.armor = 1;
+            tables.load_native_items(&[0; 4]).unwrap();
+            let flag = if stackable { "1" } else { "0" };
+            let misc = format!(
+                "code\tAdvancedStashStackable\r\n{}",
+                codes.iter().map(|(_, s, _, _)| format!("{s}\t{flag}\r\n")).collect::<String>()
+            );
+            let mut source = |file: &str| {
+                let rows = match file {
+                    "weapons.txt" => "code\tAdvancedStashStackable\r\naxe\t0\r\n".to_owned(),
+                    "armor.txt" => "code\tAdvancedStashStackable\r\ncap\t0\r\n".to_owned(),
+                    "misc.txt" => misc.clone(),
+                    _ => "*comment\r\nrow\r\n".to_owned(),
+                };
+                Some(rows.into_bytes())
+            };
+            let compiled = crate::data_tables::compile_native(&mut source, &|_| 0);
+            tables.load_native_stash_flags(&mut |name| Ok(compiled.bins[name.rsplit('\\').next().unwrap()].clone())).unwrap();
+            tables
+        };
+        let at = |code: &[u8; 4], x: u8, y: u8| {
+            let mut r = stored(code, 1, x);
+            r.item.stored.as_mut().unwrap().y = y;
+            set_stack_count(&mut r.item, None).unwrap();
+            r
+        };
+
+        // Base-bank tables (editions 1 & 2) have no AdvancedStashStackable items: deposit refuses with reason, grid move works.
+        let base_tables = make_tables(false);
+        let mut base_draft = Draft {
+            backpack: vec![at(b"r01 ", 1, 5)],
+            personal: vec![],
+            backpack_bounds: (10, 6),
+            personal_bounds: (10, 10),
+            stash: Stash::empty(),
+            blocked: Vec::new(),
+            local_moves: Vec::new(),
+        };
+        let bag_slot = Slot { tab: Tab::Backpack, x: 1, y: 5 };
+        let why = base_draft.edit(&base_tables, &[], Action::Deposit { from: bag_slot }).unwrap().unwrap_err();
+        assert!(why.contains("not advanced-stash stackable"), "unexpected refusal: {why}");
+        let mut grid_draft = Draft {
+            backpack: vec![at(b"r01 ", 1, 5)],
+            personal: vec![],
+            backpack_bounds: (10, 6),
+            personal_bounds: (10, 10),
+            stash: Stash::empty(),
+            blocked: Vec::new(),
+            local_moves: Vec::new(),
+        };
+        let shared = Slot { tab: Tab::Shared(0), x: 0, y: 0 };
+        assert!(grid_draft.edit(&base_tables, &[], Action::Move { from: bag_slot, to: shared, count: 0 }).unwrap().is_ok());
+        assert!(grid_draft.backpack.is_empty() && grid_draft.stash.pages[0].items.len() == 1);
+
+        // Edition-3 tables accept runes, gems and custom-code materials from tall bag rows up to 99, then refuse cleanly.
+        let rotw_tables = make_tables(true);
+        let mut rotw = Draft {
+            backpack: codes
+                .iter()
+                .enumerate()
+                .map(|(i, (c, _, _, h))| at(c, i as u8, if *h == 2 { 4 } else { 5 }))
+                .collect(),
+            personal: vec![],
+            backpack_bounds: (10, 6),
+            personal_bounds: (10, 10),
+            stash: Stash::empty(),
+            blocked: Vec::new(),
+            local_moves: Vec::new(),
+        };
+        for (i, (_, _, _, h)) in codes.iter().enumerate() {
+            let from = Slot { tab: Tab::Backpack, x: i as u8, y: if *h == 2 { 4 } else { 5 } };
+            assert!(rotw.edit(&rotw_tables, &[], Action::Deposit { from }).unwrap().is_ok());
+        }
+        assert!(rotw.backpack.is_empty());
+        assert_eq!(rotw.stash.materials.items.len(), codes.len());
+
+        // Deposit at 99 is refused with a clear stack-full reason; withdraw back to row 5 succeeds.
+        set_stack_count(&mut rotw.stash.materials.items[0].item, Some(MATERIAL_LIMIT)).unwrap();
+        rotw.backpack.push(at(b"r01 ", 3, 5));
+        let full_err = rotw
+            .edit(&rotw_tables, &[], Action::Deposit { from: Slot { tab: Tab::Backpack, x: 3, y: 5 } })
+            .unwrap()
+            .unwrap_err();
+        assert!(full_err.contains("is full (99/99)"), "unexpected full-stack refusal: {full_err}");
+        let withdraw_to = Slot { tab: Tab::Backpack, x: 4, y: 5 };
+        assert!(rotw.edit(&rotw_tables, &[], Action::Move { from: Slot::material(2), to: withdraw_to, count: 1 }).unwrap().is_ok());
+        assert_eq!(rotw.stash.materials.projection().unwrap()[0].count, 98);
+        assert_eq!(position(&rotw.backpack[0]).unwrap(), (4, 5));
     }
 
     #[test]
@@ -1235,13 +1419,13 @@ mod tests {
                     local_moves: Vec::new(),
                 };
                 let (bag, cell) = (Slot { tab: Tab::Backpack, x: 0, y }, Slot { tab, x: 7, y: 0 });
-                assert!(!draft.edit(&tables, &[], Action::Move { from: bag, to: cell, count: 0 }).unwrap(), "empty cell in row {y} of {rows}");
+                assert!(draft.edit(&tables, &[], Action::Move { from: bag, to: cell, count: 0 }).unwrap().is_err(), "empty cell in row {y} of {rows}");
                 draft.items(tab).unwrap().push(stored(b"r01 ", 5, 7));
-                assert_eq!(draft.edit(&tables, &[], Action::Move { from: cell, to: bag, count: 0 }).unwrap(), y < rows, "to row {y} of {rows}");
+                assert_eq!(draft.edit(&tables, &[], Action::Move { from: cell, to: bag, count: 0 }).unwrap().is_ok(), y < rows, "to row {y} of {rows}");
                 if y < rows {
                     assert_eq!(position(&draft.backpack[0]).unwrap(), (0, y));
                     draft.local_moves.clear();
-                    assert!(draft.edit(&tables, &[], Action::Move { from: bag, to: cell, count: 0 }).unwrap(), "from row {y} of {rows}");
+                    assert!(draft.edit(&tables, &[], Action::Move { from: bag, to: cell, count: 0 }).unwrap().is_ok(), "from row {y} of {rows}");
                     assert_eq!(position(&draft.items(tab).unwrap()[0]).unwrap(), (7, 0));
                 }
             }
@@ -1272,11 +1456,11 @@ mod tests {
         };
         let tab = Tab::Shared(0);
         assert!(!draft.writable(tab));
-        assert!(!draft.edit(&tables, &[], Action::Sort { tab }).unwrap());
+        assert!(draft.edit(&tables, &[], Action::Sort { tab }).unwrap().is_err());
         draft.stash.pages[0].items.push(stored(b"cap ", 5, 0));
         let from = Slot { tab, x: 0, y: 0 };
         let to = Slot { tab: Tab::Personal, x: 8, y: 8 };
-        assert!(draft.edit(&tables, &[], Action::Move { from, to, count: 0 }).unwrap());
+        assert!(draft.edit(&tables, &[], Action::Move { from, to, count: 0 }).unwrap().is_ok());
         assert!(draft.stash.pages[0].items.is_empty());
         assert_eq!(position(&draft.personal[0]).unwrap(), (8, 8));
     }
@@ -1659,23 +1843,23 @@ mod named_tab_tests {
 
         // Prohibited items from backpack or personal stash are refused without mutating destination.
         let mut draft = make_draft();
-        assert!(!draft.edit(&tables, &filters, Action::Move { from: potion_in_pack, to: restricted, count: 0 }).unwrap());
+        assert!(draft.edit(&tables, &filters, Action::Move { from: potion_in_pack, to: restricted, count: 0 }).unwrap().is_err());
         assert!(draft.stash.pages[1].items.is_empty());
         let mut draft = make_draft();
-        assert!(!draft.edit(&tables, &filters, Action::Move { from: axe_in_personal, to: restricted, count: 0 }).unwrap());
+        assert!(draft.edit(&tables, &filters, Action::Move { from: axe_in_personal, to: restricted, count: 0 }).unwrap().is_err());
         assert!(draft.stash.pages[1].items.is_empty());
 
         // Moving a prohibited item from an open shared tab into a restricted tab is also refused.
         let mut draft = make_draft();
-        assert!(draft.edit(&tables, &filters, Action::Move { from: potion_in_pack, to: open, count: 0 }).unwrap());
-        assert!(!draft.edit(&tables, &filters, Action::Move { from: open, to: restricted, count: 0 }).unwrap());
+        assert!(draft.edit(&tables, &filters, Action::Move { from: potion_in_pack, to: open, count: 0 }).unwrap().is_ok());
+        assert!(draft.edit(&tables, &filters, Action::Move { from: open, to: restricted, count: 0 }).unwrap().is_err());
         assert!(draft.stash.pages[1].items.is_empty());
 
         // Permitted item succeeds into the restricted tab and can still be withdrawn out of it.
         let mut draft = make_draft();
-        assert!(draft.edit(&tables, &filters, Action::Move { from: rune_in_pack, to: restricted, count: 0 }).unwrap());
+        assert!(draft.edit(&tables, &filters, Action::Move { from: rune_in_pack, to: restricted, count: 0 }).unwrap().is_ok());
         assert_eq!(draft.stash.pages[1].items.len(), 1);
-        assert!(draft.edit(&tables, &filters, Action::Move { from: restricted, to: open, count: 0 }).unwrap());
+        assert!(draft.edit(&tables, &filters, Action::Move { from: restricted, to: open, count: 0 }).unwrap().is_ok());
         assert!(draft.stash.pages[1].items.is_empty());
         assert_eq!(draft.stash.pages[0].items.len(), 1);
     }
