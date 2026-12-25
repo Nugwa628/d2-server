@@ -118,7 +118,7 @@ pub(crate) fn required_level(tables: &ItemTables, item: &Item, children: &[Item]
                 }
             }
             max += bonus;
-            let cap = (tables.experience_max_level(wearer.class_id) - 1).max(0);
+            let cap = (tables.experience_max_level(0) - 1).max(0);
             if max > cap {
                 max = cap;
             }
@@ -587,9 +587,9 @@ mod tests {
             native: None,
             named: Default::default(),
         };
-        let wearer = Wearer { class_id: 0, level: 120, strength: 100, dexterity: 100, weapon_req_percent: 0, expansion: true };
+        let wearer = Wearer { class_id: 4, level: 120, strength: 100, dexterity: 100, weapon_req_percent: 0, expansion: true };
         assert_eq!(required_level(&tables, &item, &[], &wearer), 98);
-        tables.experience_max_levels = vec![120; 7];
+        tables.experience_max_levels = vec![120, 80, 80, 80, 80, 80, 80];
         assert_eq!(required_level(&tables, &item, &[], &wearer), 119);
         tables.experience_max_levels[0] = 150;
         assert_eq!(required_level(&tables, &item, &[], &wearer), 123);
