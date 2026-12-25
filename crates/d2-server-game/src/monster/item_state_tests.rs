@@ -46,11 +46,11 @@ fn equipped_set(class: i32, set: i16, slots: &[u8]) -> Area {
 }
 
 fn on(state: u32) -> StateMessage {
-    StateMessage::On { unit_type: 0, unit_id: ARCHER_GUID, state: state as u8 }
+    StateMessage::On { unit_type: 0, unit_id: ARCHER_GUID, state: state as u16 }
 }
 
 fn off(state: u32) -> StateMessage {
-    StateMessage::Off { unit_type: 0, unit_id: ARCHER_GUID, state: state as u8 }
+    StateMessage::Off { unit_type: 0, unit_id: ARCHER_GUID, state: state as u16 }
 }
 
 fn deltas(area: &Area) -> Vec<StateMessage> {

@@ -3952,7 +3952,7 @@ impl MonsterOutput<'_> {
         }
         self.sync_alignment_state(id);
         let unit = &self.st.units[id];
-        packets.push(states::list_packet(UNIT_MONSTER as u8, unit.guid, &unit.states, &self.st.rules.states));
+        packets.extend(states::list_packets(UNIT_MONSTER as u8, unit.guid, &unit.states, &self.st.rules.states));
         packets.extend(self.st.drain_queue(game, index, unit));
         packets
     }

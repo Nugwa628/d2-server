@@ -171,7 +171,7 @@ fn check_resurrection_state(world: &LiveWorld, sent: &[ServerMessage], expect_cl
                 let width = |id| crate::monster::states::send_width(&world.area.st.rules.states, id);
                 let (StateMessage::All { states, .. }, _) = decode_state_message(&message.encode(), width).unwrap()
                     else { panic!("expected state snapshot") };
-                assert!(!states.iter().any(|(id, _)| *id == state));
+                assert!(!states.iter().any(|(id, _)| *id == u16::from(state)));
             }
             _ => {}
         }

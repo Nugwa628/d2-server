@@ -44,7 +44,7 @@ impl OwnerAlignment {
         let states = if self.metadata.nosend {
             Vec::new()
         } else {
-            vec![(self.state, Some(vec![self.base_stat]))]
+            vec![(u16::from(self.state), Some(vec![self.base_stat]))]
         };
         StateMessage::All {
             unit_type: PLAYER_UNIT_TYPE,
@@ -784,7 +784,7 @@ mod tests {
                     .unwrap_or_else(|error| panic!("{profile:?}: {error}"));
             assert_eq!(length, bytes.len());
             let StateMessage::All { states, .. } = message else { panic!("a snapshot") };
-            assert_eq!(states, [(ALIGNMENT_STATE, Some(vec![StateStat { stat: ALIGNMENT_STAT, param: 0, value: PLAYER_ALIGNMENT }]))]);
+            assert_eq!(states, [(u16::from(ALIGNMENT_STATE), Some(vec![StateStat { stat: ALIGNMENT_STAT, param: 0, value: PLAYER_ALIGNMENT }]))]);
         }
     }
 

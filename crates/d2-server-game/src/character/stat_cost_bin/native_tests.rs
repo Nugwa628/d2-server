@@ -32,7 +32,7 @@ fn check_state_messages(fields: &Table, rules: &StateRules) {
         }
         unit.set(rules, state, true);
         unit.lists.push(list);
-        expected.push((state as u8, Some(stats)));
+        expected.push((state as u16, Some(stats)));
     }
 
     // The writer reads gameplay rows. Decode independently with the
@@ -49,7 +49,7 @@ fn check_state_messages(fields: &Table, rules: &StateRules) {
     for (packet, (state, stats)) in deltas.iter().zip(&expected) {
         check(packet, StateMessage::Set { unit_type: 0, unit_id: 42, state: *state, stats: stats.clone().unwrap() });
     }
-    check(&states::list_packet(0, 42, &unit, rules), StateMessage::All { unit_type: 0, unit_id: 42, states: expected });
+    check(&states::list_packets(0, 42, &unit, rules)[0], StateMessage::All { unit_type: 0, unit_id: 42, states: expected });
 }
 
 #[test]

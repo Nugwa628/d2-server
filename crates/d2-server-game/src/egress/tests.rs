@@ -294,6 +294,21 @@ fn failed_dispatch_keeps_only_the_failed_heads_receipts_for_retry() {
 }
 
 #[test]
+fn only_a_client_that_accepted_wide_states_is_sent_them() {
+    use d2_gs::unit_states::StateMessage;
+
+    let on = |state| StateMessage::On { unit_type: 0, unit_id: 1, state }.encode_for_profile(DataProfile::D2r34Extended, |_| None).unwrap();
+    let mut sent = [false, true].map(|wide_states| {
+        let mut client = Client { wide_states, ..client(1, b"A") };
+        client.queue_packet(&on(44));
+        client.queue_packet(&on(300));
+        client.queue.chain().concat()
+    });
+    assert_eq!(sent[0], on(44));
+    assert_eq!(sent[1].split_off(on(44).len()), on(300));
+}
+
+#[test]
 fn load_complete_on_the_fourth_node_waits_for_the_second_open_flush() {
     for state in [STATE_JOINING, STATE_CHANGING_ACT] {
         let mut entrant = client(1, b"A");

@@ -36,10 +36,8 @@ use std::{
 };
 
 use bnet_crypt_vm::{ROTW_DLC, Vm};
-#[cfg(feature = "quic")]
-use d2_gs::d2r::ModHandshake;
 use d2_gs::d2r::{
-    CAP_REALM_PROOF, ModManifest, Profile, ProofChallenge, ProofResult, ProofStatus,
+    CAP_REALM_PROOF, ModHandshake, ModManifest, Profile, ProofChallenge, ProofResult, ProofStatus,
     negotiate_server_with_proof_and_mods,
 };
 use d2_realm_tls::{
@@ -631,7 +629,7 @@ impl RealmProofGate {
         manifest: &ModManifest,
         stop: &StopHandle,
         deadline: Instant,
-    ) -> io::Result<(TcpStream, VerifiedLogin, ActiveSessionGuard)> {
+    ) -> io::Result<(TcpStream, VerifiedLogin, ActiveSessionGuard, ModHandshake)> {
         if !profile.supports(CAP_REALM_PROOF) {
             return Err(io::Error::new(
                 ErrorKind::InvalidInput,
@@ -658,6 +656,7 @@ impl RealmProofGate {
         let exporter = export_server_channel_binding(&conn)?;
 
         let mut admitted: Option<(VerifiedLogin, ActiveSessionGuard)> = None;
+        let mut negotiated = ModHandshake::default();
         let ttl = Duration::from_secs(u64::from(self.ttl_secs));
         let ttl_secs = self.ttl_secs;
 
@@ -674,7 +673,7 @@ impl RealmProofGate {
                 },
                 manifest,
             )
-            .map(|_| ())
+            .map(|(_, handshake)| negotiated = handshake)
         });
 
         if let Err(err) = negotiation {
@@ -692,7 +691,7 @@ impl RealmProofGate {
 
         let ext_socket = io_socket.socket;
         let app_socket = spawn_tls_bridge(conn, ext_socket, stop.clone())?;
-        Ok((app_socket, login, guard))
+        Ok((app_socket, login, guard, negotiated))
     }
 
     /// The final `0xED` result for the VM's answer; an admitted login is recorded with its session lease.
@@ -821,12 +820,14 @@ fn canonical_mod_digest<'a>(mut mods: Vec<(&'a str, &'a str)>) -> [u8; 32] {
 }
 
 /// The canonical digest of the mods a client reported (`entry.version`); empty (vanilla) equals an empty manifest's.
+/// The wide state answer is no mod, so the digest still equals the one the gateway signed.
 #[cfg(feature = "quic")]
 pub fn canonical_mod_handshake_digest(handshake: &ModHandshake) -> [u8; 32] {
     canonical_mod_digest(
         handshake
             .mods
             .iter()
+            .filter(|entry| entry.mod_id != d2_gs::d2r::WIDE_STATES)
             .map(|entry| (entry.mod_id.as_str(), entry.version.as_str()))
             .collect(),
     )

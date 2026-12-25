@@ -107,7 +107,7 @@ impl Area {
             owner: owner.map_or(u32::MAX, |u| u.guid),
             corpse: guid,
         }).encode());
-        packets.push(states::list_packet(UNIT_PLAYER as u8, guid, &corpse.states, &self.st.rules.states));
+        packets.extend(states::list_packets(UNIT_PLAYER as u8, guid, &corpse.states, &self.st.rules.states));
         packets.push(player_mode_packet(guid, DEAD_MODE_BYTE, corpse.pos, 0, 0, 0));
         packets.extend(self.st.drain_unit_queue(game, index, None, guid, &corpse.queue));
         packets.push(writers::byte_int(0x76, UNIT_PLAYER as u8, guid));

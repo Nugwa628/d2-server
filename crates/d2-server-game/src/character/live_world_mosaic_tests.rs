@@ -28,7 +28,7 @@ use std::num::NonZeroU32;
 const ATTACK: u16 = 0;
 const TIGER: u16 = 254;
 const TALON: u16 = 255;
-const TIGER_STATE: u8 = 122;
+const TIGER_STATE: u16 = 122;
 const LIFETIME: u32 = 375;
 const OWNER: Peer = Peer { identity: PeerIdentity(1), connection: ConnectionId(1) };
 const OBSERVER: Peer = Peer { identity: PeerIdentity(2), connection: ConnectionId(2) };

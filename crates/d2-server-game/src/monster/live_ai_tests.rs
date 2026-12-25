@@ -1505,7 +1505,7 @@ fn baal_throne_wave_names_its_super_unique_and_sounds() {
 #[ignore = "requires a local Legacy Diablo II install via D2_SERVER_TEST_DATA"]
 fn baal_throne_transforms_into_baal() {
     use crate::monster::ai::UNIT_MONSTER;
-    use crate::monster::states::{delta_packets, list_packet, send_width};
+    use crate::monster::states::{delta_packets, list_packets, send_width};
     use d2_gs::unit_states::{StateMessage, StateStat, decode_state_message};
 
     let data = installed();
@@ -1548,7 +1548,7 @@ fn baal_throne_transforms_into_baal() {
         message
     };
     let stats = vec![StateStat { stat: 355, param: 0, value: CLASS_BAAL }];
-    let full = list_packet(unit.kind as u8, unit.guid, &unit.states, rules);
+    let full = list_packets(unit.kind as u8, unit.guid, &unit.states, rules).remove(0);
     let StateMessage::All { unit_type, unit_id, states } = decode(&full) else { panic!("expected full state list") };
     assert_eq!((unit_type, unit_id), (UNIT_MONSTER as u8, guid));
     assert!(states.contains(&(142, Some(stats.clone()))), "{states:?}");

@@ -86,6 +86,8 @@ pub struct Client {
     pub class: u8,
     /// Stat-ID width of the attribute and state-list messages sent to this client.
     pub data_profile: DataProfile,
+    /// The peer accepted the wide state messages (`d2_gs::d2r::WIDE_STATES`).
+    pub wide_states: bool,
     pub char_name: Vec<u8>,
     pub account: Vec<u8>,
     /// Verified seat identity and dev-menu grant set by a realm host at admission; `None` for TCP/IP games.
@@ -190,6 +192,9 @@ impl Client {
     }
 
     pub fn queue_packet(&mut self, bytes: &[u8]) {
+        if !self.wide_states && d2_gs::unit_states::wide_state_header(bytes).is_some() {
+            return;
+        }
         self.queue.queue(bytes);
     }
 

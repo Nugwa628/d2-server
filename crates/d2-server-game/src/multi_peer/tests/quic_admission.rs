@@ -1209,6 +1209,8 @@ fn the_canonical_digest_matches_between_manifest_and_handshake_and_ignores_order
     let digest = canonical_mod_manifest_digest(&manifest(&mods));
     assert_eq!(digest, canonical_mod_handshake_digest(&handshake(&mods)));
     assert_eq!(digest, canonical_mod_handshake_digest(&handshake(&reversed)));
+    let with_wide_states = handshake(&[mods[0], (d2_gs::d2r::WIDE_STATES, "1.0.0"), mods[1]]);
+    assert_eq!(digest, canonical_mod_handshake_digest(&with_wide_states), "the wide state answer is no mod");
     assert_ne!(digest, vanilla);
     assert_ne!(digest, canonical_mod_manifest_digest(&manifest(&[("beta", "1.2.1"), ("alpha", "2.0.0")])));
 

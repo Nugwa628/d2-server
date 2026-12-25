@@ -6,17 +6,23 @@ use std::{
     time::Instant,
 };
 
-use d2_gs::d2r::{Profile, negotiate_server_with_mods};
+use d2_gs::d2r::{ModHandshake, ModManifest, Profile, negotiate_server_with_mods};
 use d2_transport::PeerStream;
 
 use crate::{host::StopHandle, session::SOCKET_POLL};
+
+/// The active mods, plus wide unit states for the data profile whose tables can hold more than 255.
+pub(super) fn offered_manifest(profile: Profile) -> ModManifest {
+    let manifest = crate::mods::active_mod_manifest();
+    if profile.data_profile().is_extended() { manifest.offering_wide_states() } else { manifest }
+}
 
 pub(super) fn negotiate(
     socket: &mut PeerStream,
     profile: Profile,
     stop: &StopHandle,
     deadline: Instant,
-) -> io::Result<()> {
+) -> io::Result<ModHandshake> {
     // Blocking receive timeouts can invalidate a Windows socket. Admission switches back
     // to blocking mode before greeting. No buffered reader may consume the pipelined logon.
     socket.set_nonblocking(true)?;
@@ -25,8 +31,7 @@ pub(super) fn negotiate(
         stop,
         deadline,
     };
-    let manifest = crate::mods::active_mod_manifest();
-    negotiate_server_with_mods(&mut stream, profile, &manifest).map(|_| ())
+    negotiate_server_with_mods(&mut stream, profile, &offered_manifest(profile))
 }
 
 struct AdmissionSocket<'a> {
@@ -71,5 +76,19 @@ impl Write for AdmissionSocket<'_> {
 
     fn flush(&mut self) -> io::Result<()> {
         self.socket.flush()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use d2_gs::d2r::{ALL_CAPABILITIES, EXTENDED_CAPABILITIES};
+
+    use super::*;
+
+    #[test]
+    fn only_the_extended_data_profile_offers_wide_states() {
+        let mods = crate::mods::active_mod_manifest();
+        assert_eq!(offered_manifest(Profile::new(1, ALL_CAPABILITIES)), mods, "plain data: the manifest is unchanged");
+        assert_eq!(offered_manifest(Profile::new(1, EXTENDED_CAPABILITIES)), mods.offering_wide_states());
     }
 }

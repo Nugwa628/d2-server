@@ -43,7 +43,7 @@ pub(crate) struct PlayerUnit {
     /// Insertion order shared with all other units in the room.
     pub(crate) room_link: u64,
     /// Player states. Send an empty list for `None`.
-    pub(crate) state_list: Option<Vec<u8>>,
+    pub(crate) state_list: Option<Vec<Vec<u8>>>,
     /// Equipped items visible to other clients.
     pub(crate) items: Vec<Vec<u8>>,
 }
@@ -72,7 +72,7 @@ pub(crate) fn live_player(st: &State, game: &Game, client: usize, unit: &Unit) -
         position: [unit.pos.0 as u16, unit.pos.1 as u16],
         attributes: init_attributes(unit.base_stats(), costs),
         room_link: unit.room_link,
-        state_list: Some(crate::monster::states::list_packet(UNIT_PLAYER, unit.guid, &states, &st.rules.states)),
+        state_list: Some(crate::monster::states::list_packets(UNIT_PLAYER, unit.guid, &states, &st.rules.states)),
         items: st.loot.as_ref().map(|loot| loot.all_items_for_observer(client, unit.guid)).unwrap_or_default(),
         ..Default::default()
     }
@@ -121,12 +121,12 @@ fn player_init_packets(game: &Game, st: Option<&State>, player: &PlayerUnit, uni
         out.push(init_attribute_packet(profile, client.guid, stat, value));
     }
     out.extend(player.items.iter().cloned());
-    out.push(player.state_list.clone().unwrap_or_else(|| {
+    out.extend(player.state_list.clone().unwrap_or_else(|| {
         // An empty state list: the 0xFF terminator only.
         let mut states = vec![0xAA, UNIT_PLAYER];
         states.extend_from_slice(&client.guid.to_le_bytes());
         states.extend_from_slice(&[8, 0xFF]);
-        states
+        vec![states]
     }));
     let mode = if unit == recipient {
         None
