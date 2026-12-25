@@ -309,12 +309,24 @@ pub(crate) fn player_graph(tables: &ItemTables, items: &[Item], primary: Option<
     }
     let equipped = equipped_weapon(tables, items, primary).map(|w| w.guid);
     let duplicates = carry1::inactive_copies(tables, items);
-    for item in items {
+    for item in items.iter().filter(|i| i.mode == mode::EQUIPMENT) {
         if !attaches(tables, item, wearer, &duplicates) {
             continue;
         }
         let active = !(can_dual_wield(wearer.class_id) && Some(item.guid) != equipped && tables.is_a(item.class_id, WEAPON));
         add_stats_list(&mut g, tables, items, player, item, active);
+    }
+    // Check charms against base + equipped attributes so a charm's own penalty cannot oscillate its activation.
+    let charm_wearer = Wearer {
+        strength: if base.contains_key(&STRENGTH) { g.current_stat(costs, player, STRENGTH) } else { wearer.strength },
+        dexterity: if base.contains_key(&DEXTERITY) { g.current_stat(costs, player, DEXTERITY) } else { wearer.dexterity },
+        ..*wearer
+    };
+    for item in items.iter().filter(|i| i.mode != mode::EQUIPMENT) {
+        if !attaches(tables, item, &charm_wearer, &duplicates) {
+            continue;
+        }
+        add_stats_list(&mut g, tables, items, player, item, true);
     }
     (g, root)
 }
@@ -709,7 +721,17 @@ pub(super) fn equipment_graph(
     let player = UnitRef { kind: unit_type::PLAYER, guid: unit.guid, class_id: unit.class_id };
     // No environment clock in the area: the time-of-day ops (6, 7) add nothing.
     let env = Env { charstats: charstats_env(&data.charstats), time: None };
-    let (mut graph, root) = player_graph(&data.tables, &inventory.items, inventory.primary_weapon, &wearer, player, unit.base_stats(), env);
+    let costs = &data.tables.stat_costs;
+    let mut base = unit.base_stats().clone();
+    for (id, cost) in costs.iter().enumerate() {
+        if cost.dependents.iter().take_while(|&&d| usize::from(d) < costs.len()).any(|&d| costs[usize::from(d)].has_op45) {
+            let state_val = unit.states.stat(id as u32);
+            if state_val != 0 {
+                *base.entry(id as u32).or_default() += state_val;
+            }
+        }
+    }
+    let (mut graph, root) = player_graph(&data.tables, &inventory.items, inventory.primary_weapon, &wearer, player, &base, env);
     // The final removal affects the player's set list, not the remaining pieces' own states.
     if let Some(set) = inventory.removed_set_bonus {
         let costs = &data.tables.stat_costs;
@@ -1103,5 +1125,21 @@ mod carry1_tests {
         assert_eq!(bonus(&tables, &[copy(&tables, 3, CHARM_PAGE, (12, 0), 5)]), 0, "outside the charm rect an extra page gives nothing");
         let plain = ItemTables::synthetic(Vec::new(), Vec::new(), Vec::new());
         assert!(carry1::inactive_copies(&plain, &[]).is_empty() && !carry1::duplicates_allowed(&plain));
+    }
+
+    #[test]
+    fn negative_attribute_charm_hitting_zero_stays_active_across_rebuilds() {
+        let tables = tables(RuntimeProfile::d2r34_classic_113c());
+        let mut charm = copy(&tables, 1, PAGE_INVENTORY, (0, 0), 0);
+        charm.stats.clear();
+        charm.stats.insert(0, -100);
+        charm.stats.insert(2, -100);
+        let base = BTreeMap::from([(0, 100), (2, 100), (12, 40)]);
+        let player = UnitRef { kind: unit_type::PLAYER, guid: 1, class_id: 0 };
+        // Even if the caller passes a post-charm wearer with 0 strength/dexterity, the charm stays active.
+        let post = Wearer { class_id: 0, level: 40, strength: 0, dexterity: 0, weapon_req_percent: 0, expansion: true };
+        let (g, root) = player_graph(&tables, &[charm], None, &post, player, &base, Env::default());
+        assert_eq!(g.lists[root].full.get(&0).copied(), None);
+        assert_eq!(g.bonuses(&tables.stat_costs, root).get(&0).copied(), Some(-100));
     }
 }

@@ -580,6 +580,7 @@ pub(crate) struct ItemTables {
     pub(crate) gem_offsets: std::collections::BTreeMap<i32, usize>,
     /// Set rows with membership assigned during loading.
     pub(crate) set_defs: Vec<SetDef>,
+    pub(crate) experience_max_levels: Vec<i32>,
 }
 
 /// Set member count, eight partial bonus slots from 0x10 and eight full bonus slots from 0x90.
@@ -776,6 +777,7 @@ pub(crate) struct ItemTableBytes<'a> {
     pub(crate) lowqualityitems: &'a [u8],
     pub(crate) books: &'a [u8],
     pub(crate) skills: &'a [u8],
+    pub(crate) experience: &'a [u8],
 }
 
 impl ItemTables {
@@ -842,6 +844,8 @@ impl ItemTables {
         let inventory_grids = InventoryGrids::from_bin(bytes.inventory, bytes.inventory_layout)?;
         let stat_cost_rows = rows(bytes.itemstatcost, "itemstatcost.bin", ITEMSTATCOST_STRIDE)?;
         let affix = AffixTables::parse(bytes, stat_cost_rows.first().map(Vec::as_slice), roster)?;
+        let xp = crate::monster::tables::ExperienceTable::parse_for(bytes.experience, roster)?;
+        let experience_max_levels = (0..roster.count()).map(|c| xp.max_level(c as i32)).collect();
         let mut tables = Self {
             items,
             weapons: nw,
@@ -865,6 +869,7 @@ impl ItemTables {
             gems: Vec::new(),
             gem_offsets: std::collections::BTreeMap::new(),
             set_defs: Vec::new(),
+            experience_max_levels,
         };
         tables.build_equivalence();
         Ok(tables)
@@ -897,6 +902,7 @@ impl ItemTables {
             gems: Vec::new(),
             gem_offsets: std::collections::BTreeMap::new(),
             set_defs: Vec::new(),
+            experience_max_levels: Vec::new(),
         };
         tables.build_equivalence();
         tables
@@ -958,6 +964,15 @@ impl ItemTables {
 
     pub(crate) fn item(&self, class: i32) -> Option<&ItemRow> {
         self.items.get(usize::try_from(class).ok()?)
+    }
+
+    pub(crate) fn experience_max_level(&self, class: i32) -> i32 {
+        usize::try_from(class)
+            .ok()
+            .and_then(|c| self.experience_max_levels.get(c))
+            .or_else(|| self.experience_max_levels.first())
+            .copied()
+            .unwrap_or(99)
     }
 
     pub(crate) fn item_type_row(&self, item_type: i32) -> Option<&ItemTypeRow> {
