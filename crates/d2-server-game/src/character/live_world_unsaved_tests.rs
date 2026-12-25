@@ -171,6 +171,82 @@ fn the_shared_stash_refuses_an_unsaveable_item_and_still_takes_the_others() {
     }
 }
 
+fn system_chats(world: &mut LiveWorld, peer: Peer) -> Vec<String> {
+    world
+        .flush(peer, false)
+        .into_iter()
+        .filter_map(|pkt| match d2_gs::d2gs_messages::ServerMessage::decode(&pkt).ok()? {
+            d2_gs::d2gs_messages::ServerMessage::Chat(chat) if chat.chat_type == 0x04 => {
+                String::from_utf8(chat.message).ok()
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn save_item_omission_sends_owner_system_chat_once_per_count_change() {
+    for mut pair in pairs() {
+        let (owner, other) = (pair.peers[0], pair.peers[1]);
+        let _ = system_chats(&mut pair.world, owner);
+        let _ = system_chats(&mut pair.world, other);
+
+        let spoiled = pair.world.spoil_item(owner).unwrap();
+        let _ = pair.save(0);
+        let _ = pair.save(0);
+        assert_eq!(
+            system_chats(&mut pair.world, owner),
+            vec!["1 item could not be saved and was left out of your character save."],
+        );
+        assert!(system_chats(&mut pair.world, other).is_empty(), "only owner is notified");
+
+        let second = pair.items(0).iter_mut().find(|item| item.guid != spoiled).unwrap();
+        second.item_level = 1000;
+        let second_guid = second.guid;
+        let _ = pair.save(0);
+        let _ = pair.save(0);
+        assert_eq!(
+            system_chats(&mut pair.world, owner),
+            vec!["2 items could not be saved and were left out of your character save."],
+        );
+
+        for guid in [spoiled, second_guid] {
+            pair.items(0).iter_mut().find(|item| item.guid == guid).unwrap().item_level = 1;
+        }
+        let _ = pair.save(0);
+        assert!(system_chats(&mut pair.world, owner).is_empty());
+
+        pair.items(0).iter_mut().find(|item| item.guid == spoiled).unwrap().item_level = 1000;
+        let _ = pair.save(0);
+        assert_eq!(
+            system_chats(&mut pair.world, owner),
+            vec!["1 item could not be saved and was left out of your character save."],
+        );
+    }
+}
+
+#[test]
+fn load_item_omission_notice_reports_count_and_save_preservation_accurately() {
+    for mut pair in pairs() {
+        let (owner, other) = (pair.peers[0], pair.peers[1]);
+        let _ = system_chats(&mut pair.world, owner);
+        let _ = system_chats(&mut pair.world, other);
+
+        for (kept, dropped, expected) in [
+            (1, 0, "1 item could not be loaded; it is still kept in your save file."),
+            (3, 0, "3 items could not be loaded; they are still kept in your save file."),
+            (0, 1, "1 item could not be loaded."),
+            (2, 1, "3 items could not be loaded."),
+        ] {
+            pair.world.notify_load_items_omitted(0, kept, dropped);
+            assert_eq!(system_chats(&mut pair.world, owner), vec![expected]);
+            assert!(system_chats(&mut pair.world, other).is_empty(), "only owner is notified");
+        }
+        pair.world.notify_load_items_omitted(0, 0, 0);
+        assert!(system_chats(&mut pair.world, owner).is_empty());
+    }
+}
+
 #[test]
 fn a_trade_refuses_an_unsaveable_item_and_moves_nothing() {
     for mut pair in pairs() {
