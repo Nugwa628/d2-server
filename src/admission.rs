@@ -36,6 +36,13 @@ impl Tables {
         }
     }
 
+    pub(super) fn max_character_level(&self) -> u8 {
+        match self {
+            Self::Classic(_) => d2_tables::DataProfile::Legacy114d.max_character_level(),
+            Self::Native { rotw, .. } => rotw.data_profile().max_character_level(),
+        }
+    }
+
     pub(super) fn admit(
         &self,
         data: &[u8],

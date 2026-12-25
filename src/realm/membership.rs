@@ -1,6 +1,11 @@
 use std::time::{Duration, Instant};
 
-use d2_save::save_header::SaveHeader;
+use d2_save::{
+    d2r::{EXTENDED_VERSION, FIRST_VERSION, LAST_VERSION},
+    layout::d2r_head::{Header as D2rHeader, Params as D2rParams, Reader as D2rReader},
+    save_header::{MAGIC, SaveHeader, checksum},
+};
+use d2_tables::profile::VANILLA_MAX_CHARACTER_LEVEL;
 
 use crate::multi_peer::{Peer, PeerIdentity};
 
@@ -48,18 +53,31 @@ impl Event {
     }
 }
 
-#[derive(Default)]
 pub(super) struct Ledger {
     members: [Option<Member>; SEAT_IDENTITIES.len()],
     last_present: Option<Instant>,
     identity_offset: u16,
+    max_level: u8,
+}
+
+impl Default for Ledger {
+    fn default() -> Self {
+        Self::with_limits(0, VANILLA_MAX_CHARACTER_LEVEL)
+    }
 }
 
 impl Ledger {
+    #[cfg(test)]
     pub(super) fn with_identity_offset(identity_offset: usize) -> Self {
+        Self::with_limits(identity_offset, VANILLA_MAX_CHARACTER_LEVEL)
+    }
+
+    pub(super) fn with_limits(identity_offset: usize, max_level: u8) -> Self {
         Self {
+            members: [const { None }; SEAT_IDENTITIES.len()],
+            last_present: None,
             identity_offset: identity_offset as u16,
-            ..Self::default()
+            max_level,
         }
     }
 
@@ -90,10 +108,10 @@ impl Ledger {
         if let Some(index) = self.index(peer)
             && let Some(member) = &mut self.members[index]
             && member.peer == peer
-            && let Ok(header) = SaveHeader::parse(bytes)
-            && (1..=99).contains(&header.level)
+            && let Some(level) = saved_level(bytes)
+            && (1..=self.max_level).contains(&level)
         {
-            member.level = u32::from(header.level);
+            member.level = u32::from(level);
         }
     }
 
@@ -138,6 +156,22 @@ impl Ledger {
     fn players(&self) -> u32 {
         self.members.iter().flatten().count() as u32
     }
+}
+
+fn saved_level(bytes: &[u8]) -> Option<u8> {
+    if let Ok(header) = SaveHeader::parse(bytes) {
+        return Some(header.level);
+    }
+    if bytes.len() < 16 || bytes[..4] != MAGIC {
+        return None;
+    }
+    let version = u32::from_le_bytes(bytes[4..8].try_into().ok()?);
+    if !(FIRST_VERSION..=LAST_VERSION).contains(&version) && version != EXTENDED_VERSION {
+        return None;
+    }
+    let header = D2rHeader::read(&mut D2rReader::new(bytes), &D2rParams {}).ok()?;
+    (header.size as usize == bytes.len() && header.checksum == checksum(bytes))
+        .then_some(header.level)
 }
 
 #[cfg(test)]
@@ -258,5 +292,61 @@ mod tests {
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].member.character, "Next");
         assert_eq!(events[0].players, 1);
+    }
+
+    fn v96_save(level: u8) -> Vec<u8> {
+        let len = d2_save::save_header::HEADER_LEN;
+        let mut bytes = vec![0; len];
+        bytes[..4].copy_from_slice(&MAGIC);
+        bytes[4..8].copy_from_slice(&d2_save::save_header::VERSION.to_le_bytes());
+        bytes[8..12].copy_from_slice(&(len as u32).to_le_bytes());
+        bytes[0x2b] = level;
+        let sum = checksum(&bytes);
+        bytes[12..16].copy_from_slice(&sum.to_le_bytes());
+        bytes
+    }
+
+    fn d2r_save(version: u32, level: u8) -> Vec<u8> {
+        let len = 403;
+        let mut bytes = vec![0; len];
+        bytes[..4].copy_from_slice(&MAGIC);
+        bytes[4..8].copy_from_slice(&version.to_le_bytes());
+        bytes[8..12].copy_from_slice(&(len as u32).to_le_bytes());
+        bytes[0x1b] = level;
+        let sum = checksum(&bytes);
+        bytes[12..16].copy_from_slice(&sum.to_le_bytes());
+        bytes
+    }
+
+    #[test]
+    fn record_save_tracks_v96_and_d2r_levels_within_profile_cap() {
+        use d2_tables::DataProfile;
+
+        let start = Instant::now();
+        let member = fixture_member(1, 1, "Hero");
+
+        let mut vanilla = Ledger::with_limits(0, DataProfile::D2r34Vanilla.max_character_level());
+        vanilla.enter(member.clone(), start).unwrap();
+        vanilla.record_save(member.peer, &v96_save(99));
+        assert_eq!(vanilla.present(start + PRESENT_INTERVAL)[0].member.level, 99);
+        vanilla.record_save(member.peer, &v96_save(100));
+        assert_eq!(vanilla.present(start + PRESENT_INTERVAL * 2)[0].member.level, 99);
+        vanilla.record_save(member.peer, &d2r_save(d2_save::d2r::DEFAULT_VERSION, 88));
+        assert_eq!(vanilla.present(start + PRESENT_INTERVAL * 3)[0].member.level, 88);
+        vanilla.record_save(member.peer, &d2r_save(d2_save::d2r::DEFAULT_VERSION, 100));
+        assert_eq!(vanilla.present(start + PRESENT_INTERVAL * 4)[0].member.level, 88);
+
+        let mut extended = Ledger::with_limits(0, DataProfile::D2r34Extended.max_character_level());
+        extended.enter(member.clone(), start).unwrap();
+        extended.record_save(member.peer, &d2r_save(EXTENDED_VERSION, 120));
+        assert_eq!(extended.present(start + PRESENT_INTERVAL)[0].member.level, 120);
+        extended.record_save(member.peer, &d2r_save(EXTENDED_VERSION, 127));
+        assert_eq!(extended.present(start + PRESENT_INTERVAL * 2)[0].member.level, 127);
+        extended.record_save(member.peer, &d2r_save(EXTENDED_VERSION, 128));
+        assert_eq!(extended.present(start + PRESENT_INTERVAL * 3)[0].member.level, 127);
+        let mut corrupted = d2r_save(EXTENDED_VERSION, 110);
+        corrupted[12] ^= 1;
+        extended.record_save(member.peer, &corrupted);
+        assert_eq!(extended.present(start + PRESENT_INTERVAL * 4)[0].member.level, 127);
     }
 }
