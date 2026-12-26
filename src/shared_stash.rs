@@ -132,8 +132,18 @@ impl SharedStash {
         if self.closed || self.generation == 0 || self.result.is_some() || self.pending() {
             return Err(invalid("stash is not ready for an action"));
         }
-        let accepted = request.generation == self.generation && !self.due
-            && world.apply_shared_stash(peer, &mut self.value, request.action)?;
+        let accepted = if request.generation != self.generation {
+            eprintln!(
+                "shared stash: peer {:?} refused {:?}: stale generation (got {}, expected {})",
+                peer, request.action, request.generation, self.generation
+            );
+            false
+        } else if self.due {
+            eprintln!("shared stash: peer {:?} refused {:?}: checkpoint snapshot pending", peer, request.action);
+            false
+        } else {
+            world.apply_shared_stash(peer, &mut self.value, request.action)?
+        };
         if accepted {
             self.image.bytes = self.value.encode_native(tables.save_tables())?.into();
             self.image.nonce = request.nonce;
