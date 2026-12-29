@@ -956,7 +956,8 @@ impl LiveWorld {
         let held = match buy_mode {
             price::BUY => npc.items.iter().find(|i| i.guid == item_guid).cloned(),
             price::GAMBLE => npc.proxy(player).and_then(|p| p.items.iter().find(|i| i.guid == item_guid).cloned()),
-            _ => npc.items.iter().chain(npc.proxies.iter().flat_map(|p| &p.items)).find(|i| i.guid == item_guid).cloned(),
+            // Any other type names no stock: neither another player's gamble items nor a free price.
+            _ => None,
         };
         let Some(store_item) = held else {
             return self.npc_transaction(index, result::ITEM_GONE, item_guid as i32, 0);

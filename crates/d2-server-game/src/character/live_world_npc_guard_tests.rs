@@ -9,10 +9,11 @@ use crate::{
     egress::frame::STATE_IN_GAME,
     item::{generate::{PAGE_NONE, flag, mode}, hireling::HirelingInventory, item_save_replenish_tests::make_item, pickup::Inventory},
     multi_peer::{ConnectionId, Peer, PeerIdentity},
-    npc::{packets::result, rolls},
+    npc::{packets::result, rolls, store::GambleInventory},
 };
 
 const KASHYA: i32 = 0x96;
+const GHEED: i32 = 0x93;
 /// The most a level 70 player carries.
 const GOLD: i32 = 700_000;
 pub(super) const PEER: Peer = Peer { identity: PeerIdentity(1), connection: ConnectionId(1) };
@@ -93,5 +94,43 @@ fn reviving_a_living_mercenary_costs_neither_gold_nor_the_mercenary() {
         assert_eq!(gold(&mut world), before - rolls::revive_cost(level));
         assert_eq!(world.area.npc_hireling(0), Some((merc, level, false)));
         assert_eq!(worn(&world), [cap]);
+    }
+}
+
+#[test]
+fn buying_with_an_unknown_type_reaches_no_stock() {
+    const OTHER: u32 = 77;
+    for root in native_roots() {
+        let (mut world, npc_id) = talking_to(&root, GHEED);
+        let loot = world.area.st.loot.as_mut().unwrap();
+        let [shared, private, own] = [0; 3].map(|_| {
+            let (guid, _, _) = loot.create_item_unit();
+            make_item(&loot.data.tables, guid, b"cap ", mode::CONTAINER, 0, 0)
+        });
+        let guids = [shared.guid, private.guid, own.guid];
+        let npc = world.npc.control.npc(GHEED).unwrap();
+        npc.items = vec![shared];
+        npc.store_filled = true;
+        npc.proxies = vec![
+            GambleInventory { player: OTHER, items: vec![private], removals: Vec::new() },
+            GambleInventory { player: 1, items: vec![own], removals: Vec::new() },
+        ];
+        results(&mut world);
+        let mut buy = |item_id, transaction_type| {
+            let message = c2s::NpcBuy { npc_id, item_id, transaction_type, ..Default::default() };
+            world.apply(PEER, &ClientMessage::NpcBuy(message).encode());
+            let carried = world.area.st.loot.as_mut().unwrap().inventory(0).items.len();
+            (results(&mut world), gold(&mut world), carried)
+        };
+        for transaction_type in [1, 3, 4, 0xFFFF] {
+            for item_id in guids {
+                assert_eq!(buy(item_id, transaction_type), (vec![result::ITEM_GONE], GOLD, 0), "type {transaction_type}");
+            }
+        }
+        // The two types the client sends still work, each on its own stock.
+        assert_eq!(buy(guids[1], 0).0, [result::ITEM_GONE]);
+        assert_eq!(buy(guids[1], 2).0, [result::ITEM_GONE]);
+        assert_eq!(buy(guids[0], 0).0, [result::BOUGHT]);
+        assert_eq!(buy(guids[2], 2).0, [result::BOUGHT]);
     }
 }
