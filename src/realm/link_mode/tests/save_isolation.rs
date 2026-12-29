@@ -72,12 +72,16 @@ fn with_two_players(run: impl FnOnce(&mut Rig<'_>)) {
         eprintln!("skipped: no native D2R installation configured");
         return;
     };
+    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+    let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let root = DataRoot::native_d2r(path);
     root.share_reads();
     let mut source = root.open(true).unwrap();
     let native = Arc::new(NativeTables::read(&mut source).unwrap());
     let tables = Tables::Native { rotw: Arc::clone(&native), base: Arc::clone(&native) };
     let stash = Stash::empty_bytes();
+    // The slow part comes first: the link fences itself while nobody answers its heartbeats.
+    let world = LiveWorld::create_game_with_profile(None, &root, RuntimeProfile::d2r34_vanilla(), true, 0, false, 1);
     let mut f = linked();
     for (lease, name) in [(HERO, "Hero"), (MATE, "Mate")] {
         let ticket = offer_with_options(&mut f, lease, name, GAME, 1, false, Some(stash.clone()));
@@ -88,7 +92,6 @@ fn with_two_players(run: impl FnOnce(&mut Rig<'_>)) {
     let (lifecycle, _events) = sync_channel(16);
     let settings = Game { name: "isolation".into(), expansion: true, hardcore: false, difficulty: 0, ladder: false, edition: 3 };
     let link = LinkGame::new(f.node.clone(), GAME, &tables, settings, true, Arc::default());
-    let world = LiveWorld::create_game_with_profile(None, &root, RuntimeProfile::d2r34_vanilla(), true, 0, false, 1);
     let mut app = RealmApplication {
         bank: &bank,
         promotion: &promotion,
@@ -264,6 +267,21 @@ fn a_player_the_server_disconnects_departs_once_with_their_last_progress() {
         let saved = rig.saved();
         assert_eq!(saved.len(), 1);
         assert_eq!(word(&saved[&MATE]), 0x42);
+    });
+}
+
+/// An idle game that closes lets its players go without taking them out of the world first.
+#[test]
+fn a_player_still_in_the_world_is_never_saved_with_an_older_image() {
+    with_two_players(|rig| {
+        let hero = rig.peers[0];
+        rig.progress(0, 0x20);
+        rig.progress(1, 0x40);
+        rig.app.retire(hero).unwrap();
+        while let Ok(mut stream) = rig.f.conn.conn.accept_uni_timeout(Duration::from_millis(300)) {
+            let bytes = stream.read_to_end(d2_link::MAX_SAVE_GROUP_LEN, WAIT).unwrap();
+            assert!(bytes.starts_with(b"D2JR"), "a group left the node");
+        }
     });
 }
 

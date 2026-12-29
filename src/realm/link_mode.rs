@@ -1748,13 +1748,14 @@ impl RealmApplication<'_> {
     }
 
     /// Frees the seat. One the hub still counts as attached departs first with its last image, as when its player
-    /// drops before entering the world: without that no later capture of the others is complete.
+    /// drops before entering the world: without that no later capture of the others is complete. A player still in the
+    /// world has newer items than that image, so theirs is never saved beside the others' newer ones.
     pub(super) fn link_retire(&mut self, peer: Peer) {
         let Ok(index) = seat_index(peer.identity) else {
             return;
         };
         let undeparted = self.link.as_ref().and_then(|game| {
-            let seat = game.seats[index].as_ref()?;
+            let seat = game.seats[index].as_ref().filter(|seat| !seat.live || seat.held)?;
             let view = game.link.game_view(game.game_uid)?;
             view.seats.iter().any(|s| s.lease_id == seat.lease_id && s.pending_final.is_none()).then(|| Sealed::unchanged(seat))
         });
