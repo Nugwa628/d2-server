@@ -5,6 +5,7 @@ use d2_mod::{BeltSlotInfo, BridgeError, BridgeItem, ItemLocation, MoveItemOutcom
 use super::generate::{Item, mode, stat};
 use super::ground::Loot;
 use super::inv_ops::is_beltable_1x1;
+use super::inventory_grid::Footprint;
 use super::pickup::{Inventory, PAGE_INVENTORY, UPDATE_PUT_IN_CONTAINER, item_footprint, stored_item_applies};
 use super::save::PAGE_STASH;
 use super::tables::ItemTables;
@@ -107,12 +108,12 @@ impl Inventory {
         let class = self.class_id.ok_or_else(|| BridgeError::Denied("the owner has no class yet".to_owned()))?;
         let (cols, rows) = self.page_grid(tables, class, page).ok_or_else(|| BridgeError::InvalidRequest(format!("page {page} has no grid")))?;
         let (w, h) = item_footprint(tables, class_id).ok_or_else(|| BridgeError::InvalidRequest("the item has no footprint".to_owned()))?;
-        if w <= 0 || h <= 0 || x < 0 || y < 0 || x + w > i32::from(cols) || y + h > i32::from(rows) {
+        let footprint = Footprint::new((x, y), (w, h));
+        if !footprint.fits((cols, rows)) {
             return Err(BridgeError::InvalidRequest("destination leaves the page grid".to_owned()));
         }
         let occupied = self.items.iter().filter(|o| o.mode == mode::CONTAINER && o.page == page && Some(o.guid) != ignoring).any(|other| {
-            let (ow, oh) = item_footprint(tables, other.class_id).unwrap_or((1, 1));
-            x < other.pos.0 + ow && other.pos.0 < x + w && y < other.pos.1 + oh && other.pos.1 < y + h
+            footprint.overlaps(Footprint::new(other.pos, item_footprint(tables, other.class_id).unwrap_or((1, 1))))
         });
         if occupied {
             return Err(BridgeError::Denied("destination cells are occupied".to_owned()));
