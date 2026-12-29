@@ -1703,7 +1703,14 @@ impl crate::monster::live::Area {
             }
             ctx.st.combat.sorc.cursor.insert(player, (x, y));
             ctx.st.combat.sorc.cast_sp1.insert(player);
-            ctx.start_skill_hand(player, None, left, skill_id, &arms);
+            let target = ctx.search_enemy_xy_target(player, skill_id, (x, y));
+            if let Some(found) = target {
+                let tracked = ctx.u(found).path_target_ref();
+                if let Some(path) = ctx.um(player).path.dynamic.as_mut() {
+                    path.set_target(tracked);
+                }
+            }
+            ctx.start_skill_hand(player, target, left, skill_id, &arms);
         });
     }
 }
