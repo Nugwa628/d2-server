@@ -181,6 +181,65 @@ impl RealmProofVerifier for EmbeddedVmVerifier {
     }
 }
 
+/// What a test build calls itself; `None` in every other build.
+#[cfg(feature = "rig-proof")]
+pub const TEST_BUILD: Option<&str> = Some(d2_tickets::rig::NOTICE);
+#[cfg(not(feature = "rig-proof"))]
+pub const TEST_BUILD: Option<&str> = None;
+
+/// The verifier of every gate that the programs build.
+#[cfg(not(feature = "rig-proof"))]
+type GateVerifier = EmbeddedVmVerifier;
+#[cfg(feature = "rig-proof")]
+type GateVerifier = RigVerifier;
+
+/// TEST ONLY: takes made-up owner proofs (`d2_tickets::rig`) and no real one.
+#[cfg(feature = "rig-proof")]
+pub struct RigVerifier;
+
+#[cfg(feature = "rig-proof")]
+impl RigVerifier {
+    /// Takes the limit of the real verifier and ignores it.
+    pub fn new(_login_limit: Option<NonZeroUsize>) -> io::Result<Self> {
+        Ok(Self)
+    }
+}
+
+#[cfg(feature = "rig-proof")]
+impl RealmProofVerifier for RigVerifier {
+    fn run_challenge(
+        &self,
+        exporter: [u8; 32],
+        ttl: Duration,
+        exchange: &mut dyn FnMut(
+            [u8; 32],
+            &mut dyn FnMut(&[u8], &[u8], &[u8]) -> Result<VerifiedLogin, u32>,
+        ) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let mut nonce = [0; 32];
+        for half in nonce.chunks_exact_mut(16) {
+            half.copy_from_slice(&d2_tickets::generate_nonce().map_err(io::Error::other)?);
+        }
+        let deadline = Instant::now() + ttl;
+        let mut consumed = false;
+        let mut authorize = |proof: &[u8], token: &[u8], machine_hash: &[u8]| {
+            if std::mem::replace(&mut consumed, true) {
+                return Err(bnet_crypt_vm::STATUS_INVALID);
+            }
+            if Instant::now() >= deadline {
+                return Err(bnet_crypt_vm::STATUS_EXPIRED);
+            }
+            d2_tickets::rig::verify(&nonce, &exporter, proof, token, machine_hash)
+                .map(|login| VerifiedLogin {
+                    entitlements: login.entitlements,
+                    user_hash: login.user_hash,
+                })
+                .ok_or(bnet_crypt_vm::STATUS_INVALID_SIGNATURE)
+        };
+        exchange(nonce, &mut authorize)
+    }
+}
+
 /// Tracks active verified sessions by `user_hash`.
 ///
 /// Policy: at most one active D2GS session per `user_hash`; newcomers arriving while an active
@@ -502,7 +561,7 @@ impl RealmProofGate {
             .map_err(|msg| io::Error::new(ErrorKind::InvalidInput, msg))?;
         let tls_config = build_tls_server_config(certs, key)
             .map_err(|msg| io::Error::new(ErrorKind::InvalidInput, msg))?;
-        let verifier = Arc::new(EmbeddedVmVerifier::new(login_limit)?);
+        let verifier = Arc::new(GateVerifier::new(login_limit)?);
         let bans = match bans_path {
             Some(path) => Arc::new(BanList::from_file(path)?),
             None => Arc::new(BanList::new()),
@@ -548,7 +607,7 @@ impl RealmProofGate {
         login_limit: NonZeroUsize,
         require_rotw_dlc: bool,
     ) -> Self {
-        let verifier = EmbeddedVmVerifier::new(Some(login_limit)).expect("the bundled bnet-crypt-vm image loads");
+        let verifier = GateVerifier::new(Some(login_limit)).expect("the bundled bnet-crypt-vm image loads");
         Self::quic_with_verifier(
             Arc::new(verifier),
             Arc::new(SessionRegistry::new()),
@@ -1233,6 +1292,45 @@ mod tests {
         assert_eq!(caps.count(ip("192.0.2.2")), 1);
         drop(other);
         assert_eq!(caps.total(), 0);
+    }
+
+    /// Runs one challenge of the verifier that real gates get and answers it `attempts` times with a made-up owner.
+    fn made_up_owner(attempts: usize, exporter_seen_by_client: [u8; 32]) -> Vec<Result<VerifiedLogin, u32>> {
+        let mut results = Vec::new();
+        GateVerifier::new(None)
+            .unwrap()
+            .run_challenge([1; 32], Duration::from_secs(30), &mut |nonce, authorize| {
+                let token = [&b"RIGP\x01"[..], &5u32.to_le_bytes(), b"\x07rig-one"].concat();
+                let machine_hash = [0x52; 20];
+                #[cfg(feature = "rig-proof")]
+                let (token, machine_hash, proof) = {
+                    let made = d2_tickets::rig::present("rig-one", 5, &nonce, &exporter_seen_by_client).unwrap();
+                    assert_eq!((&made.token, made.machine_hash), (&token, machine_hash));
+                    (made.token, made.machine_hash, made.proof)
+                };
+                #[cfg(not(feature = "rig-proof"))]
+                let proof = [&nonce[..], &exporter_seen_by_client, &[0; 4125 - 64]].concat();
+                for _ in 0..attempts {
+                    results.push(authorize(&proof, &token, &machine_hash));
+                }
+                Ok(())
+            })
+            .unwrap();
+        results
+    }
+
+    #[test]
+    fn only_a_test_build_takes_a_made_up_owner_and_only_once_and_on_its_own_connection() {
+        let results = made_up_owner(2, [1; 32]);
+        assert_eq!(results[0].is_ok(), cfg!(feature = "rig-proof"));
+        assert!(results[1].is_err());
+        assert!(made_up_owner(1, [2; 32])[0].is_err());
+        #[cfg(feature = "rig-proof")]
+        assert_eq!(
+            results[0],
+            Ok(VerifiedLogin { entitlements: 5, user_hash: d2_tickets::rig::user_hash("rig-one") })
+        );
+        assert_eq!(TEST_BUILD.is_some(), cfg!(feature = "rig-proof"));
     }
 
     #[test]

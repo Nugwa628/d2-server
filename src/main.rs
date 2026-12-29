@@ -37,6 +37,7 @@ mod realm_character;
 
 const USAGE: &str = "\
 Usage:
+  d2-server --version
   d2-server check-data [--data-dir PATH] [--data legacy|d2r] [--mod-dir PATH] [--d2r-unverified-build]
       [--classic] --d2r-report
   d2-server check-data [--data-dir PATH] [--data legacy|d2r] [--mod-dir PATH] [--d2r-unverified-build]
@@ -442,8 +443,22 @@ fn apply_runtime_profile(
     Ok(profile)
 }
 
+fn version() -> String {
+    let version = concat!("d2-server ", env!("CARGO_PKG_VERSION"));
+    d2_server::realm_proof::TEST_BUILD.map_or_else(|| version.into(), |notice| format!("{version} {notice}"))
+}
+
 fn main() -> ExitCode {
     let raw_args: Vec<OsString> = env::args_os().skip(1).collect();
+    if raw_args.first().is_some_and(|mode| mode == "--version") {
+        println!("{}", version());
+        return ExitCode::SUCCESS;
+    }
+    let takes_proofs = ["serve-realm", "serve-tcpip", "serve-control"];
+    let hosts = raw_args.iter().any(|arg| takes_proofs.iter().any(|mode| arg == mode));
+    if hosts && d2_server::realm_proof::TEST_BUILD.is_some() {
+        eprintln!("WARNING: {}", version());
+    }
     let is_control = raw_args.first().is_some_and(|mode| mode == "serve-control");
     let (overrides, raw_args) = match extract_profile_flags(raw_args.into_iter()) {
         Ok(parsed) => parsed,
@@ -1426,6 +1441,7 @@ impl RealmProofCliOptions {
 
 fn serve_tcpip(args: impl Iterator<Item = OsString>, runtime_profile: RuntimeProfile) -> Result<(), Box<dyn Error>> {
     let (config, exit_on_input_end, shared_stash, realm_proof_opts) = parse_tcpip_config(args)?;
+    d2_transport::udp::check_bind_addr(config.listen)?;
     let config = apply_tcpip_runtime_profile(config, runtime_profile)?;
     let realm_proof = realm_proof_opts.build(false)?;
     let stop = d2_server::host::StopHandle::default();
@@ -1891,6 +1907,7 @@ fn prepare_realm(
     runtime_profile: RuntimeProfile,
 ) -> Result<(realm::Config, bool, Option<std::sync::Arc<d2_server::realm_proof::RealmProofGate>>), Box<dyn Error>> {
     let (mut config, shared_stash, realm_proof_opts) = parse_realm_options(args)?;
+    d2_transport::udp::check_bind_addr(config.listen)?;
     union_dev_menu_env(
         &mut config.dev_menu_accounts,
         config.link_bundle.is_some(),

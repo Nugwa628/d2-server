@@ -1310,6 +1310,7 @@ impl Bound {
     }
 
     fn bind_tcp(listen: SocketAddr, advertised: Option<SocketAddrV4>) -> io::Result<Self> {
+        d2_transport::udp::check_bind_addr(listen)?;
         let listener = TcpListener::bind(listen)?;
         let listen = listener.local_addr()?;
         let advertised = match (advertised, listen) {
@@ -6911,6 +6912,14 @@ mod bound_listener_tests {
 
     fn address(text: &str) -> SocketAddr {
         text.parse().unwrap()
+    }
+
+    #[cfg(feature = "rig-proof")]
+    #[test]
+    fn a_test_build_opens_no_public_game_listener() {
+        let fault = Bound::bind(address("0.0.0.0:0"), &Transport::Tcp { advertised: None }, false).err().unwrap();
+        assert_eq!(fault.kind(), io::ErrorKind::PermissionDenied);
+        Bound::bind(address("127.0.0.1:0"), &Transport::Tcp { advertised: None }, false).unwrap();
     }
 
     #[test]

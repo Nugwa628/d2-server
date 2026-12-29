@@ -664,6 +664,7 @@ fn live_punch_hint_triggers_authenticated_d2pn_datagram_on_node_endpoint() {
 }
 
 #[test]
+#[cfg_attr(feature = "rig-proof", ignore = "binds the wildcard address")]
 fn live_punch_hint_ipv6_exchanges_verified_d2pn_datagrams_on_dual_stack_socket() {
     let Ok(peer_udp) = UdpSocket::bind("[::1]:0") else {
         return;

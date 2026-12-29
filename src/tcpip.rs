@@ -653,6 +653,7 @@ pub fn serve_until_with_options(
     shared_stash: bool,
     realm_proof: Option<Arc<crate::realm_proof::RealmProofGate>>,
 ) -> io::Result<()> {
+    d2_transport::udp::check_bind_addr(config.listen)?;
     let listener = TcpListener::bind(config.listen)?;
     serve_on_with_options(
         listener,
