@@ -1211,6 +1211,8 @@ fn the_canonical_digest_matches_between_manifest_and_handshake_and_ignores_order
     assert_eq!(digest, canonical_mod_handshake_digest(&handshake(&reversed)));
     let with_wide_states = handshake(&[mods[0], (d2_gs::d2r::WIDE_STATES, "1.0.0"), mods[1]]);
     assert_eq!(digest, canonical_mod_handshake_digest(&with_wide_states), "the wide state answer is no mod");
+    let with_missile_outcomes = handshake(&[mods[0], (d2_gs::d2r::MISSILE_OUTCOMES, "1.0.0"), mods[1]]);
+    assert_eq!(digest, canonical_mod_handshake_digest(&with_missile_outcomes), "the missile outcomes answer is no mod");
     assert_ne!(digest, vanilla);
     assert_ne!(digest, canonical_mod_manifest_digest(&manifest(&[("beta", "1.2.1"), ("alpha", "2.0.0")])));
 
@@ -1224,4 +1226,44 @@ fn the_canonical_digest_matches_between_manifest_and_handshake_and_ignores_order
         expected.update(version.as_bytes());
     }
     assert_eq!(digest, <[u8; 32]>::from(expected.finalize()));
+}
+
+#[test]
+fn quic_admission_negotiates_missile_outcomes_without_changing_realm_proof_digest() {
+    let (realm, gate) = Realm::ticket_realm(HD | ROTW_DLC, GAME);
+    let client = client();
+
+    // Old client ignores the optional core-missile-outcomes offer in its ModHandshake.
+    let (_old_conn, mut old_stream) = realm.connect(&client);
+    GsPreface::with_ticket(TicketSpec::valid(1, 7).raw()).write_to(&mut old_stream).unwrap();
+    old_stream.set_read_timeout(Some(WAIT)).unwrap();
+    d2_gs::d2r::negotiate_client_profile_and_proof(&mut old_stream, profile(), |_| Ok(presentation(7))).unwrap();
+    let offered = ModManifest::read_from(&mut old_stream).unwrap();
+    assert!(offered.offers_missile_outcomes());
+    old_stream.write_all(&ModHandshake::default().encode().unwrap()).unwrap();
+    old_stream.flush().unwrap();
+    assert!(d2_gs::d2r::ModReject::read_from(&mut old_stream).unwrap().accepted);
+    read_greeting(&mut old_stream);
+    send_join_as(&mut old_stream, CHARACTER, GAME_ID);
+    let old_logon = realm.logons.recv_timeout(WAIT).expect("old client is admitted");
+    assert!(!old_logon.connection.missile_outcomes);
+    gate.expect(&[
+        Event::StageA,
+        MockGate::stage_b(7),
+        Event::Take { game_id: GAME_ID, digest: vanilla_digest(), user_hash: user_hash(7) },
+    ]);
+
+    // New client echoes core-missile-outcomes and still produces the identical realm proof digest.
+    let (_new_conn, mut new_stream, outcome) = realm.dial_ticket(&client, &TicketSpec::valid(2, 8), 8);
+    let outcome = outcome.expect("new client is admitted");
+    assert!(outcome.manifest_accepted.expect("mod manifest accepted").offers_missile_outcomes());
+    read_greeting(&mut new_stream);
+    send_join_as(&mut new_stream, CHARACTER, GAME_ID);
+    let new_logon = realm.logons.recv_timeout(WAIT).expect("new client logon is routed");
+    assert!(new_logon.connection.missile_outcomes);
+    gate.expect(&[
+        Event::StageA,
+        MockGate::stage_b(8),
+        Event::Take { game_id: GAME_ID, digest: vanilla_digest(), user_hash: user_hash(8) },
+    ]);
 }

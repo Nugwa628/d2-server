@@ -309,6 +309,24 @@ fn only_a_client_that_accepted_wide_states_is_sent_them() {
 }
 
 #[test]
+fn only_a_client_that_accepted_missile_outcomes_is_sent_them() {
+    use d2_gs::missile_outcomes::{MissileOutcome, encode_batch_frames};
+
+    let outcome_frames = encode_batch_frames(&[MissileOutcome::RetireWall { guid: 9, cell: (120, 240) }]);
+    assert_eq!(outcome_frames.len(), 1);
+    let outcome = &outcome_frames[0];
+    let ordinary = writers::health_update(0, 1, 64);
+    let mut sent = [false, true].map(|missile_outcomes| {
+        let mut client = Client { missile_outcomes, ..client(1, b"A") };
+        client.queue_packet(&ordinary);
+        client.queue_packet(outcome);
+        client.queue.chain().concat()
+    });
+    assert_eq!(sent[0], ordinary);
+    assert_eq!(sent[1].split_off(ordinary.len()), *outcome);
+}
+
+#[test]
 fn load_complete_on_the_fourth_node_waits_for_the_second_open_flush() {
     for state in [STATE_JOINING, STATE_CHANGING_ACT] {
         let mut entrant = client(1, b"A");

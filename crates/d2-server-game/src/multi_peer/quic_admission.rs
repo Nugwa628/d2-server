@@ -125,6 +125,7 @@ pub(super) struct Established {
     pub guard: Option<ActiveSessionGuard>,
     pub slot: Option<ConnectionSlot>,
     pub wide_states: bool,
+    pub missile_outcomes: bool,
     #[cfg(feature = "quic")]
     pub ticket: Option<TicketSeat>,
 }
@@ -178,12 +179,14 @@ fn establish(
             return None;
         }
         let wide_states = admission.mod_handshake.accepts_wide_states();
+        let missile_outcomes = admission.mod_handshake.accepts_missile_outcomes();
         let QuicAdmission { login, session_guard, manifest_digest, .. } = admission;
         return Some(Established {
             login: Some(login),
             guard: Some(session_guard),
             slot: None,
             wide_states,
+            missile_outcomes,
             ticket: Some(TicketSeat { claim, manifest_digest }),
         });
     }
@@ -198,20 +201,25 @@ fn establish(
             guard: Some(admission.session_guard),
             slot: None,
             wide_states: admission.mod_handshake.accepts_wide_states(),
+            missile_outcomes: admission.mod_handshake.accepts_missile_outcomes(),
             ticket: None,
         });
     }
     let mut wide_states = false;
+    let mut missile_outcomes = false;
     if let Some(profile) = profile {
         match super::negotiation::negotiate(socket, profile, stop, deadline) {
-            Ok(handshake) => wide_states = handshake.accepts_wide_states(),
+            Ok(handshake) => {
+                wide_states = handshake.accepts_wide_states();
+                missile_outcomes = handshake.accepts_missile_outcomes();
+            }
             Err(error) => {
                 crate::realm_proof::drain_rejection(socket, &error, deadline);
                 return None;
             }
         }
     }
-    Some(Established { login: None, guard: None, slot, wide_states, ticket: None })
+    Some(Established { login: None, guard: None, slot, wide_states, missile_outcomes, ticket: None })
 }
 
 /// Without the `quic` feature no peer is a QUIC peer.

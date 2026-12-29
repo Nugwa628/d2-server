@@ -2334,6 +2334,7 @@ fn admit_stream(
     #[cfg(feature = "quic")]
     let mut ticket = None;
     let mut wide_states = false;
+    let mut missile_outcomes = false;
     let (socket, verified_login, session_guard, connection_slot) = if socket.is_quic() {
         let Some((socket, established)) =
             quic_admission::admit_quic(socket, quic, slot, profile, stop, deadline, catalogue)
@@ -2345,6 +2346,7 @@ fn admit_stream(
             ticket = established.ticket;
         }
         wide_states = established.wide_states;
+        missile_outcomes = established.missile_outcomes;
         (socket, established.login, established.guard, established.slot)
     } else if let Some(gate) = catalogue.realm_proof.as_deref() {
         let Some(profile) = profile else {
@@ -2361,11 +2363,15 @@ fn admit_stream(
             return reject(quic);
         };
         wide_states = handshake.accepts_wide_states();
+        missile_outcomes = handshake.accepts_missile_outcomes();
         (PeerStream::from(bridged), Some(login), Some(guard), None)
     } else {
         if let Some(profile) = profile {
             match negotiation::negotiate(&mut socket, profile, stop, deadline) {
-                Ok(handshake) => wide_states = handshake.accepts_wide_states(),
+                Ok(handshake) => {
+                    wide_states = handshake.accepts_wide_states();
+                    missile_outcomes = handshake.accepts_missile_outcomes();
+                }
                 Err(_) => return reject(quic),
             }
         }
@@ -2386,6 +2392,7 @@ fn admit_stream(
     connection.mod_protocol =
         profile.is_some_and(|p| p.supports(d2_gs::d2r::CAP_MOD_PROTOCOL));
     connection.wide_states = wide_states;
+    connection.missile_outcomes = missile_outcomes;
     while Instant::now() < deadline {
         if stop.is_requested() {
             return Admission::Stopped(connection);
@@ -2845,6 +2852,7 @@ impl Session<'_> {
         } else if let Some((mut client, priming_at)) = application.egress_client(self.peer) {
             client.registration = self.registration;
             client.wide_states = self.io.wide_states;
+            client.missile_outcomes = self.io.missile_outcomes;
             self.queue_active_pongs = application.queue_active_pongs(self.peer);
             let bootstrap = match bootstrap {
                 ApplicationLoad::Ready(packets)

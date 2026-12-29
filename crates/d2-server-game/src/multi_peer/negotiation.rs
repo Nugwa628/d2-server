@@ -6,15 +6,21 @@ use std::{
     time::Instant,
 };
 
-use d2_gs::d2r::{ModHandshake, ModManifest, Profile, negotiate_server_with_mods};
+use d2_gs::d2r::{CAP_MOD_PROTOCOL, ModHandshake, ModManifest, Profile, negotiate_server_with_mods};
 use d2_transport::PeerStream;
 
 use crate::{host::StopHandle, session::SOCKET_POLL};
 
-/// The active mods, plus wide unit states and tall bags for the data profile whose tables can hold them.
+/// The active mods, plus wide unit states and tall bags for extended data, and missile outcomes when mod protocol is enabled.
 pub(super) fn offered_manifest(profile: Profile) -> ModManifest {
-    let manifest = crate::mods::active_mod_manifest();
-    if profile.data_profile().is_extended() { manifest.offering_wide_states().offering_bag_rows() } else { manifest }
+    let mut manifest = crate::mods::active_mod_manifest();
+    if profile.data_profile().is_extended() {
+        manifest = manifest.offering_wide_states().offering_bag_rows();
+    }
+    if profile.supports(CAP_MOD_PROTOCOL) {
+        manifest = manifest.offering_missile_outcomes();
+    }
+    manifest
 }
 
 pub(super) fn negotiate(
@@ -81,14 +87,21 @@ impl Write for AdmissionSocket<'_> {
 
 #[cfg(test)]
 mod tests {
-    use d2_gs::d2r::{ALL_CAPABILITIES, EXTENDED_CAPABILITIES};
+    use d2_gs::d2r::{ALL_CAPABILITIES, EXTENDED_CAPABILITIES, REQUIRED_CAPABILITIES};
 
     use super::*;
 
     #[test]
-    fn only_the_extended_data_profile_offers_wide_states_and_bag_rows() {
+    fn offered_manifest_adds_core_entries_for_matching_profiles() {
         let mods = crate::mods::active_mod_manifest();
-        assert_eq!(offered_manifest(Profile::new(1, ALL_CAPABILITIES)), mods, "plain data: the manifest is unchanged");
-        assert_eq!(offered_manifest(Profile::new(1, EXTENDED_CAPABILITIES)), mods.offering_wide_states().offering_bag_rows());
+        assert_eq!(offered_manifest(Profile::new(1, REQUIRED_CAPABILITIES)), mods);
+        assert_eq!(
+            offered_manifest(Profile::new(1, ALL_CAPABILITIES)),
+            mods.clone().offering_missile_outcomes()
+        );
+        assert_eq!(
+            offered_manifest(Profile::new(1, EXTENDED_CAPABILITIES)),
+            mods.offering_wide_states().offering_bag_rows().offering_missile_outcomes()
+        );
     }
 }

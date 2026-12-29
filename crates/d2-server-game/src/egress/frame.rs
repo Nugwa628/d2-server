@@ -88,6 +88,8 @@ pub struct Client {
     pub data_profile: DataProfile,
     /// The peer accepted the wide state messages (`d2_gs::d2r::WIDE_STATES`).
     pub wide_states: bool,
+    /// The peer accepted missile outcome events (`d2_gs::d2r::MISSILE_OUTCOMES`).
+    pub missile_outcomes: bool,
     pub char_name: Vec<u8>,
     pub account: Vec<u8>,
     /// Verified seat identity and dev-menu grant set by a realm host at admission; `None` for TCP/IP games.
@@ -193,6 +195,9 @@ impl Client {
 
     pub fn queue_packet(&mut self, bytes: &[u8]) {
         if !self.wide_states && d2_gs::unit_states::wide_state_header(bytes).is_some() {
+            return;
+        }
+        if !self.missile_outcomes && d2_gs::missile_outcomes::is_missile_outcomes_frame(bytes) {
             return;
         }
         self.queue.queue(bytes);
