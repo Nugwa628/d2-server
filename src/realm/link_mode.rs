@@ -1747,10 +1747,35 @@ impl RealmApplication<'_> {
         }
     }
 
+    /// Frees the seat. One the hub still counts as attached departs first with its last image, as when its player
+    /// drops before entering the world: without that no later capture of the others is complete.
     pub(super) fn link_retire(&mut self, peer: Peer) {
-        if let Ok(index) = seat_index(peer.identity)
-            && let Some(game) = self.link.as_mut()
+        let Ok(index) = seat_index(peer.identity) else {
+            return;
+        };
+        let undeparted = self.link.as_ref().and_then(|game| {
+            let seat = game.seats[index].as_ref()?;
+            let view = game.link.game_view(game.game_uid)?;
+            view.seats.iter().any(|s| s.lease_id == seat.lease_id && s.pending_final.is_none()).then(|| Sealed::unchanged(seat))
+        });
+        if let Some(own) = undeparted
+            && !self.link_halted()
         {
+            let lease_id = own.lease_id;
+            let reason = if self.stop.is_requested() { SaveReason::Shutdown } else { SaveReason::Leave };
+            let _ = match self.link_seal_others(Some(index)) {
+                Ok(mut sealed) => {
+                    sealed.push(own);
+                    self.link_submit(reason, sealed, Some(lease_id), false)
+                }
+                Err(error) => {
+                    eprintln!("realm link departure capture failed: {error}");
+                    self.link_abort_game("departure capture failed");
+                    Ok(())
+                }
+            };
+        }
+        if let Some(game) = self.link.as_mut() {
             game.seats[index] = None;
         }
     }

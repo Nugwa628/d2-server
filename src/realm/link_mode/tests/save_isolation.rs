@@ -266,3 +266,66 @@ fn a_player_the_server_disconnects_departs_once_with_their_last_progress() {
         assert_eq!(word(&saved[&MATE]), 0x42);
     });
 }
+
+/// A joiner whose connection ends before their character loads: the peer loop only retires them.
+#[test]
+fn a_joiner_who_drops_before_loading_does_not_stop_the_saves_of_the_others() {
+    const LATE: u64 = 3;
+    with_two_players(|rig| {
+        let stash = Stash::empty_bytes();
+        let mut source = DataRoot::native_d2r(std::env::var_os("D2_SERVER_TEST_DATA_D2R").unwrap()).open(true).unwrap();
+        let bytes = native_starter::create_for_edition(&mut source, "Late", 4, 3, false, false, 1, 1).unwrap();
+        // The hub knows this image; the seat of the player who drops must keep it byte for byte.
+        let ticket = offer_with_options(&mut rig.f, LATE, "Late", GAME, 1, false, Some(stash.clone()));
+        attach_ticket(&mut rig.f, LATE, "Late", ticket);
+        let mut seat = seat_state(LATE, &bytes);
+        seat.last_stash = Some(stash);
+        seat.live = false;
+        let late = Peer { identity: SEAT_IDENTITIES[2], connection: ConnectionId(3) };
+        let (_, application) =
+            Admission::from_realm_mode_save(bytes.clone(), 1, "Late", true, false, 0, false, 3, &Tables::Native { rotw: Arc::clone(&rig.tables), base: Arc::clone(&rig.tables) }).unwrap();
+        rig.app.attached[2] = Some(AttachedCharacter {
+            peer: late,
+            pending_unit_id: NonZeroU32::new(3),
+            unit_id: None,
+            application,
+            saves: None,
+            sale: None,
+            pending_death_save: None,
+            cleanup_result: None,
+            account: "Acct3".into(),
+            dev_menu: false,
+            _account_slot: None,
+        });
+        rig.app.link.as_mut().unwrap().seats[2] = Some(seat);
+        rig.progress(0, 0x30);
+        rig.progress(1, 0x50);
+
+        rig.app.retire(late).unwrap();
+        assert!(!rig.halted(), "the game was given up");
+        let group = next_group_with_stash(&mut rig.f, |_| Ok(true));
+        receipt_for(&mut rig.f, group.group_id);
+        assert_eq!(group.reason, SaveReason::Leave);
+        let own = group.seats.iter().find(|seat| seat.lease_id == LATE).expect("the seat of the joiner");
+        assert_eq!(own.char_image, bytes);
+        assert_eq!(group.seats.len(), 3);
+
+        for round in 0..3 {
+            rig.step();
+            rig.progress(0, 0x60 + round);
+            rig.progress(1, 0x70 + round);
+            rig.periodic();
+            let saved = rig.saved();
+            assert_eq!(saved.len(), 2);
+            assert_eq!((word(&saved[&HERO]), word(&saved[&MATE])), (0x60 + round, 0x70 + round));
+        }
+        let [hero, mate] = rig.peers;
+        for (peer, lease, word_saved) in [(hero, HERO, 0x62), (mate, MATE, 0x72)] {
+            rig.app.live_remove(peer, multi_peer::LiveDeparture::Left);
+            rig.app.save_on_cleanup(peer).unwrap();
+            assert_eq!(word(&rig.saved()[&lease]), word_saved);
+            rig.app.retire(peer).unwrap();
+        }
+        assert!(!rig.app.link.as_ref().unwrap().shared.is_aborted());
+    });
+}
