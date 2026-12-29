@@ -1,4 +1,4 @@
-//! Items in the stash and the cube answer only while the player has one of them open.
+//! Items in the stash answer only while the player has it open, those in the cube while the cube or the stash is open.
 
 use d2_gs::d2gs_messages::{ClientMessage, ServerMessage, c2s};
 
@@ -11,6 +11,7 @@ use crate::{
 
 const AKARA: i32 = 0x94;
 const STASH: i32 = 0x10b;
+const ORIFICE: i32 = 0x98;
 const RING: u32 = 901;
 const POTION: u32 = 902;
 const UNKNOWN: u32 = 903;
@@ -77,7 +78,7 @@ fn requests(world: &LiveWorld, page: u8) -> Vec<(bool, Vec<u8>)> {
 }
 
 #[test]
-fn stash_and_cube_items_answer_only_while_one_of_them_is_open() {
+fn stash_and_cube_items_answer_only_while_their_page_is_open() {
     for root in native_roots() {
         let (mut world, npc_id) = talking_to(&root, AKARA);
         let room = world.slots[0].as_ref().unwrap().walker.path.room.unwrap();
@@ -107,7 +108,7 @@ fn stash_and_cube_items_answer_only_while_one_of_them_is_open() {
                 fill(&mut world, page, cursor);
                 world.area.st.loot.as_mut().unwrap().inventory(0).interact = Some((4, CUBE));
                 send(&mut world, &packet);
-                assert_ne!(state(&mut world), before, "{opcode:#x} on page {page} with the cube open");
+                assert_eq!(state(&mut world) != before, page == PAGE_CUBE, "{opcode:#x} on page {page} with the cube open");
             }
             // The cube opens from the bag, and from the open stash.
             fill(&mut world, page, false);
@@ -150,5 +151,48 @@ fn stash_and_cube_items_answer_only_while_one_of_them_is_open() {
         world.flush(PEER, false);
         world.apply(PEER, &open);
         assert_eq!(world.area.st.loot.as_mut().unwrap().inventory(0).interact, Some((4, CUBE)));
+    }
+}
+
+/// Every command that names an item or a cell of the stash or cube, against everything a player can have open.
+#[test]
+fn only_the_stash_and_the_cube_open_their_pages() {
+    for root in native_roots() {
+        let (mut world, npc_id) = talking_to(&root, AKARA);
+        let room = world.slots[0].as_ref().unwrap().walker.path.room.unwrap();
+        let [x, y] = world.slots[0].as_ref().unwrap().walker.path.subtile().map(i32::from);
+        let act = &mut world.acts[0].as_mut().unwrap().world;
+        let [stash, other] = [STASH, ORIFICE].map(|class| act.create_object(world.area.map_mut(), class, [x, y + 3], room, 0).unwrap());
+        let pair = |opcode: u8, a: u32, b: u32| [&[opcode][..], &a.to_le_bytes(), &b.to_le_bytes(), &[0; 8]].concat();
+        for (page, cube_page) in [0, PAGE_STASH, PAGE_CUBE].into_iter().flat_map(|page| [None, Some(0), Some(PAGE_STASH)].map(|cube| (page, cube))) {
+            let loot = world.area.st.loot.as_mut().unwrap();
+            let tables = std::sync::Arc::clone(&loot.data);
+            let mut items = vec![make_item(&tables.tables, POTION, b"hp1 ", mode::CONTAINER, page, 0)];
+            items.extend(cube_page.map(|page| make_item(&tables.tables, CUBE, b"box ", mode::CONTAINER, page, 0)));
+            loot.inventory(0).items = items;
+            let mut packets = vec![ClientMessage::ItemToBuffer(c2s::ItemToBuffer { item_id: RING, x: 0, y: 0, page: u32::from(page) }).encode()];
+            packets.extend([0x19, 0x20, 0x21, 0x27, 0x4C].map(|opcode| pair(opcode, POTION, RING)));
+            packets.extend([0x1F, 0x21, 0x27, 0x28, 0x29, 0x2A].map(|opcode| pair(opcode, RING, POTION)));
+            packets.extend([0x33, 0x35].map(|opcode| pair(opcode, npc_id, POTION)));
+            for (open, inventory) in [(None, None), (None, Some((1, npc_id))), (Some(other), None), (Some(stash), None), (None, Some((4, CUBE)))] {
+                let interact = &mut world.acts[0].as_mut().unwrap().world.interact;
+                interact.resize(interact.len().max(1), None);
+                interact[0] = open;
+                world.area.st.loot.as_mut().unwrap().inventory(0).interact = inventory;
+                let allowed = match page {
+                    PAGE_STASH => open == Some(stash),
+                    // The cube in the bag opens anywhere, one in the stash with the stash only.
+                    PAGE_CUBE => open == Some(stash) && cube_page.is_some() || inventory == Some((4, CUBE)) && cube_page == Some(0),
+                    _ => true,
+                };
+                for packet in &packets {
+                    assert_eq!(!world.reaches_closed_storage(0, packet), allowed, "{:#x} on page {page}, open {open:?} {inventory:?}, cube {cube_page:?}", packet[0]);
+                }
+                let everything = [&pair(0x35, npc_id, POTION)[..13], &0x8000_0000u32.to_le_bytes()].concat();
+                assert!(!world.reaches_closed_storage(0, &everything));
+                // An NPC or a cell with the number of the item is not the item.
+                assert!([pair(0x33, POTION, RING), pair(0x35, POTION, RING), pair(0x20, RING, POTION)].iter().all(|packet| !world.reaches_closed_storage(0, packet)));
+            }
+        }
     }
 }
