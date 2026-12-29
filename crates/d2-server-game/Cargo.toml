@@ -29,6 +29,7 @@ sha2 = { workspace = true, optional = true }
 [dev-dependencies]
 d2-gs = { workspace = true, features = ["client", "server"] }
 d2-server-drlg = { workspace = true, features = ["test-support"] }
+sha2 = { workspace = true }
 
 [features]
 # Fixtures and probes the root crate's tests share.

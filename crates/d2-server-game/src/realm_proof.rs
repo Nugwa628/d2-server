@@ -1241,6 +1241,7 @@ fn pump_tls_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sha2::{Digest, Sha256};
 
     fn caps(limit: usize) -> Arc<ConnectionCaps> {
         Arc::new(ConnectionCaps::new(NonZeroUsize::new(limit).unwrap()))
@@ -1302,14 +1303,20 @@ mod tests {
             .run_challenge([1; 32], Duration::from_secs(30), &mut |nonce, authorize| {
                 let token = [&b"RIGP\x01"[..], &5u32.to_le_bytes(), b"\x07rig-one"].concat();
                 let machine_hash = [0x52; 20];
+                // Written out, so that a build without the feature is asked with a proof the test build would take.
+                let mut made = Sha256::new();
+                made.update(b"d2-rig-proof/v1\0");
+                made.update(nonce);
+                made.update(exporter_seen_by_client);
+                made.update(Sha256::digest(&token));
+                made.update(machine_hash);
+                let mut proof = made.finalize().to_vec();
+                proof.resize(4125, 0);
                 #[cfg(feature = "rig-proof")]
-                let (token, machine_hash, proof) = {
-                    let made = d2_tickets::rig::present("rig-one", 5, &nonce, &exporter_seen_by_client).unwrap();
-                    assert_eq!((&made.token, made.machine_hash), (&token, machine_hash));
-                    (made.token, made.machine_hash, made.proof)
-                };
-                #[cfg(not(feature = "rig-proof"))]
-                let proof = [&nonce[..], &exporter_seen_by_client, &[0; 4125 - 64]].concat();
+                {
+                    let same = d2_tickets::rig::present("rig-one", 5, &nonce, &exporter_seen_by_client).unwrap();
+                    assert_eq!((&same.token, same.machine_hash, &same.proof), (&token, machine_hash, &proof));
+                }
                 for _ in 0..attempts {
                     results.push(authorize(&proof, &token, &machine_hash));
                 }
