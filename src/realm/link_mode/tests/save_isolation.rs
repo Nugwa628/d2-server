@@ -243,3 +243,26 @@ fn an_older_save_never_joins_a_group_that_holds_an_exchange() {
         }
     });
 }
+
+/// The order of the peer loop when the server ends the session of a player in the world.
+#[test]
+fn a_player_the_server_disconnects_departs_once_with_their_last_progress() {
+    with_two_players(|rig| {
+        let [hero, _] = rig.peers;
+        let carried = rig.world().carried_units(hero).len();
+        rig.progress(0, 0x20);
+        rig.progress(1, 0x40);
+        rig.app.live_remove(hero, multi_peer::LiveDeparture::Disconnected(multi_peer::DISCONNECT_TIMED_OUT));
+        rig.app.save_on_cleanup(hero).unwrap();
+        let saved = rig.saved();
+        assert_eq!((word(&saved[&HERO]), word(&saved[&MATE])), (0x20, 0x40));
+        assert_eq!(saved[&HERO].items.player.items.len(), carried);
+        rig.app.retire(hero).unwrap();
+        rig.step();
+        rig.progress(1, 0x42);
+        rig.periodic();
+        let saved = rig.saved();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(word(&saved[&MATE]), 0x42);
+    });
+}
