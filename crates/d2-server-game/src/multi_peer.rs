@@ -3875,11 +3875,12 @@ fn advance_frame_with(
             {
                 game.set_departure(id, LiveDeparture::Disconnected(reason));
             }
-            let Some(mut frames) = session.final_stash(application) else { continue };
+            let frames = session.final_stash(application);
             if let Some((game, _)) = egress.as_mut() {
                 // The final save follows the removal, as on a leave.
                 game.remove(application, id);
             }
+            let Some(mut frames) = frames else { continue };
             frames.push(Frame::Packet(terminated()));
             if let Err(error) = session.save_on_cleanup(application) {
                 session.close_with_cause(false, DepartureCause::Disconnected(reason));
@@ -3963,10 +3964,11 @@ fn advance_frame_with(
             {
                 game.set_departure(id, LiveDeparture::Disconnected(DISCONNECT_TIMED_OUT));
             }
-            let Some(mut frames) = session.final_stash(application) else { continue };
+            let frames = session.final_stash(application);
             if let Some((game, _)) = egress.as_mut() {
                 game.remove(application, id);
             }
+            let Some(mut frames) = frames else { continue };
             frames.push(Frame::Packet(terminated()));
             if let Err(error) = session.save(application) {
                 session.close_with_cause(false, cause);
