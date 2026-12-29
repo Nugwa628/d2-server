@@ -18,11 +18,21 @@ pub(super) fn offered_manifest(profile: Profile) -> ModManifest {
 }
 
 /// What a 1.14d seat is offered of the same manifest, from the mod channels its ticket grants. `Err` names the package
-/// without which it cannot play.
+/// without which it cannot play, and which its ticket does not grant.
 #[cfg(feature = "quic")]
 pub(super) fn classic_manifest(profile: Profile, limits: d2_tickets::SeatCapabilities) -> Result<ModManifest, String> {
     filter_classic(offered_manifest(profile), &crate::mods::active_mod_builtins(), limits)
 }
+
+/// Conveniences of the D2R client's own panels. A 1.14d seat plays without them, also where the realm requires them.
+#[cfg(feature = "quic")]
+const D2R_ONLY: [&str; 5] = [
+    crate::builtins::stash_send::STASH_SEND_NAME,
+    crate::builtins::stash_tabs::STASH_TABS_NAME,
+    crate::builtins::vendor_refresh::VENDOR_REFRESH_NAME,
+    crate::builtins::belt_refill::BELT_REFILL_NAME,
+    crate::builtins::combat_telemetry::COMBAT_TELEMETRY_NAME,
+];
 
 #[cfg(feature = "quic")]
 fn filter_classic(
@@ -42,7 +52,12 @@ fn filter_classic(
             (_, None) => return entry.required,
         };
         // Without the page mod's channel the client could neither show nor keep page 6.
-        if !offered && (entry.required || builtin == Some(crate::builtins::player_pages::PLAYER_PAGES_NAME)) {
+        let needed = match builtin {
+            Some(crate::builtins::player_pages::PLAYER_PAGES_NAME) => true,
+            Some(name) if D2R_ONLY.contains(&name) => false,
+            _ => entry.required,
+        };
+        if !offered && needed {
             missing.get_or_insert_with(|| entry.mod_id.clone());
         }
         offered
@@ -160,9 +175,9 @@ mod classic_tests {
             let mods = [("some-mod", Some(name), false)];
             assert_eq!(left(&mods, seat_channel_bit(name).unwrap()).unwrap(), ["some-mod"], "{name}");
             assert!(left(&mods, SEAT_CHANNELS_KNOWN & !seat_channel_bit(name).unwrap()).unwrap().is_empty(), "{name}");
-            // What the realm requires of everybody cannot be left out: no seat then.
+            // These are for the D2R client alone: a realm that requires them of it still takes a 1.14d seat.
             let required = [("some-mod", Some(name), true)];
-            assert_eq!(left(&required, 0), Err("some-mod".into()), "{name}");
+            assert!(left(&required, 0).unwrap().is_empty(), "{name}");
         }
         assert_eq!(left(&[("pages-mod", Some(PLAYER_PAGES_NAME), false)], pages).unwrap(), ["pages-mod"]);
         // Without that channel the client would lose sight of page 6.
@@ -179,5 +194,38 @@ mod classic_tests {
         // Plain data is named only when everybody must have it.
         let data = [("data", None, true), ("cosmetic", None, false)];
         assert_eq!(left(&data, 0).unwrap(), ["data"]);
+    }
+
+    /// The packages of the Median XL realm. Six of them leave `required` out, which makes it true.
+    const MEDIAN_XL: [(&str, Option<&str>, bool); 8] = [
+        ("data", None, true),
+        ("pages", Some("player-pages"), true),
+        ("send", Some("stash-send"), true),
+        ("tabs", Some("stash-tabs"), true),
+        ("vendor", Some("vendor-refresh"), true),
+        ("belt", Some("belt-refill"), true),
+        ("telemetry", Some("combat-telemetry"), true),
+        (WIDE_STATES, None, false),
+    ];
+
+    fn classic_client() -> u32 {
+        seat_channel_bit(WIDE_STATES).unwrap() | seat_channel_bit(PLAYER_PAGES_NAME).unwrap()
+    }
+
+    #[test]
+    fn the_median_xl_realm_takes_a_seat_with_only_wide_states_and_pages() {
+        assert_eq!(left(&MEDIAN_XL, classic_client()).unwrap(), ["data", "pages", WIDE_STATES]);
+    }
+
+    #[test]
+    fn what_a_seat_cannot_do_without_still_refuses_it() {
+        let wide = seat_channel_bit(WIDE_STATES).unwrap();
+        assert_eq!(left(&MEDIAN_XL, wide), Err("pages".into()));
+        for name in ["dev-menu", "ragdoll-physics", "not-known-yet"] {
+            let mods = [&MEDIAN_XL[..], &[("extra", Some(name), true)]].concat();
+            for granted in [classic_client(), u32::MAX] {
+                assert_eq!(left(&mods, granted), Err("extra".into()), "{name}");
+            }
+        }
     }
 }
