@@ -22,9 +22,12 @@ use crate::{
         paired_trade::{DEFAULT_TICK_ORIGIN, PairedTrade, TradeItems, Trader},
     },
     item::{
+        cube::PAGE_CUBE,
+        generate::mode,
         ground::Loot,
         pickable::{Pickable, check_if_pickable},
         pickup::Picker,
+        save::PAGE_STASH,
         trade::{TradeGate, TradeRequest},
     },
     monster::live::{Area, stat},
@@ -296,6 +299,27 @@ impl LiveWorld {
                 .and_then(|loot| loot.inventories.iter().find(|inventory| inventory.client == index))
                 .and_then(|inventory| inventory.interact)
         })
+    }
+
+    /// Whether an item request reaches into the stash or cube while neither is open. The player opens
+    /// them by interacting with an object or the cube, and the client offers those pages only then.
+    pub(super) fn reaches_closed_storage(&self, index: usize, packet: &[u8]) -> bool {
+        let word = |at: usize| packet.get(at..at + 4).map(|bytes| u32::from_le_bytes(bytes.try_into().expect("four bytes")));
+        let stored = |guid: Option<u32>| {
+            guid.is_some_and(|guid| {
+                self.area.st.loot.as_ref().into_iter().flat_map(|loot| &loot.inventories).filter(|inventory| inventory.client == index)
+                    .flat_map(|inventory| &inventory.items)
+                    .any(|item| item.guid == guid && item.mode == mode::CONTAINER && matches!(item.page, PAGE_CUBE | PAGE_STASH))
+            })
+        };
+        let reaches = match packet[0] {
+            0x18 => word(13).is_some_and(|page| page == u32::from(PAGE_CUBE) || page == u32::from(PAGE_STASH)),
+            0x19 | 0x20 | 0x4C => stored(word(1)),
+            0x1F | 0x33 => stored(word(5)),
+            0x27 => stored(word(1)) || stored(word(5)),
+            _ => false,
+        };
+        reaches && !matches!(self.interaction_target(index), Some((UNIT_OBJECT | UNIT_ITEM, _)))
     }
 
     fn stash_cube_ready(&self, index: usize, guid: u32) -> bool {

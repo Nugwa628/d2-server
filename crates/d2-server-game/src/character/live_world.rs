@@ -4046,6 +4046,12 @@ impl LiveWorld {
         if !self.area.player_packet_gate(index, packet[0]) {
             return;
         }
+        if self.reaches_closed_storage(index, packet) {
+            if packet[0] == 0x33 {
+                self.npc_transaction(index, crate::npc::packets::result::NOT_ALLOWED, -1, 0);
+            }
+            return;
+        }
         let word = |at: usize| u32::from_le_bytes(packet[at..at + 4].try_into().expect("checked length"));
         match packet[0] {
             0x01 | 0x03 if packet.len() == 5 => {

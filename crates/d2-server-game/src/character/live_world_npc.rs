@@ -313,7 +313,7 @@ impl LiveWorld {
     }
 
     /// Queue a transaction reply (0x2A) with the player's current gold balance.
-    fn npc_transaction(&mut self, index: usize, result: u8, unit: i32, trade_type: u8) {
+    pub(super) fn npc_transaction(&mut self, index: usize, result: u8, unit: i32, trade_type: u8) {
         let gold = self.npc_gold(index);
         self.npc_reply(index, &packets::transaction(result, gold, unit, trade_type));
     }

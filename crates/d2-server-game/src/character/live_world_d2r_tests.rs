@@ -59,6 +59,8 @@ mod monster_status;
 mod mosaic;
 #[path = "live_world_npc_guard_tests.rs"]
 mod npc_guard;
+#[path = "live_world_storage_guard_tests.rs"]
+mod storage_guard;
 
 /// Compare each converted build separately with the same classic archives.
 fn for_each_converted_build(check: impl Fn(&DataRoot, &DataRoot)) {
