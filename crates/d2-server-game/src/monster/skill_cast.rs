@@ -995,11 +995,8 @@ impl Ctx<'_> {
             item.profile.is_a(ITYPE_BOW) || item.profile.is_a(ITYPE_CROSSBOW)
         };
         let (itypea, etypea) = self.skill_weapon_itypea(skill_id);
-        let listed = itypea.iter().take_while(|&&t| t > 0).count();
-        let matches_type = |item: &Equipped| {
-            !etypea.iter().take_while(|&&t| t > 0).any(|&t| item.profile.is_a(t))
-                && (listed == 0 || itypea[..listed].iter().any(|&t| item.profile.is_a(t)))
-        };
+        let has_filter = itypea.iter().any(|&t| t > 0) || etypea.iter().any(|&t| t > 0);
+        let matches_type = |item: &Equipped| Self::weapon_matches_skill_types(item, &itypea, &etypea);
 
         let active = slots.into_iter().find_map(|(slot, item)| item.filter(|w| Some(w.guid) == active_guid).map(|w| (slot, w)));
         if let Some((active_slot, active_item)) = active
@@ -1012,9 +1009,9 @@ impl Ctx<'_> {
                 return Some(active_slot);
             }
         }
-        if listed > 0 {
+        if has_filter || active.is_some_and(|(_, w)| !w.usable()) {
             for (slot, item) in slots {
-                let Some(item) = item.filter(|w| w.usable() && Some(w.guid) != active_guid) else { continue };
+                let Some(item) = item.filter(|w| Some(w.guid) != active_guid) else { continue };
                 if !matches_type(item) {
                     continue;
                 }
@@ -1024,14 +1021,6 @@ impl Ctx<'_> {
                 if is_ammo(item) {
                     return Some(slot);
                 }
-            }
-        }
-        if let Some((active_slot, active_item)) = active {
-            if is_bow(active_item) {
-                return slots.into_iter().find_map(|(slot, item)| item.filter(|i| is_ammo(i)).map(|_| slot));
-            }
-            if is_ammo(active_item) {
-                return Some(active_slot);
             }
         }
         None
@@ -2589,12 +2578,54 @@ mod gate_tests {
         a.st.combat.arms.insert(PLAYER, Arms { weapon: Some(sword), other: Some(taxe(0)), ..Default::default() });
         assert!(!a.with_ctx(|ctx| ctx.srv_start_skill(PLAYER, 7)));
 
-        a.st.combat.arms.insert(PLAYER, Arms { weapon: Some(jave), other: Some(taxe(6)), ..Default::default() });
+        a.st.combat.arms.insert(PLAYER, Arms { weapon: Some(jave.clone()), other: Some(taxe(6)), ..Default::default() });
         a.with_ctx(|ctx| {
             assert!(ctx.srv_start_skill(PLAYER, 7));
             ctx.finish_skill_action(PLAYER, 7, 1, throw_row, true);
             assert_eq!(ctx.st.combat.arms[&PLAYER].weapon.as_ref().unwrap().stat(cstat::QUANTITY), 9);
             assert_eq!(ctx.st.combat.arms[&PLAYER].other.as_ref().unwrap().stat(cstat::QUANTITY), 5);
+        });
+
+        // Mismatched mainhand javelin with no matching offhand must NOT validate or consume mainhand.
+        a.st.combat.arms.insert(PLAYER, Arms { weapon: Some(jave.clone()), other: None, ..Default::default() });
+        a.with_ctx(|ctx| {
+            assert!(!ctx.srv_start_skill(PLAYER, 7));
+            ctx.finish_skill_action(PLAYER, 7, 1, throw_row, true);
+            assert_eq!(ctx.st.combat.arms[&PLAYER].weapon.as_ref().unwrap().stat(cstat::QUANTITY), 9);
+        });
+
+        // Broken matching mainhand falls back to usable matching offhand.
+        let mut broken_taxe = taxe(4);
+        broken_taxe.guid = 104;
+        broken_taxe.broken = true;
+        a.st.combat.arms.insert(PLAYER, Arms { weapon: Some(broken_taxe), other: Some(taxe(6)), ..Default::default() });
+        a.with_ctx(|ctx| {
+            assert!(ctx.srv_start_skill(PLAYER, 7));
+            ctx.finish_skill_action(PLAYER, 7, 1, throw_row, true);
+            assert_eq!(ctx.st.combat.arms[&PLAYER].weapon.as_ref().unwrap().stat(cstat::QUANTITY), 4);
+            assert_eq!(ctx.st.combat.arms[&PLAYER].other.as_ref().unwrap().stat(cstat::QUANTITY), 5);
+        });
+
+        // Sparse itypea ([0, ITYPE_TAXE, 0]) and exclusion-only etypea ([0, ITYPE_JAVE]) via skill_rules.
+        use crate::item::ground::{Loot, LootData};
+        use crate::item::skill_select::SkillRule;
+        use crate::item::tables::ItemTables;
+        let mut loot_data = LootData::new(ItemTables::synthetic(Vec::new(), Vec::new(), Vec::new()));
+        loot_data.skill_rules = vec![SkillRule::default(); 10];
+        loot_data.skill_rules[7].itypea = [0, ITYPE_TAXE as i16, 0];
+        loot_data.skill_rules[8].etypea = [0, ITYPE_JAVE as i16];
+        a.st.loot = Some(Loot::new(std::sync::Arc::new(loot_data), 1));
+        a.st.combat.arms.insert(PLAYER, Arms { weapon: Some(jave), other: Some(taxe(3)), ..Default::default() });
+        a.with_ctx(|ctx| {
+            assert!(ctx.srv_start_skill(PLAYER, 7));
+            ctx.finish_skill_action(PLAYER, 7, 1, throw_row, true);
+            assert_eq!(ctx.st.combat.arms[&PLAYER].weapon.as_ref().unwrap().stat(cstat::QUANTITY), 9);
+            assert_eq!(ctx.st.combat.arms[&PLAYER].other.as_ref().unwrap().stat(cstat::QUANTITY), 2);
+
+            assert!(ctx.srv_start_skill(PLAYER, 8));
+            ctx.finish_skill_action(PLAYER, 8, 1, plain_throw, true);
+            assert_eq!(ctx.st.combat.arms[&PLAYER].weapon.as_ref().unwrap().stat(cstat::QUANTITY), 9);
+            assert_eq!(ctx.st.combat.arms[&PLAYER].other.as_ref().unwrap().stat(cstat::QUANTITY), 1);
         });
     }
 

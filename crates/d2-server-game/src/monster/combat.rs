@@ -3476,6 +3476,13 @@ impl Ctx<'_> {
         (itypea.iter().any(|&t| t > 0) || etypea.iter().any(|&t| t > 0)).then_some((itypea, etypea))
     }
 
+    pub(super) fn weapon_matches_skill_types(w: &Equipped, itypea: &[i32; 3], etypea: &[i32; 2]) -> bool {
+        let has_itype = itypea.iter().any(|&t| t > 0);
+        w.usable()
+            && !etypea.iter().any(|&t| t > 0 && w.profile.is_a(t))
+            && (!has_itype || itypea.iter().any(|&t| t > 0 && w.profile.is_a(t)))
+    }
+
     fn player_missile_weapons(&self, player: UnitId, row: &MissileRow, skill_id: i32) -> (Option<u32>, Option<WeaponProfile>, Option<WeaponProfile>) {
         let active = self.active_weapon_guid(player);
         let arms = self.st.combat.arms.get(&player);
@@ -3487,12 +3494,7 @@ impl Ctx<'_> {
             _ => (None, None),
         };
         if let Some((itypea, etypea)) = self.missile_skill_weapon_types(row, skill_id) {
-            let has_itype = itypea.iter().any(|&t| t > 0);
-            let matches = |w: &Equipped| {
-                w.usable()
-                    && !etypea.iter().any(|&t| t > 0 && w.profile.is_a(t))
-                    && (!has_itype || itypea.iter().any(|&t| t > 0 && w.profile.is_a(t)))
-            };
+            let matches = |w: &Equipped| Self::weapon_matches_skill_types(w, &itypea, &etypea);
             if !weapon.is_some_and(matches) && other.is_some_and(matches) {
                 std::mem::swap(&mut weapon, &mut other);
             }
