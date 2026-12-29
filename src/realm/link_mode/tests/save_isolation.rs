@@ -9,45 +9,45 @@ use crate::{
     session::{ApplicationLoad, queue_load_into},
 };
 
-const HERO: u64 = 1;
-const MATE: u64 = 2;
+pub(super) const HERO: u64 = 1;
+pub(super) const MATE: u64 = 2;
 
-struct Rig<'a> {
-    f: Fixture,
-    app: RealmApplication<'a>,
-    tables: Arc<NativeTables>,
-    peers: [Peer; 2],
-    frame: u32,
+pub(super) struct Rig<'a> {
+    pub(super) f: Fixture,
+    pub(super) app: RealmApplication<'a>,
+    pub(super) tables: Arc<NativeTables>,
+    pub(super) peers: [Peer; 2],
+    pub(super) frame: u32,
 }
 
 impl Rig<'_> {
-    fn world(&mut self) -> &mut LiveWorld {
+    pub(super) fn world(&mut self) -> &mut LiveWorld {
         self.app.live.as_mut().unwrap().installed().unwrap()
     }
 
     /// Change a quest word of `client`, which only a new save of that player can keep.
-    fn progress(&mut self, client: usize, word: u16) {
+    pub(super) fn progress(&mut self, client: usize, word: u16) {
         self.world().with_quest_fixture(|quests| {
             let player = quests.player_by_client(client).unwrap();
             quests.players[player].record[PROGRESS] = word;
         });
     }
 
-    fn step(&mut self) {
+    pub(super) fn step(&mut self) {
         self.frame += 1;
         self.app.live_frame(self.frame, BTreeMap::new()).unwrap();
     }
 
-    fn periodic(&mut self) {
+    pub(super) fn periodic(&mut self) {
         self.app.link_checkpoint(true).unwrap();
     }
 
-    fn halted(&self) -> bool {
+    pub(super) fn halted(&self) -> bool {
         self.app.link.as_ref().unwrap().halted()
     }
 
     /// The next group the hub received, committed: each lease's character.
-    fn saved(&mut self) -> BTreeMap<u64, D2rSave> {
+    pub(super) fn saved(&mut self) -> BTreeMap<u64, D2rSave> {
         assert!(!self.halted(), "the game was given up");
         let group = next_group_with_stash(&mut self.f, |_| Ok(true));
         receipt_for(&mut self.f, group.group_id);
@@ -62,12 +62,21 @@ impl Rig<'_> {
 
 const PROGRESS: usize = 2;
 
-fn word(save: &D2rSave) -> u16 {
+pub(super) fn word(save: &D2rSave) -> u16 {
     save.head.quests.records[0].words[PROGRESS]
 }
 
 /// Two native players in one linked game, both saved once.
 fn with_two_players(run: impl FnOnce(&mut Rig<'_>)) {
+    with_two_seats(linked, attach_native, run);
+}
+
+/// Like `with_two_players`; `seat` offers and attaches the seat of a lease with the character image and stash.
+pub(super) fn with_two_seats(
+    linked: impl FnOnce() -> Fixture,
+    seat: impl Fn(&mut Fixture, u64, &str, Vec<u8>, Vec<u8>),
+    run: impl FnOnce(&mut Rig<'_>),
+) {
     let Some(path) = std::env::var_os("D2_SERVER_TEST_DATA_D2R") else {
         eprintln!("skipped: no native D2R installation configured");
         return;
@@ -80,12 +89,12 @@ fn with_two_players(run: impl FnOnce(&mut Rig<'_>)) {
     let native = Arc::new(NativeTables::read(&mut source).unwrap());
     let tables = Tables::Native { rotw: Arc::clone(&native), base: Arc::clone(&native) };
     let stash = Stash::empty_bytes();
+    let images = ["Hero", "Mate"].map(|name| native_starter::create_for_edition(&mut source, name, 4, 3, false, false, 1, 1).unwrap());
     // The slow part comes first: the link fences itself while nobody answers its heartbeats.
     let world = LiveWorld::create_game_with_profile(None, &root, RuntimeProfile::d2r34_vanilla(), true, 0, false, 1);
     let mut f = linked();
-    for (lease, name) in [(HERO, "Hero"), (MATE, "Mate")] {
-        let ticket = offer_with_options(&mut f, lease, name, GAME, 1, false, Some(stash.clone()));
-        attach_ticket(&mut f, lease, name, ticket);
+    for ((lease, name), image) in [(HERO, "Hero"), (MATE, "Mate")].into_iter().zip(&images) {
+        seat(&mut f, lease, name, image.clone(), stash.clone());
     }
     let (bank, promotion, stop) = (Mutex::new(SeatBank::new(2)), PromotionGate::default(), StopHandle::default());
     let window = Arc::new(InitialFrameWindow::default());
@@ -112,7 +121,7 @@ fn with_two_players(run: impl FnOnce(&mut Rig<'_>)) {
     };
     let peers = [0, 1].map(|index| Peer { identity: SEAT_IDENTITIES[index], connection: ConnectionId(index as u64 + 1) });
     for (index, name) in ["Hero", "Mate"].into_iter().enumerate() {
-        let bytes = native_starter::create_for_edition(&mut source, name, 4, 3, false, false, 1, 1).unwrap();
+        let bytes = images[index].clone();
         let (_, mut application) = Admission::from_realm_mode_save(bytes.clone(), 1, name, true, false, 0, false, 3, &tables).unwrap();
         application.attach_stash(stash.clone(), Some(1)).unwrap();
         app.attached[index] = Some(AttachedCharacter {
@@ -270,6 +279,44 @@ fn a_player_the_server_disconnects_departs_once_with_their_last_progress() {
     });
 }
 
+pub(super) fn attach_native(f: &mut Fixture, lease: u64, name: &str, _: Vec<u8>, stash: Vec<u8>) {
+    let ticket = offer_with_options(f, lease, name, GAME, 1, false, Some(stash));
+    attach_ticket(f, lease, name, ticket);
+}
+
+/// A third player whose seat is attached and whose character has not loaded; with the image the hub knows.
+pub(super) fn join_late(
+    rig: &mut Rig<'_>,
+    lease: u64,
+    attach: impl FnOnce(&mut Fixture, u64, &str, Vec<u8>, Vec<u8>),
+) -> (Peer, Vec<u8>) {
+    let stash = Stash::empty_bytes();
+    let mut source = DataRoot::native_d2r(std::env::var_os("D2_SERVER_TEST_DATA_D2R").unwrap()).open(true).unwrap();
+    let bytes = native_starter::create_for_edition(&mut source, "Late", 4, 3, false, false, 1, 1).unwrap();
+    attach(&mut rig.f, lease, "Late", bytes.clone(), stash.clone());
+    let mut seat = seat_state(lease, &bytes);
+    seat.last_stash = Some(stash);
+    seat.live = false;
+    let peer = Peer { identity: SEAT_IDENTITIES[2], connection: ConnectionId(3) };
+    let tables = Tables::Native { rotw: Arc::clone(&rig.tables), base: Arc::clone(&rig.tables) };
+    let (_, application) = Admission::from_realm_mode_save(bytes.clone(), 1, "Late", true, false, 0, false, 3, &tables).unwrap();
+    rig.app.attached[2] = Some(AttachedCharacter {
+        peer,
+        pending_unit_id: NonZeroU32::new(3),
+        unit_id: None,
+        application,
+        saves: None,
+        sale: None,
+        pending_death_save: None,
+        cleanup_result: None,
+        account: "Acct3".into(),
+        dev_menu: false,
+        _account_slot: None,
+    });
+    rig.app.link.as_mut().unwrap().seats[2] = Some(seat);
+    (peer, bytes)
+}
+
 /// An idle game that closes lets its players go without taking them out of the world first.
 #[test]
 fn a_player_still_in_the_world_is_never_saved_with_an_older_image() {
@@ -290,32 +337,8 @@ fn a_player_still_in_the_world_is_never_saved_with_an_older_image() {
 fn a_joiner_who_drops_before_loading_does_not_stop_the_saves_of_the_others() {
     const LATE: u64 = 3;
     with_two_players(|rig| {
-        let stash = Stash::empty_bytes();
-        let mut source = DataRoot::native_d2r(std::env::var_os("D2_SERVER_TEST_DATA_D2R").unwrap()).open(true).unwrap();
-        let bytes = native_starter::create_for_edition(&mut source, "Late", 4, 3, false, false, 1, 1).unwrap();
-        // The hub knows this image; the seat of the player who drops must keep it byte for byte.
-        let ticket = offer_with_options(&mut rig.f, LATE, "Late", GAME, 1, false, Some(stash.clone()));
-        attach_ticket(&mut rig.f, LATE, "Late", ticket);
-        let mut seat = seat_state(LATE, &bytes);
-        seat.last_stash = Some(stash);
-        seat.live = false;
-        let late = Peer { identity: SEAT_IDENTITIES[2], connection: ConnectionId(3) };
-        let (_, application) =
-            Admission::from_realm_mode_save(bytes.clone(), 1, "Late", true, false, 0, false, 3, &Tables::Native { rotw: Arc::clone(&rig.tables), base: Arc::clone(&rig.tables) }).unwrap();
-        rig.app.attached[2] = Some(AttachedCharacter {
-            peer: late,
-            pending_unit_id: NonZeroU32::new(3),
-            unit_id: None,
-            application,
-            saves: None,
-            sale: None,
-            pending_death_save: None,
-            cleanup_result: None,
-            account: "Acct3".into(),
-            dev_menu: false,
-            _account_slot: None,
-        });
-        rig.app.link.as_mut().unwrap().seats[2] = Some(seat);
+        // The seat of the player who drops must keep the hub's image byte for byte.
+        let (late, bytes) = join_late(rig, LATE, attach_native);
         rig.progress(0, 0x30);
         rig.progress(1, 0x50);
 

@@ -5,6 +5,8 @@ use std::{io, net::SocketAddr, sync::Arc, time::Instant};
 use d2_gs::d2r::Profile;
 #[cfg(feature = "quic")]
 use d2_gs::d2gs_messages::c2s::JoinGame;
+#[cfg(feature = "quic")]
+use d2_tickets::{SEAT_CAP_EDITION3_WITHOUT_DLC, SeatGrant};
 use d2_transport::{PeerListener, PeerStream};
 
 #[cfg(feature = "quic")]
@@ -125,6 +127,8 @@ pub(super) struct Established {
     pub guard: Option<ActiveSessionGuard>,
     pub slot: Option<ConnectionSlot>,
     pub wide_states: bool,
+    /// The mod channels a 1.14d seat may use; `None` for a D2R client, which may use every one.
+    pub mod_channels: Option<Vec<u16>>,
     #[cfg(feature = "quic")]
     pub ticket: Option<TicketSeat>,
 }
@@ -168,7 +172,31 @@ fn establish(
             return None;
         };
         let mut claim = ClaimGuard::new(ticket_gate, seat);
-        let Ok(admission) = negotiate_after_preface(socket, conn, gate, profile, slot, stop, deadline) else {
+        let mut mod_channels = None;
+        let negotiated = if let Some(grant) = claim.seat().grant {
+            let Ok(offer) = super::negotiation::classic_manifest(profile, grant.capabilities) else {
+                claim.fail(SEAT_ABORT_STAGE_B);
+                conn.close(TICKET_REJECTED_CODE, b"ticket refused");
+                return None;
+            };
+            mod_channels = Some(offer.mods.iter().map(|entry| entry.channel_id).collect());
+            let identity_ref = claim.seat().identity_ref;
+            match grant.device_key() {
+                Some(key) => {
+                    let seat = (preface.ticket.as_slice(), key, identity_ref);
+                    gate.authenticate_device_seat(socket, conn, profile, &offer, seat, stop, deadline)
+                }
+                None => gate.authenticate_quic(socket, conn, profile, &offer, true, stop, deadline),
+            }
+            .map(|admission| QuicAdmission {
+                session_guard: admission.session_guard.holding(slot),
+                manifest_digest: crate::realm_proof::canonical_mod_manifest_digest(&crate::mods::active_mod_manifest()),
+                ..admission
+            })
+        } else {
+            negotiate_after_preface(socket, conn, gate, profile, slot, stop, deadline)
+        };
+        let Ok(admission) = negotiated else {
             claim.fail(SEAT_ABORT_PROOF);
             return None;
         };
@@ -180,10 +208,11 @@ fn establish(
         let wide_states = admission.mod_handshake.accepts_wide_states();
         let QuicAdmission { login, session_guard, manifest_digest, .. } = admission;
         return Some(Established {
-            login: Some(login),
+            login,
             guard: Some(session_guard),
             slot: None,
             wide_states,
+            mod_channels,
             ticket: Some(TicketSeat { claim, manifest_digest }),
         });
     }
@@ -194,10 +223,11 @@ fn establish(
     if let Some(gate) = catalogue.realm_proof.as_deref() {
         let admission = negotiate_after_preface(socket, conn, gate, profile?, slot, stop, deadline).ok()?;
         return Some(Established {
-            login: Some(admission.login),
+            wide_states: admission.mod_handshake.accepts_wide_states(),
+            login: admission.login,
             guard: Some(admission.session_guard),
             slot: None,
-            wide_states: admission.mod_handshake.accepts_wide_states(),
+            mod_channels: None,
             ticket: None,
         });
     }
@@ -211,7 +241,7 @@ fn establish(
             }
         }
     }
-    Some(Established { login: None, guard: None, slot, wide_states, ticket: None })
+    Some(Established { login: None, guard: None, slot, wide_states, mod_channels: None, ticket: None })
 }
 
 /// Without the `quic` feature no peer is a QUIC peer.
@@ -240,7 +270,7 @@ pub(super) fn negotiate_after_preface(
     deadline: Instant,
 ) -> io::Result<QuicAdmission> {
     let manifest = super::negotiation::offered_manifest(profile);
-    let admission = gate.authenticate_quic(stream, conn, profile, &manifest, stop, deadline)?;
+    let admission = gate.authenticate_quic(stream, conn, profile, &manifest, false, stop, deadline)?;
     Ok(QuicAdmission { session_guard: admission.session_guard.holding(slot), ..admission })
 }
 
@@ -274,6 +304,8 @@ pub enum TicketReject {
     IdentityMismatch,
     /// The Reign of the Warlock entitlement is missing.
     EntitlementMissing,
+    /// The 1.14d client cannot play this character.
+    ClassicUnsupported,
     /// The `JoinGame` names another character or game than the ticket's offer.
     WrongCharacter,
     /// The gate is at capacity or its link is down.
@@ -321,6 +353,17 @@ pub struct ClaimedSeat {
     pub identity_ref: [u8; 16],
     /// The signed ticket's developer-menu claim.
     pub dev_menu: bool,
+    /// The signed limits of a 1.14d seat; `None` for a D2R client.
+    pub grant: Option<SeatGrant>,
+}
+
+/// Whether a seat may enter a game of `edition`. The entitlements come from the realm proof, or from the ticket for a
+/// device key; a grant can also let an invited player into an edition 3 game without them.
+#[cfg(feature = "quic")]
+pub fn seat_allows_edition(grant: Option<&SeatGrant>, login: Option<&VerifiedLogin>, edition: u8) -> bool {
+    let without_dlc = grant.is_some_and(|grant| grant.capabilities.flags & SEAT_CAP_EDITION3_WITHOUT_DLC != 0);
+    let entitlements = login.map_or_else(|| grant.map_or(0, |grant| grant.entitlements), |login| login.entitlements);
+    without_dlc || VerifiedLogin { entitlements, user_hash: [0; 32] }.allows_native_edition(edition)
 }
 
 /// A seat whose take the hub acknowledged.
@@ -337,6 +380,8 @@ pub struct LeaseRef {
     pub negotiated_manifest: [u8; 32],
     /// The signed ticket's developer-menu claim, carried from the claimed seat.
     pub dev_menu: bool,
+    /// The signed limits of a 1.14d seat, carried from the claimed seat.
+    pub grant: Option<SeatGrant>,
 }
 
 /// The multi-node ticket seam; every method may block briefly, but `abort_seat` only queues its compensation.
@@ -348,12 +393,13 @@ pub trait TicketAdmissionGate: Send + Sync {
     /// Stage B, after `0xED` and before the greeting: the negotiated manifest, entitlement and identity.
     fn stage_b_verify(&self, claim: &ClaimedSeat, admission: &QuicAdmission) -> Result<(), TicketReject>;
 
-    /// Runs once `JoinGame` names the offered character and game: `SeatTake` within its 6 s deadline.
+    /// Runs once `JoinGame` names the offered character and game: `SeatTake` within its 6 s deadline. `login` is `None`
+    /// only for a seat whose ticket names a device key.
     fn take_seat(
         &self,
         claim: &ClaimedSeat,
         request: &JoinGame,
-        login: &VerifiedLogin,
+        login: Option<&VerifiedLogin>,
         manifest_digest: [u8; 32],
     ) -> Result<LeaseRef, TicketReject>;
 
@@ -420,10 +466,10 @@ impl TicketSeat {
             claim.fail(SEAT_ABORT_CHARACTER);
             return Err(TicketReject::WrongCharacter);
         }
-        let Some(login) = login else {
+        if login.is_none() && seat.grant.as_ref().and_then(SeatGrant::device_key).is_none() {
             claim.fail(SEAT_ABORT_STAGE_B);
             return Err(TicketReject::IdentityMismatch);
-        };
+        }
         match claim.gate.take_seat(seat, request, login, manifest_digest) {
             Ok(lease) => Ok(claim.into_taken(lease)),
             Err(reject) => {

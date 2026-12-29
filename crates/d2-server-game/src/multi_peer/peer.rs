@@ -223,6 +223,8 @@ pub(super) struct PeerIo<'scope> {
     pub(super) shared_stash: bool,
     pub(super) mod_protocol: bool,
     pub(super) wide_states: bool,
+    /// The mod channels of a 1.14d seat; `None` for every other client.
+    pub(super) mod_channels: Option<Vec<u16>>,
     pub(super) pending_stash: Option<Request>,
     pub(super) pending_difficulty_scaling: Option<Option<u8>>,
     pub(super) pending_mod_messages: Vec<(u16, Vec<u8>)>,
@@ -306,6 +308,7 @@ pub(super) fn spawn<'scope, 'env: 'scope>(
     let shared_stash = connection.shared_stash;
     let mod_protocol = connection.mod_protocol;
     let wide_states = connection.wide_states;
+    let mod_channels = connection.mod_channels.take();
     let handler = thread::Builder::new()
         .name("d2r-multi-peer".into())
         .spawn_scoped(scope, move || {
@@ -354,6 +357,7 @@ pub(super) fn spawn<'scope, 'env: 'scope>(
         shared_stash,
         mod_protocol,
         wide_states,
+        mod_channels,
         pending_stash: None,
         pending_difficulty_scaling: None,
         pending_mod_messages: Vec::new(),

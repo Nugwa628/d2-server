@@ -269,6 +269,11 @@ pub(crate) enum LinkSignal {
         lease_epoch: u64,
         reason: SeatLostReason,
     },
+    /// The hub wants this one player to leave with a final save. It repeats this until the lease ended.
+    SeatEnd {
+        game_uid: u64,
+        lease_id: u64,
+    },
     /// The hub accepted the take; attach the seat at the next world-tick barrier.
     SeatTakeActive {
         lease_id: u64,
@@ -1210,7 +1215,13 @@ impl<C: FenceClock> LinkCore<C> {
             } => {
                 self.lose_seat(lease_id, lease_epoch, SeatLostReason::Revoked);
             }
-            ControlFrame::SeatOffer(offer) => self.on_seat_offer(offer),
+            ControlFrame::SeatOffer(offer) => self.on_seat_offer(offer, None),
+            ControlFrame::ClassicSeatOffer(classic) if self.tickets.takes_classic_seats() => {
+                self.on_seat_offer(classic.offer, Some(classic.grant));
+            }
+            ControlFrame::SeatEnd(end) if self.tickets.takes_classic_seats() => {
+                self.on_seat_end(end.lease_id, end.lease_epoch);
+            }
             ControlFrame::SeatClaimAck {
                 lease_id,
                 lease_epoch,

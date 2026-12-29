@@ -440,6 +440,8 @@ struct ServerModRuntime {
     overlays: Option<Arc<AssetOverlays>>,
     channels: ModChannelMap,
     manifest: WireModManifest,
+    /// The built-in each active package names, by mod id.
+    builtins: std::collections::BTreeMap<String, String>,
     manager: Mutex<ModManager>,
 }
 
@@ -487,6 +489,11 @@ impl ServerMods {
         }
         let manifest = WireModManifest { mods: entries };
         manifest.validate()?;
+        let builtins = manifest
+            .mods
+            .iter()
+            .filter_map(|entry| Some((entry.mod_id.clone(), manager.builtin_plugin(&entry.mod_id)?.to_owned())))
+            .collect();
 
         let sender: Arc<dyn ModNetSender> = Arc::new(ServerModNetSender {
             channels: channels.clone(),
@@ -502,6 +509,7 @@ impl ServerMods {
             overlays,
             channels,
             manifest,
+            builtins,
             manager: Mutex::new(manager),
         });
         *active_slot().write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&runtime));
@@ -570,6 +578,11 @@ pub fn active_mod_manifest() -> WireModManifest {
     current_runtime()
         .map(|rt| rt.manifest.clone())
         .unwrap_or_default()
+}
+
+/// The built-in that each active package names in its manifest, by mod id; a package of plain data has none.
+pub fn active_mod_builtins() -> std::collections::BTreeMap<String, String> {
+    current_runtime().map(|rt| rt.builtins.clone()).unwrap_or_default()
 }
 
 /// Resolves a dynamically assigned session `u16` channel ID back to its active `mod_id`.

@@ -5,9 +5,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use d2_link::control::{
-    ControlFrame, GameOpen, Heartbeat, HeartbeatAck, HeartbeatSeat, HeartbeatVerdict,
+    ClassicSeatOffer, ControlFrame, EDITION_MASK_CLASSIC_SEATS, GameOpen, Heartbeat, HeartbeatAck, HeartbeatSeat, HeartbeatVerdict,
     HeartbeatVerdictKind, Hello, LocalSeatState, PunchHint, Refused, SaveOutcome, SaveReceipt,
-    SaveRejectReason, SeatClaimVerdict, SeatOffer, SeatTakeVerdict, Welcome, WelcomeVerdict,
+    SaveRejectReason, SeatClaimVerdict, SeatEnd, SeatEndReason, SeatOffer, SeatTakeVerdict, Welcome, WelcomeVerdict,
     WelcomeVerdictKind,
 };
 use d2_link::streams::SaveReason;
@@ -18,7 +18,7 @@ use d2_link::{
 };
 use d2_realm::GsEndpoint;
 use d2_tickets::{
-    KeyState, PublicKeyEntry, SigningKeyPair, TICKET_TTL_MS, TicketBody, TicketError,
+    DeviceKey, KeyState, Principal, SEAT_CAP_CLASSIC_114D, SeatCapabilities, SeatGrant, SeatProofKind, SeatTicketBody, PublicKeyEntry, SigningKeyPair, TICKET_TTL_MS, TicketBody, TicketError,
     encode_character_name, encode_node_id, identity_ref_from_user_hash, nonce_hash,
 };
 use sha2::{Digest, Sha256};
@@ -30,7 +30,7 @@ use super::fsm::{
 };
 use super::groups::{GameError, SeatImage};
 use super::tickets::{
-    ClaimStatus, StageBError, TakeStatus, TargetGame, TicketReject, abort_reason,
+    ClaimStatus, SeatIdentity, StageBError, TakeStatus, TargetGame, TicketReject, abort_reason,
 };
 use super::transport::{MAX_CONCURRENT_PUNCHES, PunchLimiter};
 
@@ -38,6 +38,10 @@ const WALL0: u64 = 1_700_000_000_000;
 const CERT: [u8; 32] = [0x22; 32];
 const MANIFEST: [u8; 32] = [0x33; 32];
 const USER_HASH: [u8; 32] = [0x55; 32];
+
+pub(super) fn owner(user_hash: [u8; 32], entitlements: u32) -> SeatIdentity {
+    SeatIdentity::Owner { user_hash, entitlements }
+}
 const INCARNATION: [u8; 16] = [0x44; 16];
 const GAME: u64 = 100;
 const OTHER_GAME: u64 = 200;
@@ -211,6 +215,10 @@ impl Rig {
     }
 
     fn with(local_hub: bool) -> Self {
+        Self::with_editions(local_hub, 0b11)
+    }
+
+    fn with_editions(local_hub: bool, edition_mask: u16) -> Self {
         let clock = VirtualFenceClock::new(1_000);
         let wall_clock = clock.clone();
         let wall = Arc::new(move || {
@@ -223,7 +231,7 @@ impl Rig {
             protocol: 1,
             data_hash: [1; 32],
             manifest: MANIFEST,
-            edition_mask: 0b11,
+            edition_mask,
             max_seats: 8,
             endpoint: endpoint(),
             boot_id: [9; 16],
@@ -446,6 +454,18 @@ impl Rig {
 
     /// Like `offer`, signing the ticket with the given developer-menu claim.
     fn offer_with_dev_menu(&mut self, conn: u64, game_uid: u64, lease: u64, key_id: u8, stash: bool, dev_menu: bool) -> Vec<u8> {
+        let (body, offer, record) = self.offer_parts(game_uid, lease, stash, dev_menu);
+        let ticket = signer(key_id).sign(&body).unwrap().to_vec();
+        let fx = self.recv(conn, ControlFrame::SeatOffer(offer));
+        assert!(fx.frames().is_empty(), "the offer waits for its record");
+        self.core.on_seat_record(conn, record);
+        let fx = self.fx();
+        assert!(fx.has_frame(|f| matches!(f, ControlFrame::SeatOfferAck { ok: true, .. })));
+        ticket
+    }
+
+    /// The ticket, the offer and the record of one seat.
+    fn offer_parts(&self, game_uid: u64, lease: u64, stash: bool, dev_menu: bool) -> (TicketBody, SeatOffer, SeatRecord) {
         let hub_now = WALL0 + self.now();
         let nonce = [lease as u8; 16];
         let identity_ref = identity_ref_from_user_hash(&USER_HASH);
@@ -471,7 +491,6 @@ impl Rig {
             identity_ref,
             dev_menu,
         };
-        let ticket = signer(key_id).sign(&body).unwrap().to_vec();
         let offer = SeatOffer {
             lease_id: lease,
             lease_epoch: 1,
@@ -497,12 +516,7 @@ impl Rig {
             char_image: image,
             stash: stash.then(|| (20, sha(&[0xDD; 16]), vec![0xDD; 16])),
         };
-        let fx = self.recv(conn, ControlFrame::SeatOffer(offer));
-        assert!(fx.frames().is_empty(), "the offer waits for its record");
-        self.core.on_seat_record(conn, record);
-        let fx = self.fx();
-        assert!(fx.has_frame(|f| matches!(f, ControlFrame::SeatOfferAck { ok: true, .. })));
-        ticket
+        (body, offer, record)
     }
 
     /// Stage A, the claim ack and stage B: the seat is admitting with its proof verified.
@@ -528,14 +542,14 @@ impl Rig {
             ClaimStatus::Admitting(_)
         ));
         self.core
-            .verify_stage_b(lease, 1, MANIFEST, USER_HASH, 4, 4)
+            .verify_stage_b(lease, 1, MANIFEST, owner(USER_HASH, 4), 4)
             .unwrap();
         handle.attempt_id
     }
 
     fn take(&mut self, lease: u64) {
         self.core
-            .take_seat(lease, 1, USER_HASH, 4, MANIFEST)
+            .take_seat(lease, 1, owner(USER_HASH, 4), MANIFEST)
             .unwrap();
     }
 
@@ -1680,19 +1694,19 @@ fn a_lost_claim_ends_the_admission_and_stage_b_checks_manifest_identity_and_enti
     let ticket = rig.offer(conn, GAME, 2, 1, false);
     rig.claim(conn, GAME, 2, &ticket);
     assert_eq!(
-        rig.core.verify_stage_b(2, 1, [0xFF; 32], USER_HASH, 4, 4),
+        rig.core.verify_stage_b(2, 1, [0xFF; 32], owner(USER_HASH, 4), 4),
         Err(StageBError::Manifest)
     );
     assert_eq!(
-        rig.core.verify_stage_b(2, 1, MANIFEST, [0xAA; 32], 4, 4),
+        rig.core.verify_stage_b(2, 1, MANIFEST, owner([0xAA; 32], 4), 4),
         Err(StageBError::Identity)
     );
     assert_eq!(
-        rig.core.verify_stage_b(2, 1, MANIFEST, USER_HASH, 0, 4),
+        rig.core.verify_stage_b(2, 1, MANIFEST, owner(USER_HASH, 0), 4),
         Err(StageBError::Entitlements)
     );
     assert_eq!(
-        rig.core.verify_stage_b(9, 1, MANIFEST, USER_HASH, 4, 4),
+        rig.core.verify_stage_b(9, 1, MANIFEST, owner(USER_HASH, 4), 4),
         Err(StageBError::UnknownSeat)
     );
 }
@@ -1705,7 +1719,7 @@ fn r4_a_take_marks_the_seat_taking_in_heartbeats_and_a_duplicate_take_resends_th
     let ticket = rig.offer(conn, GAME, 1, 1, false);
     let attempt = rig.claim(conn, GAME, 1, &ticket);
     assert_eq!(
-        rig.core.take_seat(1, 1, [0; 32], 0, MANIFEST),
+        rig.core.take_seat(1, 1, owner([0; 32], 0), MANIFEST),
         Ok(()),
         "stage B already verified; the take itself is idempotent"
     );
@@ -2829,7 +2843,7 @@ fn claim_grant_and_seat_account_ref_retain_account_ref_until_release() {
     assert_eq!(grant.account_ref, expected_ref);
 
     rig.core
-        .verify_stage_b(7, 1, MANIFEST, USER_HASH, 4, 4)
+        .verify_stage_b(7, 1, MANIFEST, owner(USER_HASH, 4), 4)
         .unwrap();
     rig.take(7);
     rig.take_ack(conn, 7, handle.attempt_id, SeatTakeVerdict::Active);
@@ -3448,4 +3462,186 @@ fn alt_observed_addr_rejects_private_loopback_and_unroutable() {
     assert!(rig.fx().heartbeats().is_empty());
     assert_eq!(rig.core.cfg.endpoint.candidates, vec![v6_obs, canonical_v4]);
     assert!(!rig.core.is_retired_observed(v6_obs));
+}
+
+// ---- seats of the 1.14d client ----
+
+fn device_grant() -> SeatGrant {
+    SeatGrant {
+        principal: Principal::InvitedClassic,
+        proof: SeatProofKind::DeviceKey(DeviceKey::from_seed(&[3; 32]).public()),
+        capabilities: SeatCapabilities { flags: SEAT_CAP_CLASSIC_114D, mod_channels: 0 },
+        entitlements: 0,
+    }
+}
+
+impl Rig {
+    /// A node with `--classic-seats`.
+    fn classic() -> Self {
+        Self::with_editions(false, 0b11 | EDITION_MASK_CLASSIC_SEATS)
+    }
+
+    /// The hub offers `lease` with `offered` and signs the ticket for `signed`.
+    fn offer_classic(&mut self, conn: u64, lease: u64, offered: SeatGrant, signed: SeatGrant) -> (Vec<u8>, Fx) {
+        // The v1 offer has the same shared part; the hub sends it in the classic frame.
+        let (ticket, offer, record) = self.offer_parts(GAME, lease, false, false);
+        let ticket = signer(1).sign_seat(&SeatTicketBody { ticket, grant: signed }).unwrap().to_vec();
+        let mut fx = self.recv(conn, ControlFrame::ClassicSeatOffer(ClassicSeatOffer { offer, grant: offered })).0;
+        self.core.on_seat_record(conn, record);
+        fx.extend(self.fx().0);
+        (ticket, Fx(fx))
+    }
+
+    fn end(&mut self, conn: u64, lease: u64, epoch: u64) -> Fx {
+        self.recv(conn, ControlFrame::SeatEnd(SeatEnd { lease_id: lease, lease_epoch: epoch, reason: SeatEndReason::DeviceRevoked }))
+    }
+}
+
+fn aborts(fx: &Fx) -> Vec<(u64, [u8; 16], u8)> {
+    fx.frames()
+        .into_iter()
+        .filter_map(|frame| match frame {
+            ControlFrame::SeatAbort { lease_id, attempt_id, reason, .. } => Some((*lease_id, *attempt_id, *reason)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn lost(fx: &Fx) -> usize {
+    fx.signals().into_iter().filter(|s| matches!(s, LinkSignal::SeatLost { reason: SeatLostReason::Revoked, .. })).count()
+}
+
+const DEVICE: fn() -> SeatIdentity = || SeatIdentity::Device { key: *device_grant().device_key().unwrap() };
+
+#[test]
+fn a_classic_seat_is_claimed_proved_and_taken_with_its_device_key() {
+    let mut r = Rig::classic();
+    let conn = r.link_up();
+    r.open(GAME, 1);
+    let (ticket, fx) = r.offer_classic(conn, 1, device_grant(), device_grant());
+    assert!(fx.has_frame(|f| matches!(f, ControlFrame::SeatOfferAck { ok: true, .. })));
+    let handle = r.core.claim_ticket(&ticket, Rig::target(GAME)).unwrap();
+    r.fx();
+    r.recv(conn, ControlFrame::SeatClaimAck { lease_id: 1, lease_epoch: 1, attempt_id: handle.attempt_id, verdict: SeatClaimVerdict::Admitting });
+    let ClaimStatus::Admitting(admitted) = r.core.claim_status(&handle) else { panic!("not admitting") };
+    assert_eq!((admitted.grant, admitted.dev_menu), (Some(device_grant()), false));
+    // No other key, no realm proof of whoever it is, no other mods.
+    for identity in [SeatIdentity::Device { key: DeviceKey::from_seed(&[4; 32]).public() }, owner(USER_HASH, 7)] {
+        assert_eq!(r.core.verify_stage_b(1, 1, MANIFEST, identity, 0), Err(StageBError::Identity));
+    }
+    assert_eq!(r.core.verify_stage_b(1, 1, [0; 32], DEVICE(), 0), Err(StageBError::Manifest));
+    assert!(r.core.take_seat(1, 1, DEVICE(), MANIFEST).is_err(), "no take before the proof");
+    r.core.verify_stage_b(1, 1, MANIFEST, DEVICE(), 0).unwrap();
+    r.core.take_seat(1, 1, DEVICE(), MANIFEST).unwrap();
+    let fx = r.fx();
+    assert!(fx.has_frame(|f| matches!(f, ControlFrame::SeatTakeDevice(take)
+        if take.lease_id == 1 && take.attempt_id == handle.attempt_id && Some(&take.device_key) == device_grant().device_key()
+            && take.negotiated_manifest == MANIFEST)));
+    assert!(!fx.has_frame(|f| matches!(f, ControlFrame::SeatTake { .. })));
+}
+
+#[test]
+fn a_ticket_whose_grant_is_not_the_offers_is_refused() {
+    let mut r = Rig::classic();
+    let conn = r.link_up();
+    r.open(GAME, 1);
+    let more = SeatGrant { capabilities: SeatCapabilities { mod_channels: 2, ..device_grant().capabilities }, ..device_grant() };
+    let (ticket, _) = r.offer_classic(conn, 1, device_grant(), more);
+    assert!(r.core.claim_ticket(&ticket, Rig::target(GAME)).is_err());
+    // Neither does a ticket of today open a classic offer, nor a classic ticket an offer of today.
+    let (v1, _, _) = r.offer_parts(GAME, 1, false, false);
+    assert!(r.core.claim_ticket(&signer(1).sign(&v1).unwrap().to_vec(), Rig::target(GAME)).is_err());
+    r.offer(conn, GAME, 2, 1, false);
+    let (v2, _, _) = r.offer_parts(GAME, 2, false, false);
+    let v2 = signer(1).sign_seat(&SeatTicketBody { ticket: v2, grant: device_grant() }).unwrap().to_vec();
+    assert!(r.core.claim_ticket(&v2, Rig::target(GAME)).is_err());
+    assert!(!r.fx().has_frame(|f| matches!(f, ControlFrame::SeatClaim { .. })));
+}
+
+#[test]
+fn without_the_switch_a_node_neither_announces_nor_takes_classic_seats() {
+    for (mut r, on) in [(Rig::new(), false), (Rig::classic(), true)] {
+        let (conn, hello) = r.dial();
+        assert_eq!(hello.edition_mask & EDITION_MASK_CLASSIC_SEATS != 0, on);
+        let fx = r.welcome(conn, &hello);
+        r.ack(conn, &fx);
+        r.open(GAME, 1);
+        let (ticket, fx) = r.offer_classic(conn, 1, device_grant(), device_grant());
+        assert_eq!(fx.has_frame(|f| matches!(f, ControlFrame::SeatOfferAck { ok: true, .. })), on);
+        assert_eq!(r.core.claim_ticket(&ticket, Rig::target(GAME)).is_ok(), on);
+        assert_eq!(aborts(&r.end(conn, 1, 1)).is_empty(), !on);
+    }
+}
+
+#[test]
+fn the_end_of_a_seat_that_is_not_in_the_game_aborts_it_once_at_every_stage() {
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum Until {
+        Offered,
+        Claiming,
+        Admitting,
+        Taking,
+        Taken,
+    }
+    for until in [Until::Offered, Until::Claiming, Until::Admitting, Until::Taking, Until::Taken] {
+        let mut r = Rig::classic();
+        let conn = r.link_up();
+        r.open(GAME, 1);
+        r.join(conn, GAME, 7, false);
+        let (ticket, _) = r.offer_classic(conn, 1, device_grant(), device_grant());
+        let mut attempt = [0; 16];
+        if until != Until::Offered {
+            let handle = r.core.claim_ticket(&ticket, Rig::target(GAME)).unwrap();
+            attempt = handle.attempt_id;
+        }
+        if matches!(until, Until::Admitting | Until::Taking | Until::Taken) {
+            r.recv(conn, ControlFrame::SeatClaimAck { lease_id: 1, lease_epoch: 1, attempt_id: attempt, verdict: SeatClaimVerdict::Admitting });
+            r.core.verify_stage_b(1, 1, MANIFEST, DEVICE(), 0).unwrap();
+        }
+        if matches!(until, Until::Taking | Until::Taken) {
+            r.core.take_seat(1, 1, DEVICE(), MANIFEST).unwrap();
+        }
+        if until == Until::Taken {
+            r.take_ack(conn, 1, attempt, SeatTakeVerdict::Active);
+        }
+        r.fx();
+        assert!(aborts(&r.end(conn, 1, 2)).is_empty(), "another epoch, {until:?}");
+        let fx = r.end(conn, 1, 1);
+        assert_eq!(aborts(&fx), [(1, attempt, abort_reason::ENDED)], "{until:?}");
+        assert_eq!(lost(&fx), usize::from(until != Until::Offered), "{until:?}");
+        let again = r.end(conn, 1, 1);
+        assert!(aborts(&again).len() <= 1 && lost(&again) == 0, "{until:?}");
+        // The seat is gone for good: its ticket opens nothing and it never attaches.
+        assert!(r.core.claim_ticket(&ticket, Rig::target(GAME)).is_err(), "{until:?}");
+        assert!(r.core.attach_seat(GAME, 1, 1).is_err(), "{until:?}");
+        // The other player's seat stays in its game and is saved.
+        assert!(fx.aborted_games().is_empty());
+        r.capture(GAME, SaveReason::Periodic, &[7], 1);
+        assert_eq!(r.fx().groups().len(), 1, "{until:?}");
+    }
+}
+
+#[test]
+fn the_end_of_a_seat_in_a_game_reaches_only_that_game_until_its_final_save() {
+    let mut r = Rig::classic();
+    let conn = r.link_up();
+    r.open(GAME, 1);
+    r.join(conn, GAME, 1, false);
+    r.join(conn, GAME, 7, false);
+    let ended = |fx: &Fx| {
+        fx.signals().into_iter().filter(|s| matches!(s, LinkSignal::SeatEnd { game_uid: GAME, lease_id: 1 })).count()
+    };
+    for _ in 0..3 {
+        let fx = r.end(conn, 1, 1);
+        assert_eq!((ended(&fx), aborts(&fx).len(), lost(&fx)), (1, 0, 0));
+    }
+    assert_eq!(ended(&r.end(conn, 1, 2)), 0);
+    assert_eq!(ended(&r.end(conn, 99, 1)), 0);
+    let group = r.core.depart_seat(GAME, 1, SaveReason::Leave, Rig::images(&[1, 7], 1)).unwrap();
+    r.fx();
+    let fx = r.end(conn, 1, 1);
+    assert_eq!((ended(&fx), aborts(&fx).len()), (0, 0), "the final save is on its way");
+    r.receipt(conn, group, SaveOutcome::Committed);
+    let fx = r.end(conn, 1, 1);
+    assert_eq!((ended(&fx), aborts(&fx).len()), (0, 0));
 }

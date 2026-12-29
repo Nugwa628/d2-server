@@ -16,7 +16,7 @@ pub use quic_admission::{
 };
 #[cfg(feature = "quic")]
 pub use quic_admission::{
-    ClaimedSeat, LeaseRef, SEAT_ABORT_CHARACTER, SEAT_ABORT_DISCONNECT, SEAT_ABORT_PROOF,
+    ClaimedSeat, seat_allows_edition, LeaseRef, SEAT_ABORT_CHARACTER, SEAT_ABORT_DISCONNECT, SEAT_ABORT_PROOF,
     SEAT_ABORT_STAGE_B, SEAT_ABORT_TAKE, SEAT_ABORT_UNATTACHED, TakenLease, TicketAdmissionGate,
     TicketReject,
 };
@@ -218,6 +218,8 @@ pub enum LiveDeparture {
 /// The disconnect reason of a timed-out client and of one whose sends keep failing: the
 /// "timed out" event.
 pub const DISCONNECT_TIMED_OUT: u8 = 0;
+/// The departure event of a player who left.
+pub const DISCONNECT_LEFT: u8 = 3;
 
 /// Quest requests can supply several complete snapshots of one peer in the same frame.
 pub enum NativeSaveDelivery {
@@ -431,6 +433,12 @@ pub trait MultiPeerApplication {
     /// event the other players get. The host broadcasts the event, removes the client with its
     /// save, sends it 0xB0 and closes the connection; its later commands are not run.
     fn take_disconnect_requests(&mut self) -> Vec<(Peer, u8)> {
+        Vec::new()
+    }
+
+    /// Joining players whose seat the realm took back. They never reached the world, so there is nothing to announce or
+    /// to save, only a connection to close.
+    fn take_ended_joiners(&mut self) -> Vec<Peer> {
         Vec::new()
     }
 
@@ -2098,6 +2106,7 @@ fn run_loop<'scope, 'env: 'scope>(
             }
         }
         let service = crate::stall_profile::span("session service");
+        close_ended_joiners(&mut sessions, application);
         for session in sessions.values_mut() {
             // Retiring another player may have checkpointed this seat.
             if session.active() && application.native_save_failed(session.peer) {
@@ -2334,6 +2343,7 @@ fn admit_stream(
     #[cfg(feature = "quic")]
     let mut ticket = None;
     let mut wide_states = false;
+    let mut mod_channels = None;
     let (socket, verified_login, session_guard, connection_slot) = if socket.is_quic() {
         let Some((socket, established)) =
             quic_admission::admit_quic(socket, quic, slot, profile, stop, deadline, catalogue)
@@ -2345,6 +2355,7 @@ fn admit_stream(
             ticket = established.ticket;
         }
         wide_states = established.wide_states;
+        mod_channels = established.mod_channels;
         (socket, established.login, established.guard, established.slot)
     } else if let Some(gate) = catalogue.realm_proof.as_deref() {
         let Some(profile) = profile else {
@@ -2386,6 +2397,7 @@ fn admit_stream(
     connection.mod_protocol =
         profile.is_some_and(|p| p.supports(d2_gs::d2r::CAP_MOD_PROTOCOL));
     connection.wide_states = wide_states;
+    connection.mod_channels = mod_channels;
     while Instant::now() < deadline {
         if stop.is_requested() {
             return Admission::Stopped(connection);
@@ -2845,6 +2857,7 @@ impl Session<'_> {
         } else if let Some((mut client, priming_at)) = application.egress_client(self.peer) {
             client.registration = self.registration;
             client.wide_states = self.io.wide_states;
+            client.classic = self.io.mod_channels.is_some();
             self.queue_active_pongs = application.queue_active_pongs(self.peer);
             let bootstrap = match bootstrap {
                 ApplicationLoad::Ready(packets)
@@ -3416,6 +3429,15 @@ fn poll_normal_dispatch(
     true
 }
 
+/// Before the sessions are served: a join that arrived together with the end must not bring the player into the world.
+fn close_ended_joiners(sessions: &mut BTreeMap<ConnectionId, Session<'_>>, application: &mut dyn MultiPeerApplication) {
+    for peer in application.take_ended_joiners() {
+        if let Some(session) = sessions.get_mut(&peer.connection).filter(|session| session.peer == peer && session.joining()) {
+            session.close(false);
+        }
+    }
+}
+
 fn advance_joining_frame(
     sessions: &mut BTreeMap<ConnectionId, Session<'_>>,
     elapsed_millis: &dyn Fn() -> u64,
@@ -3776,10 +3798,16 @@ fn advance_frame_with(
     let mut saturated = Vec::new();
     let advance = crate::stall_profile::span("advance");
     for session in sessions.values_mut().filter(|s| s.active() && s.loaded) {
-        if let Some(custom) = session.io.pending_difficulty_scaling.take() {
+        // A 1.14d seat does not set the difficulty of everybody.
+        if let Some(custom) = session.io.pending_difficulty_scaling.take()
+            && session.io.mod_channels.is_none()
+        {
             application.difficulty_scaling_request(session.peer, custom)?;
         }
         for (channel_id, payload) in session.io.pending_mod_messages.drain(..) {
+            if session.io.mod_channels.as_ref().is_some_and(|allowed| !allowed.contains(&channel_id)) {
+                continue;
+            }
             application.mod_message_request(session.peer, channel_id, payload)?;
         }
     }
@@ -4168,7 +4196,11 @@ fn advance_frame_with(
     }
     for session in sessions.values_mut().filter(|s| s.active() && s.loaded) {
         if session.io.mod_protocol {
-            let batch = application.take_mod_messages(session.peer);
+            let mut batch = application.take_mod_messages(session.peer);
+            if let Some(allowed) = &session.io.mod_channels {
+                // `0xEC` and the channel.
+                batch.retain(|frame| frame.get(1..3).is_some_and(|id| allowed.contains(&u16::from_le_bytes([id[0], id[1]]))));
+            }
             if !batch.is_empty() && !session.io.send_mod_messages(batch) {
                 session.close(false);
                 continue;

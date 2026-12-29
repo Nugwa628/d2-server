@@ -768,6 +768,19 @@ impl<C: FenceClock> LinkCore<C> {
         }
     }
 
+    /// `SeatEnd`: a seat in a game leaves through the world, one that is not attached yet is aborted. An unknown lease
+    /// or another epoch is nothing, and so is a seat whose final save is on its way.
+    pub(super) fn on_seat_end(&mut self, lease_id: u64, lease_epoch: u64) {
+        match self.games.find_seat(lease_id) {
+            Some(game_uid) => {
+                if self.games.has_attached_seat(game_uid, lease_id, lease_epoch) {
+                    self.emit(LinkSignal::SeatEnd { game_uid, lease_id });
+                }
+            }
+            None => self.end_ticket_seat(lease_id, lease_epoch),
+        }
+    }
+
     /// Discards every queued capture and tells the world to disconnect the players and drop the game.
     pub(super) fn abort_game(&mut self, game_uid: u64, reason: GameAbortReason, tell_hub: bool) {
         let Some(game) = self.games.by_uid.remove(&game_uid) else {

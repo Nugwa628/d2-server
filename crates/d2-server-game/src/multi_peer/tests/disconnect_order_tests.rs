@@ -13,6 +13,7 @@ struct World {
     steps: Vec<Step>,
     requests: Vec<(Peer, u8)>,
     stash_fails: bool,
+    ended: Vec<Peer>,
 }
 
 impl MultiPeerApplication for World {
@@ -39,6 +40,10 @@ impl MultiPeerApplication for World {
 
     fn take_disconnect_requests(&mut self) -> Vec<(Peer, u8)> {
         std::mem::take(&mut self.requests)
+    }
+
+    fn take_ended_joiners(&mut self) -> Vec<Peer> {
+        std::mem::take(&mut self.ended)
     }
 
     fn live_admit(
@@ -68,7 +73,7 @@ fn disconnect(idle: bool, stash_fails: bool) {
     let started = || 0;
     thread::scope(|scope| {
         let mut game = egress_game::EgressGame::live(0);
-        let mut app = World { steps: Vec::new(), requests: Vec::new(), stash_fails };
+        let mut app = World { steps: Vec::new(), requests: Vec::new(), stash_fails, ended: Vec::new() };
         let mut sessions = BTreeMap::new();
         let mut sockets = Vec::new();
         for id in [1, 2] {
@@ -121,4 +126,32 @@ fn an_idle_player_leaves_the_world_before_the_save() {
 fn a_player_whose_last_stash_save_fails_leaves_the_world_too() {
     disconnect(false, true);
     disconnect(true, true);
+}
+
+/// Those in the world leave through it instead.
+#[test]
+fn only_a_joining_player_is_closed_when_the_realm_takes_the_seat_back() {
+    let stop = StopHandle::default();
+    let catalogue = Catalogue::default();
+    let started = || 0;
+    thread::scope(|scope| {
+        let mut sockets = Vec::new();
+        let phases = [Phase::Joining(Instant::now() + ADMISSION_TIMEOUT), Phase::JoinParked, Phase::Active];
+        let mut sessions: BTreeMap<_, _> = (1..)
+            .zip(phases)
+            .map(|(id, phase)| {
+                let (mut session, socket) = active_peer(scope, id, &stop, &started, &catalogue);
+                (session.phase, session.loaded) = (phase, false);
+                sockets.push(socket);
+                (session.peer.connection, session)
+            })
+            .collect();
+        let ended = sessions.values().map(|session| session.peer).collect();
+        let mut app = World { steps: Vec::new(), requests: Vec::new(), stash_fails: false, ended };
+        close_ended_joiners(&mut sessions, &mut app);
+        let closing: Vec<_> = sessions.values().map(|session| matches!(session.phase, Phase::Closing { .. })).collect();
+        assert_eq!(closing, [true, true, false]);
+        assert!(app.steps.is_empty());
+        sessions.values_mut().for_each(|session| session.io.close());
+    });
 }

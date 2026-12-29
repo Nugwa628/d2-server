@@ -31,6 +31,8 @@ use d2_transport::{
     },
 };
 
+mod classic_seat;
+
 use crate::{
     host::StopHandle,
     multi_peer::{
@@ -649,11 +651,32 @@ struct TicketSpec {
     game: Game,
     identity: u8,
     other_manifest: bool,
+    /// 0 for a ticket of today; else the proof a 1.14d seat's ticket asks for.
+    classic: u8,
+}
+
+/// `TicketSpec::classic` for the realm proof; any other value is the seed of the device key.
+const OWNER_PROOF: u8 = 0xFF;
+
+fn device_key(seed: u8) -> d2_tickets::DeviceKey {
+    d2_tickets::DeviceKey::from_seed(&[seed; 32])
+}
+
+fn classic_grant(classic: u8) -> Option<d2_tickets::SeatGrant> {
+    use d2_tickets::{Principal, SEAT_CAP_CLASSIC_114D, SeatCapabilities, SeatGrant, SeatProofKind};
+
+    let (principal, proof) = match classic {
+        0 => return None,
+        OWNER_PROOF => (Principal::Owner, SeatProofKind::RealmProof),
+        seed => (Principal::InvitedClassic, SeatProofKind::DeviceKey(device_key(seed).public())),
+    };
+    let capabilities = SeatCapabilities { flags: SEAT_CAP_CLASSIC_114D, mod_channels: 0 };
+    Some(SeatGrant { principal, proof, capabilities, entitlements: 0 })
 }
 
 impl TicketSpec {
     fn valid(lease: u8, identity: u8) -> Self {
-        Self { lease, node_ok: true, game: GAME, identity, other_manifest: false }
+        Self { lease, node_ok: true, game: GAME, identity, other_manifest: false, classic: 0 }
     }
 
     fn raw(&self) -> Vec<u8> {
@@ -665,9 +688,13 @@ impl TicketSpec {
             u8::from(self.game.ladder),
             self.identity,
             u8::from(self.other_manifest),
+            self.classic,
         ]
     }
 }
+
+/// The user hash the gate's log shows for a seat with a device key.
+const NO_LOGIN: [u8; 32] = [0; 32];
 
 fn vanilla_digest() -> [u8; 32] {
     canonical_mod_manifest_digest(&ModManifest::default())
@@ -722,7 +749,7 @@ impl MockGate {
 impl TicketAdmissionGate for MockGate {
     fn stage_a_claim(&self, raw_ticket: &[u8]) -> Result<ClaimedSeat, TicketReject> {
         self.push(Event::StageA);
-        let &[lease, node_ok, edition, hardcore, ladder, identity, other_manifest] = raw_ticket else {
+        let &[lease, node_ok, edition, hardcore, ladder, identity, other_manifest, classic] = raw_ticket else {
             return Err(TicketReject::Invalid);
         };
         if lease == 0 {
@@ -746,6 +773,7 @@ impl TicketAdmissionGate for MockGate {
             mod_manifest_sha256: if other_manifest != 0 { [0xEE; 32] } else { vanilla_digest() },
             identity_ref: d2_tickets::identity_ref_from_user_hash(&user_hash(identity)),
             dev_menu: false,
+            grant: classic_grant(classic),
         })
     }
 
@@ -754,7 +782,11 @@ impl TicketAdmissionGate for MockGate {
         claim: &ClaimedSeat,
         admission: &crate::realm_proof::QuicAdmission,
     ) -> Result<(), TicketReject> {
-        let login = &admission.login;
+        let Some(login) = admission.login.as_ref() else {
+            assert!(claim.grant.as_ref().is_some_and(|grant| grant.device_key().is_some()), "the realm proof has a login");
+            self.push(Event::StageB { digest: admission.manifest_digest, user_hash: NO_LOGIN });
+            return Ok(());
+        };
         self.push(Event::StageB { digest: admission.manifest_digest, user_hash: login.user_hash });
         assert_eq!(admission.manifest_digest, canonical_mod_handshake_digest(&admission.mod_handshake));
         if claim.mod_manifest_sha256 != admission.manifest_digest {
@@ -773,10 +805,11 @@ impl TicketAdmissionGate for MockGate {
         &self,
         claim: &ClaimedSeat,
         request: &c2s::JoinGame,
-        login: &VerifiedLogin,
+        login: Option<&VerifiedLogin>,
         manifest_digest: [u8; 32],
     ) -> Result<LeaseRef, TicketReject> {
-        self.push(Event::Take { game_id: request.game_id, digest: manifest_digest, user_hash: login.user_hash });
+        let user_hash = login.map_or(NO_LOGIN, |login| login.user_hash);
+        self.push(Event::Take { game_id: request.game_id, digest: manifest_digest, user_hash });
         (*self.take_result.lock().unwrap())?;
         Ok(LeaseRef {
             lease_id: claim.lease_id,
@@ -788,6 +821,7 @@ impl TicketAdmissionGate for MockGate {
             account: claim.account.clone(),
             negotiated_manifest: manifest_digest,
             dev_menu: claim.dev_menu,
+            grant: claim.grant,
         })
     }
 
@@ -912,6 +946,7 @@ fn a_valid_ticket_runs_stage_a_the_proof_stage_b_and_the_take_in_order() {
             account: "account".to_owned(),
             negotiated_manifest: vanilla_digest(),
             dev_menu: false,
+            grant: None,
         }
     );
     // A seat the world never attaches is aborted when it drops.

@@ -222,6 +222,8 @@ pub struct Config {
     pub exit_on_input_end: bool,
     /// Exit cleanly once the hub requests drain and all active games have ended.
     pub exit_on_drain: bool,
+    /// A link-mode host takes seats of 1.14d clients and says so to the hub.
+    pub classic_seats: bool,
     pub seats: usize,
     pub game_slots: usize,
     pub compression: Compression,
@@ -1102,6 +1104,7 @@ pub fn serve_until_with_options(
             Arc::clone(game_endpoint),
             record,
             link_mode::data_hash(data_build, runtime_profile),
+            config.classic_seats,
         )?),
         (Some(_), ..) => return Err(invalid_input("link mode requires the QUIC game endpoint")),
         (None, ..) => None,
@@ -3390,6 +3393,11 @@ impl MultiPeerApplication for RealmApplication<'_> {
         #[cfg(feature = "quic")]
         requests.extend(self.link_lost_peers());
         requests
+    }
+
+    #[cfg(feature = "quic")]
+    fn take_ended_joiners(&mut self) -> Vec<Peer> {
+        self.link_ending_peers()
     }
 
     fn live_queue(&mut self, peer: Peer, messages: &[ServerMessage]) {
@@ -6686,6 +6694,7 @@ mod quic_binding_tests {
             exit_after: None,
             exit_on_input_end: false,
             exit_on_drain: false,
+            classic_seats: false,
             seats: 1,
             game_slots: 1,
             compression: Compression::Raw,
