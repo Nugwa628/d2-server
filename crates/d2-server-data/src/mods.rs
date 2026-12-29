@@ -10,7 +10,7 @@
 use std::cell::RefCell;
 use std::io;
 use std::path::Path;
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 
 use crate::data_source::AssetOverlays;
 use d2_gs::d2gs_messages::{FrameLen, s2c_frame_len};
@@ -88,6 +88,60 @@ thread_local! {
     static ACTIVE_PACKET_INJECTIONS: RefCell<Option<Vec<OutboundPacketInjection>>> = const { RefCell::new(None) };
     /// Thread-local authoritative world/corpse bridge bound by the active game's frame thread.
     static ACTIVE_WORLD_BRIDGE: RefCell<Option<Arc<dyn ModWorldBridge>>> = const { RefCell::new(None) };
+    /// Thread-local session of the player whose mod message is being handled.
+    static ACTIVE_MOD_SESSION: RefCell<Option<ModSessionKey>> = const { RefCell::new(None) };
+}
+
+/// One player's stay in one game; dropping it ends the session.
+#[derive(Debug, Default)]
+pub struct ModSession(Arc<()>);
+
+impl ModSession {
+    pub fn key(&self) -> ModSessionKey {
+        ModSessionKey(Arc::downgrade(&self.0))
+    }
+}
+
+/// Names a [`ModSession`] in per-player mod state: unit ids repeat in every game, a key never does.
+#[derive(Clone, Debug)]
+pub struct ModSessionKey(Weak<()>);
+
+impl ModSessionKey {
+    pub fn ended(&self) -> bool {
+        self.0.strong_count() == 0
+    }
+}
+
+impl PartialEq for ModSessionKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.ptr_eq(&other.0)
+    }
+}
+
+impl Eq for ModSessionKey {}
+
+struct ModSessionGuard {
+    previous: Option<ModSessionKey>,
+}
+
+impl Drop for ModSessionGuard {
+    fn drop(&mut self) {
+        ACTIVE_MOD_SESSION.with(|cell| {
+            *cell.borrow_mut() = self.previous.take();
+        });
+    }
+}
+
+/// Bind the sending player's session on the current thread for the duration of `f`.
+pub fn with_mod_session<R>(session: ModSessionKey, f: impl FnOnce() -> R) -> R {
+    let previous = ACTIVE_MOD_SESSION.with(|cell| cell.borrow_mut().replace(session));
+    let _guard = ModSessionGuard { previous };
+    f()
+}
+
+/// The session bound by [`with_mod_session`].
+pub fn active_mod_session() -> Option<ModSessionKey> {
+    ACTIVE_MOD_SESSION.with(|cell| cell.borrow().clone())
 }
 
 struct OutboxGuard<'a> {

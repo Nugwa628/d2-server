@@ -508,6 +508,8 @@ impl Walker {
 /// A seat's slot in the world; a departed seat leaves `None` behind.
 struct Slot {
     peer: Peer,
+    /// What the mods keep for this player ends with the slot.
+    mod_session: crate::mods::ModSession,
     /// Dropped with the connection after its terminal save has captured the proceeds.
     pending_sale: Option<live_world_npc::SalePayment>,
     /// A disconnect can consume the terminal save before the world removes the player.
@@ -3035,6 +3037,7 @@ impl LiveWorld {
         path.room = Some(global_room);
         self.slots.push(Some(Slot {
             peer,
+            mod_session: crate::mods::ModSession::default(),
             pending_sale: None,
             terminal_save_taken: false,
             walker: Walker {
@@ -3484,12 +3487,15 @@ impl LiveWorld {
         let Some(index) = self.in_game(peer) else {
             return;
         };
+        let Some(session) = self.slots[index].as_ref().map(|slot| slot.mod_session.key()) else {
+            return;
+        };
         let sender_id = self.game.clients[index].guid;
         let mut outbox = std::mem::take(&mut self.mod_outbox);
         let mut injections = std::mem::take(&mut self.packet_injections);
         let result = self.with_mod_bridge(Some((peer, account)), |bridge| {
             crate::mods::with_mod_frame_io(&mut outbox, &mut injections, Some(bridge), || {
-                crate::mods::dispatch_mod_net_message(sender_id, channel_id, payload)
+                crate::mods::with_mod_session(session, || crate::mods::dispatch_mod_net_message(sender_id, channel_id, payload))
             })
         });
         outbox.append(&mut self.mod_outbox);

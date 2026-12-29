@@ -152,6 +152,7 @@ fn synthetic_world() -> LiveWorld {
         let path = DynamicPath::new_player(100 + 3 * idx as u16, 100, Some(1), 2);
         slots.push(Some(Slot {
             peer,
+            mod_session: crate::mods::ModSession::default(),
             pending_sale: None,
             terminal_save_taken: false,
             walker: Walker {

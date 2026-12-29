@@ -26,7 +26,7 @@ use d2_mod::{
 use serde::Deserialize;
 
 use super::BuiltinConfigStore;
-use super::player_pages::{bad_config, config_list, encode_welcome, ChannelStats, Peers};
+use super::player_pages::{bad_config, config_list, encode_welcome, ChannelStats, Peers, Sender};
 
 pub const STASH_TABS_NAME: &str = "stash-tabs";
 
@@ -104,7 +104,7 @@ impl StashChannel {
     }
 
     /// `Some(active tab)` once `sender` completed an accepted handshake.
-    pub fn active_tab(&self, sender: u32) -> Option<u8> {
+    pub fn active_tab(&self, sender: &Sender) -> Option<u8> {
         self.peers.find(sender).filter(|p| p.welcomed).map(|p| p.extra)
     }
 
@@ -115,7 +115,7 @@ impl StashChannel {
     }
 
     /// Handles one inbound frame from `sender` and returns the frames to send back to that sender only.
-    pub fn handle(&mut self, bridge: Option<&dyn ModWorldBridge>, sender: u32, payload: &[u8], now_ms: u64) -> Vec<Vec<u8>> {
+    pub fn handle(&mut self, bridge: Option<&dyn ModWorldBridge>, sender: &Sender, payload: &[u8], now_ms: u64) -> Vec<Vec<u8>> {
         let request = match decode_request(payload) {
             Ok(request) => request,
             Err(unknown) => {
@@ -127,10 +127,7 @@ impl StashChannel {
                 return Vec::new();
             }
         };
-        let Some(peer) = self.peers.get(sender) else {
-            self.stats.rate_limited += 1;
-            return Vec::new();
-        };
+        let peer = self.peers.get(sender);
         let allowed = peer.limiter.allow(now_ms);
         let welcomed = peer.welcomed;
         if !allowed {
@@ -139,8 +136,8 @@ impl StashChannel {
         match request {
             Request::Hello(_) | Request::Switch(_) if !allowed => Vec::new(),
             Request::Hello(protocol) => {
-                let first = bridge.map(|b| self.first_page(b, sender));
-                let peer = self.peers.get(sender).expect("peer exists");
+                let first = bridge.map(|b| self.first_page(b, sender.unit_id));
+                let peer = self.peers.get(sender);
                 if protocol != PROTOCOL {
                     peer.welcomed = false;
                     self.stats.rejected_hellos += 1;
@@ -163,7 +160,7 @@ impl StashChannel {
                 } else if usize::from(tab) >= self.tabs.len() {
                     MoveResult::UnknownSlot
                 } else {
-                    self.peers.get(sender).expect("peer exists").extra = tab;
+                    self.peers.get(sender).extra = tab;
                     MoveResult::Moved
                 };
                 vec![encode_switch_done(tab, result)]
@@ -174,7 +171,7 @@ impl StashChannel {
                 } else if !welcomed {
                     MoveResult::NotWelcome
                 } else {
-                    self.place(bridge, sender, &msg)
+                    self.place(bridge, sender.unit_id, &msg)
                 };
                 match result {
                     MoveResult::Moved | MoveResult::Swapped => self.stats.moves_done += 1,
@@ -248,7 +245,7 @@ impl ModPlugin for StashTabsPlugin {
         let Some(channel) = self.channel.as_mut() else { return Ok(()) };
         let now_ms = self.started.elapsed().as_millis() as u64;
         let bridge = ctx.world_bridge().map(|b| &**b);
-        for frame in channel.handle(bridge, sender_id, payload, now_ms) {
+        for frame in channel.handle(bridge, &Sender::active(sender_id)?, payload, now_ms) {
             ctx.send_mod_message(ModNetTarget::Player(sender_id), &frame)?;
         }
         Ok(())
@@ -261,10 +258,11 @@ mod tests {
 
     use d2_mod::{HookRegistry, ModManifest, PluginId};
 
-    use super::super::player_pages::test_support::{item, MockWorld, RecordingSender, SilentLogger};
+    use super::super::player_pages::test_support::{item, player, MockWorld, RecordingSender, SilentLogger};
     use d2_mod::net::builtin_wire::pages::{encode_hello, encode_move, MAX_PAYLOAD, MSG_LAYOUT, MSG_MOVE_DONE, MSG_WELCOME};
     use d2_mod::net::builtin_wire::stash_tabs::encode_switch;
     use super::*;
+    use crate::mods::{with_mod_session, ModSession};
 
     fn tab(name: &str, w: u8, h: u8, allow: &str) -> TabConfig {
         TabConfig { name: name.into(), width: w, height: h, allow: allow.into(), deny: String::new() }
@@ -299,7 +297,7 @@ mod tests {
     fn handshake_pushes_named_tabs_with_pages_and_filters() {
         let world = two_players();
         let mut c = channel();
-        let out = c.handle(Some(&world), 1, &hello(PROTOCOL), 0);
+        let out = c.handle(Some(&world), &player(1), &hello(PROTOCOL), 0);
         assert_eq!(out.len(), 2);
         assert_eq!((u16::from_le_bytes([out[0][0], out[0][1]]), out[0][4], out[0][5]), (MSG_WELCOME, 0, 1));
         assert_eq!(u16::from_le_bytes([out[1][0], out[1][1]]), MSG_LAYOUT);
@@ -309,47 +307,47 @@ mod tests {
         assert!(gems.ends_with(b"\x08gem,rune\x00"));
         assert!(out[1][5..].starts_with(&gems));
         assert!(out.iter().all(|f| f.len() <= MAX_PAYLOAD));
-        assert_eq!(c.active_tab(1), Some(0));
+        assert_eq!(c.active_tab(&player(1)), Some(0));
     }
 
     #[test]
     fn server_replies_equal_the_shared_golden_vectors() {
         let world = two_players();
         let mut c = channel();
-        let out = c.handle(Some(&world), 1, &hello(PROTOCOL), 0);
+        let out = c.handle(Some(&world), &player(1), &hello(PROTOCOL), 0);
         assert_eq!(out[0], encode_welcome(Verdict::Accepted, 1));
         let gems = [0, 3, 10, 4, 4, b'G', b'e', b'm', b's', 8, b'g', b'e', b'm', b',', b'r', b'u', b'n', b'e', 0];
         let charms = [1, 4, 6, 6, 6, b'C', b'h', b'a', b'r', b'm', b's', 0, 0];
         assert_eq!(out[1], [&[103, 0, 0, 1, 2][..], &gems, &charms].concat());
-        assert_eq!(c.handle(Some(&world), 1, &switch(1), 0), [vec![104, 0, 1, 0]]);
-        assert_eq!(c.handle(Some(&world), 1, &switch(5), 0), [vec![104, 0, 5, MoveResult::UnknownSlot as u8]]);
-        assert_eq!(c.handle(Some(&world), 1, &mv(7, 10, 1, 2, 3), 0), [vec![102, 0, 7, 0, 0, 0, 10, 0, 0, 0, 0, 1, 2, 3]]);
+        assert_eq!(c.handle(Some(&world), &player(1), &switch(1), 0), [vec![104, 0, 1, 0]]);
+        assert_eq!(c.handle(Some(&world), &player(1), &switch(5), 0), [vec![104, 0, 5, MoveResult::UnknownSlot as u8]]);
+        assert_eq!(c.handle(Some(&world), &player(1), &mv(7, 10, 1, 2, 3), 0), [vec![102, 0, 7, 0, 0, 0, 10, 0, 0, 0, 0, 1, 2, 3]]);
     }
 
     #[test]
     fn version_mismatch_and_missing_stash_never_welcome() {
         let world = two_players();
         let mut c = channel();
-        assert_eq!(c.handle(Some(&world), 1, &hello(PROTOCOL + 1), 0)[0][4], Verdict::ProtocolMismatch as u8);
-        assert_eq!(c.handle(None, 1, &hello(PROTOCOL), 0)[0][4], Verdict::NoStash as u8);
+        assert_eq!(c.handle(Some(&world), &player(1), &hello(PROTOCOL + 1), 0)[0][4], Verdict::ProtocolMismatch as u8);
+        assert_eq!(c.handle(None, &player(1), &hello(PROTOCOL), 0)[0][4], Verdict::NoStash as u8);
         let few = MockWorld { stash_pages: 1, ..two_players() };
-        assert_eq!(c.handle(Some(&few), 1, &hello(PROTOCOL), 0)[0][4], Verdict::NoStash as u8);
-        assert_eq!(c.active_tab(1), None);
+        assert_eq!(c.handle(Some(&few), &player(1), &hello(PROTOCOL), 0)[0][4], Verdict::NoStash as u8);
+        assert_eq!(c.active_tab(&player(1)), None);
         assert_eq!(c.stats().rejected_hellos, 1);
-        assert_eq!(result_of(&c.handle(Some(&world), 1, &mv(1, 10, 0, 0, 0), 0)[0]), MoveResult::NotWelcome as u8);
+        assert_eq!(result_of(&c.handle(Some(&world), &player(1), &mv(1, 10, 0, 0, 0), 0)[0]), MoveResult::NotWelcome as u8);
     }
 
     #[test]
     fn tab_switches_are_tracked_and_validated() {
         let world = two_players();
         let mut c = channel();
-        assert_eq!(c.handle(Some(&world), 1, &switch(1), 0)[0], [104, 0, 1, MoveResult::NotWelcome as u8]);
-        c.handle(Some(&world), 1, &hello(PROTOCOL), 0);
-        assert_eq!(c.handle(Some(&world), 1, &switch(1), 0)[0], [104, 0, 1, 0]);
-        assert_eq!(c.active_tab(1), Some(1));
-        assert_eq!(c.handle(Some(&world), 1, &switch(2), 0)[0][3], MoveResult::UnknownSlot as u8);
-        assert_eq!(c.active_tab(1), Some(1));
-        assert!(c.handle(Some(&world), 1, &[3, 0, 1, 1], 0).is_empty());
+        assert_eq!(c.handle(Some(&world), &player(1), &switch(1), 0)[0], [104, 0, 1, MoveResult::NotWelcome as u8]);
+        c.handle(Some(&world), &player(1), &hello(PROTOCOL), 0);
+        assert_eq!(c.handle(Some(&world), &player(1), &switch(1), 0)[0], [104, 0, 1, 0]);
+        assert_eq!(c.active_tab(&player(1)), Some(1));
+        assert_eq!(c.handle(Some(&world), &player(1), &switch(2), 0)[0][3], MoveResult::UnknownSlot as u8);
+        assert_eq!(c.active_tab(&player(1)), Some(1));
+        assert!(c.handle(Some(&world), &player(1), &[3, 0, 1, 1], 0).is_empty());
         assert_eq!(c.stats().malformed, 1);
     }
 
@@ -357,8 +355,8 @@ mod tests {
     fn moves_go_to_the_shared_stash_page_of_the_tab() {
         let world = two_players();
         let mut c = channel();
-        c.handle(Some(&world), 1, &hello(PROTOCOL), 0);
-        let reply = |c: &mut StashChannel, f: Vec<u8>| result_of(&c.handle(Some(&world), 1, &f, 0)[0]);
+        c.handle(Some(&world), &player(1), &hello(PROTOCOL), 0);
+        let reply = |c: &mut StashChannel, f: Vec<u8>| result_of(&c.handle(Some(&world), &player(1), &f, 0)[0]);
         assert_eq!(reply(&mut c, mv(1, 10, 1, 2, 3)), MoveResult::Moved as u8);
         assert_eq!(
             world.logged_moves(),
@@ -374,14 +372,14 @@ mod tests {
     fn two_lan_peers_have_independent_tabs_limits_and_replies() {
         let world = two_players();
         let mut c = channel();
-        c.handle(Some(&world), 1, &hello(PROTOCOL), 0);
-        c.handle(Some(&world), 2, &hello(PROTOCOL), 0);
-        c.handle(Some(&world), 1, &switch(1), 0);
-        assert_eq!((c.active_tab(1), c.active_tab(2)), (Some(1), Some(0)));
-        let flood: Vec<u8> = (0..10).map(|i| result_of(&c.handle(Some(&world), 1, &mv(i, 10, 0, 0, 0), 0)[0])).collect();
+        c.handle(Some(&world), &player(1), &hello(PROTOCOL), 0);
+        c.handle(Some(&world), &player(2), &hello(PROTOCOL), 0);
+        c.handle(Some(&world), &player(1), &switch(1), 0);
+        assert_eq!((c.active_tab(&player(1)), c.active_tab(&player(2))), (Some(1), Some(0)));
+        let flood: Vec<u8> = (0..10).map(|i| result_of(&c.handle(Some(&world), &player(1), &mv(i, 10, 0, 0, 0), 0)[0])).collect();
         assert!(flood.contains(&(MoveResult::RateLimited as u8)));
-        assert_eq!(result_of(&c.handle(Some(&world), 2, &mv(1, 20, 0, 1, 1), 0)[0]), MoveResult::Moved as u8);
-        assert_eq!(result_of(&c.handle(Some(&world), 2, &mv(2, 10, 0, 0, 0), 5_000)[0]), MoveResult::NotFound as u8);
+        assert_eq!(result_of(&c.handle(Some(&world), &player(2), &mv(1, 20, 0, 1, 1), 0)[0]), MoveResult::Moved as u8);
+        assert_eq!(result_of(&c.handle(Some(&world), &player(2), &mv(2, 10, 0, 0, 0), 5_000)[0]), MoveResult::NotFound as u8);
         assert!(world.logged_moves().iter().filter(|m| m.player_unit_id == 2).all(|m| m.item_unit_id == 20));
         assert!(world.session_policy().is_player_owned());
     }
@@ -391,7 +389,7 @@ mod tests {
         let world = two_players();
         let mut c = channel();
         for frame in [&[][..], &[2, 0, 9], &[0x55, 0x55, 0], &[0u8; MAX_PAYLOAD + 1]] {
-            assert!(c.handle(Some(&world), 1, frame, 0).is_empty());
+            assert!(c.handle(Some(&world), &player(1), frame, 0).is_empty());
         }
         let stats = c.stats();
         assert_eq!((stats.malformed, stats.unknown), (3, 1));
@@ -406,7 +404,7 @@ mod tests {
         });
         let mut c = StashChannel::new(parse_tabs(configs.collect()).unwrap());
         let world = MockWorld { stash_pages: 50, ..two_players() };
-        let out = c.handle(Some(&world), 1, &hello(PROTOCOL), 0);
+        let out = c.handle(Some(&world), &player(1), &hello(PROTOCOL), 0);
         assert!(out.len() > 2 && out.iter().all(|f| f.len() <= MAX_PAYLOAD));
         assert_eq!(usize::from(out[0][5]), out.len() - 1);
         assert_eq!(out[1..].iter().map(|f| usize::from(f[4])).sum::<usize>(), 40);
@@ -441,8 +439,8 @@ mod tests {
         let on = "id = 'tabs'\nname = 'T'\n[config.stash-tabs]\nenabled = true\n[[config.stash-tabs.tabs]]\nname = 'Gems'\nwidth = 10\nheight = 4\nallow = 'gem'";
         let (mut p, mut ctx, sent) = plugin(on);
         p.on_enable(&mut ctx).unwrap();
-        p.on_net_message(&mut ctx, 2, 7, &hello(PROTOCOL)).unwrap();
-        p.on_net_message(&mut ctx, 2, 7, &mv(1, 20, 0, 0, 0)).unwrap();
+        with_mod_session(player(2).session, || p.on_net_message(&mut ctx, 2, 7, &hello(PROTOCOL))).unwrap();
+        with_mod_session(player(2).session, || p.on_net_message(&mut ctx, 2, 7, &mv(1, 20, 0, 0, 0))).unwrap();
         {
             let sent = sent.0.lock().unwrap();
             assert_eq!(sent.len(), 3);
@@ -450,16 +448,39 @@ mod tests {
             assert_eq!(result_of(&sent[2].2), MoveResult::Moved as u8);
         }
         p.on_disable(&mut ctx).unwrap();
-        p.on_net_message(&mut ctx, 2, 7, &hello(PROTOCOL)).unwrap();
+        with_mod_session(player(2).session, || p.on_net_message(&mut ctx, 2, 7, &hello(PROTOCOL))).unwrap();
         assert_eq!(sent.0.lock().unwrap().len(), 3);
 
         let (mut p, mut ctx, sent) = plugin("id = 'tabs'\nname = 'T'\n[config.stash-tabs]\nenabled = false");
         p.on_enable(&mut ctx).unwrap();
-        p.on_net_message(&mut ctx, 1, 7, &hello(PROTOCOL)).unwrap();
+        with_mod_session(player(1).session, || p.on_net_message(&mut ctx, 1, 7, &hello(PROTOCOL))).unwrap();
         assert!(sent.0.lock().unwrap().is_empty());
 
         let bad = "id = 'tabs'\nname = 'T'\n[config.stash-tabs]\nenabled = true\n[[config.stash-tabs.tabs]]\nname = 'X'\nwidth = 40\nheight = 4";
         let (mut p, mut ctx, _) = plugin(bad);
         assert!(p.on_enable(&mut ctx).is_err());
+    }
+
+    #[test]
+    fn the_next_player_with_the_same_unit_id_starts_without_a_handshake_and_with_a_full_budget() {
+        let (mut p, mut ctx, sent) = plugin(
+            "id = 'tabs'\nname = 'T'\n[config.stash-tabs]\nenabled = true\n[[config.stash-tabs.tabs]]\nname = 'Gems'\nwidth = 10\nheight = 4",
+        );
+        p.on_enable(&mut ctx).unwrap();
+        let mut say = |session: &ModSession, frame: &[u8]| -> Vec<Vec<u8>> {
+            with_mod_session(session.key(), || p.on_net_message(&mut ctx, 1, 7, frame)).unwrap();
+            sent.0.lock().unwrap().drain(..).map(|(_, _, payload)| payload).collect()
+        };
+        let first = ModSession::default();
+        say(&first, &hello(PROTOCOL));
+        assert_eq!(result_of(&say(&first, &mv(1, 10, 0, 0, 0))[0]), MoveResult::Moved as u8);
+        drop(first);
+        let next = ModSession::default();
+        assert_eq!(result_of(&say(&next, &mv(1, 10, 0, 0, 0))[0]), MoveResult::NotWelcome as u8);
+        for n in 0..40 {
+            say(&next, &mv(n, 10, 0, 0, 0));
+        }
+        drop(next);
+        assert!(!say(&ModSession::default(), &hello(PROTOCOL)).is_empty(), "the Hello was rate limited");
     }
 }
