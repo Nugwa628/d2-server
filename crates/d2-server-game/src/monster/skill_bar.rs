@@ -1254,10 +1254,11 @@ impl Ctx<'_> {
     }
 
     /// Check the hit, apply the strike bonus and resolve queued damage. Record a hit in Param1.
-    fn skill_melee_attack(&mut self, player: UnitId, target: UnitId, skill_id: i32, level: i32, row: &SkillRow) {
+    fn skill_melee_attack(&mut self, player: UnitId, target: UnitId, skill_id: i32, level: i32, row: &SkillRow) -> bool {
         self.um(player).target = Some(target);
         let hit = self.skill_melee_swing(player, target, skill_id, level, row);
         self.bskill_mut(player, skill_id).params[0] = i32::from(hit);
+        hit
     }
 
     /// Resolve a single strike without redirecting the attacker to a secondary target.
@@ -1402,14 +1403,21 @@ impl Ctx<'_> {
         }
         self.process_combat_queue_entry(player, target);
         self.weapon_upkeep(player);
-        self.frenzy_stack(player, skill_id, level, row);
+        // Classic 1.13c extended rules apply each stack on the hitting swing so one-shot kills and single-swing skills do not drop the buff.
+        let immediate = self.st.rules.uses_classic_113c_rules();
+        if !immediate {
+            self.frenzy_stack(player, skill_id, level, row);
+        }
         let victim = if second {
             let Some(next) = self.next_swing_target(player, target) else { return false };
             next
         } else {
             target
         };
-        self.skill_melee_attack(player, victim, skill_id, level, row);
+        let hit = self.skill_melee_attack(player, victim, skill_id, level, row);
+        if immediate && hit {
+            self.apply_frenzy_stack(player, skill_id, level, row);
+        }
         true
     }
 
@@ -2294,5 +2302,82 @@ mod tests {
             assert_eq!(i64::from(whirlwind_interval(Some(r["a"] as i32))), r["out"], "frames {}", r["a"]);
         }
         assert_eq!(whirlwind_interval(None), 10);
+    }
+
+    fn frenzy_test_area(profile: RuntimeProfile, hp: i32) -> Area {
+        let mut area = crate::monster::live_tests::kill_award_area();
+        area.st.rules.runtime_profile = profile;
+        area.st.rules.class.flags2 |= 1 << crate::monster::tables::flag::IS_ATT;
+        area.st.rules.states.flags.resize(160, 0);
+        let mut skills = vec![SkillRow::default(); 8];
+        skills[7] = SkillRow {
+            flags: 0x400,
+            srvdofunc: 9,
+            aurastate: 50,
+            auralencalc: 0,
+            aurastat: [-1; 6],
+            srvmissile: [-1; 4],
+            calc: [-1; 10],
+            delay: -1,
+            global_delay: -1,
+            ..Default::default()
+        };
+        area.st.combat.rules = Some(CombatRules {
+            skills: skills.into(),
+            skill_code: vec![7, 150, 0].into(),
+            ..Default::default()
+        });
+        area.st.combat.set_player_skill(0, 7, 3);
+        area.st.units[0].set(cstat::MANA, 100 << 8);
+        area.st.units[0].set(cstat::MINDAMAGE, 20);
+        area.st.units[0].set(cstat::MAXDAMAGE, 20);
+        area.st.units[0].seed = Seed::from_words(0, 1);
+        area.st.units[2].pos = (101, 100);
+        area.st.units[2].set(stat::HITPOINTS, hp << 8);
+        area.st.units[2].set(stat::MAXHP, hp << 8);
+        area
+    }
+
+    #[test]
+    fn classic_113c_frenzy_applies_stack_on_one_shot_kill_and_does_not_double_apply() {
+        let mut one_shot = frenzy_test_area(RuntimeProfile::d2r34_classic_113c(), 1);
+        one_shot.with_ctx(|ctx| {
+            ctx.um(0).target = Some(2);
+            ctx.st.combat.seq_data.insert(0, 0);
+            assert!(ctx.bar_do(0, 7, 3));
+            assert!(ctx.u(0).state(50));
+            assert_eq!(ctx.u(0).stat(STAT_SKILL_FRENZY), 1);
+
+            ctx.free_unit(2);
+            ctx.st.combat.seq_data.insert(0, 1);
+            assert!(!ctx.bar_do(0, 7, 3));
+            assert!(ctx.u(0).state(50));
+            assert_eq!(ctx.u(0).stat(STAT_SKILL_FRENZY), 1);
+        });
+
+        let mut two_hits = frenzy_test_area(RuntimeProfile::d2r34_classic_113c(), 500);
+        two_hits.with_ctx(|ctx| {
+            ctx.um(0).target = Some(2);
+            ctx.st.combat.seq_data.insert(0, 0);
+            assert!(ctx.bar_do(0, 7, 3));
+            assert_eq!(ctx.u(0).stat(STAT_SKILL_FRENZY), 1);
+
+            ctx.um(0).seed = Seed::from_words(0, 1);
+            ctx.st.combat.seq_data.insert(0, 1);
+            assert!(ctx.bar_do(0, 7, 3));
+            assert_eq!(ctx.u(0).stat(STAT_SKILL_FRENZY), 2);
+        });
+
+        let mut legacy = frenzy_test_area(RuntimeProfile::legacy_114d(), 500);
+        legacy.with_ctx(|ctx| {
+            ctx.um(0).target = Some(2);
+            ctx.st.combat.seq_data.insert(0, 0);
+            assert!(ctx.bar_do(0, 7, 3));
+            assert!(!ctx.u(0).state(50));
+            ctx.free_unit(2);
+            ctx.st.combat.seq_data.insert(0, 1);
+            assert!(!ctx.bar_do(0, 7, 3));
+            assert!(!ctx.u(0).state(50));
+        });
     }
 }

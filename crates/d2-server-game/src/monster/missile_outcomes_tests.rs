@@ -293,7 +293,7 @@ fn to_hit_miss_on_piercing_arrow_emits_stopped_without_landed_or_pierced() {
 }
 
 #[test]
-fn to_hit_without_collide_kill_continues_on_hit_and_stops_on_miss() {
+fn to_hit_without_collide_kill_continues_on_hit_and_miss() {
     let row = MissileRow { collide_kill: false, flags: 0x01, ..arrow_row() };
     let (mut game, mut area) = setup_range(vec![row], &[104, 108], 5000, 1);
     area.st.units[0].seed = Seed::from_initial(1);
@@ -312,15 +312,76 @@ fn to_hit_without_collide_kill_continues_on_hit_and_stops_on_miss() {
             if target_guid == MONSTER_BASE_GUID + 1 && flags == FLAG_LANDED
     ));
 
-    let (mut miss_game, mut miss_area) = setup_range(vec![row], &[104, 108], 1, 50_000);
+    // Seed 5 draws 99 on the first attack roll (guaranteed miss), then hits monster 2.
+    let (mut miss_game, mut miss_area) = setup_range(vec![row], &[104, 108], 5000, 1);
     miss_area.st.units[0].seed = Seed::from_initial(5);
     let miss_guid = launch_arrow(&mut miss_area, 0, 0, 0, (130, 100));
-    let miss_events = step_until_gone(&mut miss_area, &mut miss_game, miss_guid, 30);
-    assert_eq!(miss_events.len(), 2);
+    let miss_events = step_until_gone(&mut miss_area, &mut miss_game, miss_guid, 45);
+    assert_eq!(miss_events.len(), 3);
     assert!(matches!(
         miss_events[1],
         MissileOutcome::Contact { target_guid, flags, .. }
-            if target_guid == MONSTER_BASE_GUID && flags == FLAG_STOPPED
+            if target_guid == MONSTER_BASE_GUID && flags == 0
+    ));
+    assert!(matches!(
+        miss_events[2],
+        MissileOutcome::Contact { target_guid, flags, .. }
+            if target_guid == MONSTER_BASE_GUID + 1 && flags == FLAG_LANDED
+    ));
+    assert!(!miss_area.st.combat.events.iter().any(|e| matches!(
+        e,
+        MissileEvent::Retire { guid, why: Retire::Hit { .. }, .. } if *guid == miss_guid
+    )));
+}
+
+#[test]
+fn to_hit_miss_without_collide_kill_preserves_flight_for_non_killing_and_unported_hit_funcs() {
+    let sub = MissileRow { vel: 0, range: 2, size: 1, ..Default::default() };
+    let piercing_explode = MissileRow {
+        collide_kill: false,
+        flags: 0x01,
+        always_explode: true,
+        srv_hit_func: 15,
+        hit_sub_missile: [0, -1, -1, -1],
+        ..arrow_row()
+    };
+    let unported_piercing = MissileRow {
+        collide_kill: false,
+        flags: 0x01,
+        always_explode: true,
+        srv_hit_func: 999,
+        ..arrow_row()
+    };
+    let (mut game, mut area) = setup_range(vec![sub, piercing_explode, unported_piercing], &[104, 108], 5000, 1);
+
+    area.st.units[0].seed = Seed::from_initial(5);
+    let g_pierce = launch_arrow(&mut area, 0, 1, 0, (130, 100));
+    let pierce_events = step_until_gone(&mut area, &mut game, g_pierce, 45);
+    assert_eq!(pierce_events.len(), 3);
+    assert!(matches!(
+        pierce_events[1],
+        MissileOutcome::Contact { target_guid, flags, .. }
+            if target_guid == MONSTER_BASE_GUID && flags == FLAG_EXPLODE
+    ));
+    assert!(matches!(
+        pierce_events[2],
+        MissileOutcome::Contact { target_guid, flags, .. }
+            if target_guid == MONSTER_BASE_GUID + 1 && flags == FLAG_LANDED
+    ));
+
+    area.st.units[0].seed = Seed::from_initial(5);
+    let g_unported = launch_arrow(&mut area, 0, 2, 0, (130, 100));
+    let unported_events = step_until_gone(&mut area, &mut game, g_unported, 45);
+    assert_eq!(unported_events.len(), 3);
+    assert!(matches!(
+        unported_events[1],
+        MissileOutcome::Contact { target_guid, flags, .. }
+            if target_guid == MONSTER_BASE_GUID && flags == 0
+    ));
+    assert!(matches!(
+        unported_events[2],
+        MissileOutcome::Contact { target_guid, flags, .. }
+            if target_guid == MONSTER_BASE_GUID + 1 && flags == FLAG_LANDED
     ));
 }
 
