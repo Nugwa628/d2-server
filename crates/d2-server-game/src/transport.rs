@@ -494,7 +494,7 @@ impl<S: Read + Write> Connection<S> {
             Some(CONTROL) if self.before_load != 0 => return Err(io::Error::new(
                 io::ErrorKind::InvalidData, "stash request buffered before load",
             )),
-            Some(CHUNK | CONTROL) if self.shared_stash => {
+            Some(CHUNK | CONTROL) if self.shared_stash && self.mod_channels.is_none() => {
                 let Some(size) = frame_len(&self.input)? else { return Ok(None) };
                 self.frame.clear();
                 self.frame.extend(self.input.drain(..size));

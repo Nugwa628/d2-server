@@ -308,7 +308,7 @@ pub(super) fn spawn<'scope, 'env: 'scope>(
     let shared_stash = connection.shared_stash;
     let mod_protocol = connection.mod_protocol;
     let wide_states = connection.wide_states;
-    let mod_channels = connection.mod_channels.take();
+    let mod_channels = connection.mod_channels.clone();
     let handler = thread::Builder::new()
         .name("d2r-multi-peer".into())
         .spawn_scoped(scope, move || {
@@ -484,8 +484,13 @@ impl PeerIo<'_> {
         self.state.refused.store(refused, Ordering::Release);
     }
 
+    /// A 1.14d seat is saved with its shared stash like any other but gets no frame of it.
+    pub(super) fn takes_stash_frames(&self) -> bool {
+        self.shared_stash && self.mod_channels.is_none()
+    }
+
     pub(super) fn send_stash(&self, batch: Vec<Vec<u8>>) -> bool {
-        self.shared_stash && (batch.is_empty() || self.queue(Job::new(vec![Frame::Stash(batch)], Completion::Ordinary, false)))
+        self.shared_stash && (batch.is_empty() || !self.takes_stash_frames() || self.queue(Job::new(vec![Frame::Stash(batch)], Completion::Ordinary, false)))
     }
 
     pub(super) fn send_mod_messages(&self, batch: Vec<Vec<u8>>) -> bool {

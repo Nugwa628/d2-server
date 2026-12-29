@@ -4,7 +4,7 @@ use std::{io, net::SocketAddr, sync::Arc, time::Instant};
 
 use d2_gs::d2r::Profile;
 #[cfg(feature = "quic")]
-use d2_gs::d2gs_messages::c2s::JoinGame;
+use d2_gs::{d2gs_messages::c2s::JoinGame, d2r::CAP_SHARED_STASH};
 #[cfg(feature = "quic")]
 use d2_tickets::{SEAT_CAP_EDITION3_WITHOUT_DLC, SeatGrant};
 use d2_transport::{PeerListener, PeerStream};
@@ -174,6 +174,7 @@ fn establish(
         let mut claim = ClaimGuard::new(ticket_gate, seat);
         let mut mod_channels = None;
         let negotiated = if let Some(grant) = claim.seat().grant {
+            let profile = classic_profile(profile);
             let Ok(offer) = super::negotiation::classic_manifest(profile, grant.capabilities) else {
                 claim.fail(SEAT_ABORT_STAGE_B);
                 conn.close(TICKET_REJECTED_CODE, b"ticket refused");
@@ -242,6 +243,12 @@ fn establish(
         }
     }
     Some(Established { login: None, guard: None, slot, wide_states, mod_channels: None, ticket: None })
+}
+
+/// The node's profile for a 1.14d seat: its client has no shared stash. The game still saves the hero together with it.
+#[cfg(feature = "quic")]
+fn classic_profile(profile: Profile) -> Profile {
+    Profile { capabilities: profile.capabilities & !CAP_SHARED_STASH, ..profile }
 }
 
 /// Without the `quic` feature no peer is a QUIC peer.

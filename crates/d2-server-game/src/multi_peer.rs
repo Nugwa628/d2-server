@@ -2709,7 +2709,9 @@ impl Session<'_> {
             return Some(Vec::new());
         }
         match application.stash_output(self.peer, true) {
-            Ok(batch) if !batch.is_empty() => return Some(vec![Frame::Stash(batch)]),
+            Ok(batch) if !batch.is_empty() => {
+                return Some(if self.io.takes_stash_frames() { vec![Frame::Stash(batch)] } else { Vec::new() });
+            }
             Ok(_) => eprintln!("peer {:?}: missing final shared checkpoint", self.peer.connection),
             Err(error) => eprintln!("peer {:?}: final shared checkpoint failed: {error}", self.peer.connection),
         }

@@ -124,6 +124,16 @@ impl Realm {
         cap: Option<usize>,
         tickets: Option<Arc<dyn TicketAdmissionGate>>,
     ) -> Self {
+        Self::start_profile(profile(), entitlements, require_rotw, cap, tickets)
+    }
+
+    fn start_profile(
+        profile: Profile,
+        entitlements: u32,
+        require_rotw: bool,
+        cap: Option<usize>,
+        tickets: Option<Arc<dyn TicketAdmissionGate>>,
+    ) -> Self {
         let verifier = Verifier::new(entitlements);
         let sessions = Arc::new(SessionRegistry::new());
         let bans = Arc::new(BanList::new());
@@ -154,7 +164,7 @@ impl Realm {
                         None,
                         8,
                         &stop,
-                        profile(),
+                        profile,
                         gate,
                         tickets,
                         &mut route,
@@ -165,7 +175,7 @@ impl Realm {
                         None,
                         8,
                         &stop,
-                        Some(profile()),
+                        Some(profile),
                         Some(gate),
                         &mut route,
                     ),
@@ -843,10 +853,20 @@ impl Realm {
         ticket: &TicketSpec,
         proof_who: u8,
     ) -> (QuicConn, PeerStream, Result<ProofOutcome, ProofAndModsError>) {
+        self.dial_ticket_as(client, profile(), ticket, proof_who)
+    }
+
+    fn dial_ticket_as(
+        &self,
+        client: &QuicEndpoint,
+        profile: Profile,
+        ticket: &TicketSpec,
+        proof_who: u8,
+    ) -> (QuicConn, PeerStream, Result<ProofOutcome, ProofAndModsError>) {
         let (conn, mut stream) = self.connect(client);
         GsPreface::with_ticket(ticket.raw()).write_to(&mut stream).unwrap();
         stream.set_read_timeout(Some(WAIT)).unwrap();
-        let outcome = negotiate_client_proof_and_mods(&mut stream, profile(), &[], |_| Ok(presentation(proof_who)));
+        let outcome = negotiate_client_proof_and_mods(&mut stream, profile, &[], |_| Ok(presentation(proof_who)));
         (conn, stream, outcome)
     }
 

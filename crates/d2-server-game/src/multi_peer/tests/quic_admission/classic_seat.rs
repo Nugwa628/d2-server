@@ -1,10 +1,15 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! The admission of a 1.14d seat: the proof its ticket names, once, on this connection.
 
-use d2_gs::d2r::{SeatProofOutcome, negotiate_client_seat_proof_and_mods};
+use d2_gs::{
+    d2r::{EXTENDED_CAPABILITIES, EXTENDED_STASH_CAPABILITIES, SeatProofOutcome, negotiate_client_seat_proof_and_mods},
+    movement::MoveCommand,
+    stash::{Action, Request},
+};
 use d2_tickets::{DeviceKey, ProofBinding};
 
 use super::*;
+use crate::session::pong;
 
 const PHONE: u8 = 3;
 
@@ -16,11 +21,22 @@ fn dial(
     key: &DeviceKey,
     alter: impl FnOnce(&mut ProofBinding, &mut Vec<u8>),
 ) -> (QuicConn, PeerStream, Result<SeatProofOutcome, ProofAndModsError>) {
+    dial_as(realm, client, profile(), ticket, key, alter)
+}
+
+fn dial_as(
+    realm: &Realm,
+    client: &QuicEndpoint,
+    profile: Profile,
+    ticket: &TicketSpec,
+    key: &DeviceKey,
+    alter: impl FnOnce(&mut ProofBinding, &mut Vec<u8>),
+) -> (QuicConn, PeerStream, Result<SeatProofOutcome, ProofAndModsError>) {
     let (conn, mut stream) = realm.connect(client);
     GsPreface::with_ticket(ticket.raw()).write_to(&mut stream).unwrap();
     stream.set_read_timeout(Some(WAIT)).unwrap();
     let exporter = conn.channel_binding().unwrap();
-    let outcome = negotiate_client_seat_proof_and_mods(&mut stream, profile(), &[], |challenge| {
+    let outcome = negotiate_client_seat_proof_and_mods(&mut stream, profile, &[], |challenge| {
         let (mut binding, mut signed) = (ProofBinding { exporter, nonce: challenge.nonce }, ticket.raw());
         alter(&mut binding, &mut signed);
         Ok(key.sign_seat(&binding, &signed))
@@ -123,4 +139,180 @@ fn a_ban_of_the_owner_covers_their_phone() {
     gate.expect(&[Event::StageA, MockGate::abort(1, SEAT_ABORT_PROOF)]);
     let (_conn, _stream, outcome) = dial(&realm, &client, &phone(2, 8), &device_key(PHONE), |_, _| {});
     outcome.unwrap();
+}
+
+// ---- a node with the shared stash ----
+
+fn stash_node() -> Profile {
+    Profile::new(95032, EXTENDED_STASH_CAPABILITIES).with_realm_proof()
+}
+
+/// What a 1.14d client selects; it never knows the shared stash.
+fn phone_profile() -> Profile {
+    Profile::new(95032, EXTENDED_CAPABILITIES).with_realm_proof()
+}
+
+fn stash_realm() -> (Realm, Arc<MockGate>) {
+    let gate = MockGate::new(GAME);
+    let tickets = Arc::clone(&gate) as Arc<dyn TicketAdmissionGate>;
+    (Realm::start_profile(stash_node(), HD, false, None, Some(tickets)), gate)
+}
+
+#[test]
+fn only_a_d2r_seat_is_told_of_the_shared_stash() {
+    let (realm, _gate) = stash_realm();
+    let client = client();
+    let owner = TicketSpec { classic: OWNER_PROOF, ..TicketSpec::valid(2, 8) };
+    for (name, ticket, expected) in [
+        ("device key", phone(1, 7), phone_profile()),
+        ("owner with a 1.14d client", owner, phone_profile()),
+        ("D2R", TicketSpec::valid(3, 9), stash_node()),
+    ] {
+        let (_conn, mut stream) = realm.connect(&client);
+        GsPreface::with_ticket(ticket.raw()).write_to(&mut stream).unwrap();
+        stream.set_read_timeout(Some(WAIT)).unwrap();
+        let mut hello = [0; PROFILE_LEN];
+        stream.read_exact(&mut hello).unwrap();
+        assert_eq!(hello, expected.hello().unwrap(), "{name}");
+    }
+
+    let (_phone, _stream, outcome) = dial_as(&realm, &client, phone_profile(), &phone(4, 7), &device_key(PHONE), |_, _| {});
+    outcome.unwrap();
+    let (_owner, _stream, outcome) = realm.dial_ticket_as(&client, phone_profile(), &TicketSpec { lease: 5, ..owner }, 8);
+    outcome.unwrap();
+    let (_pc, _stream, outcome) = realm.dial_ticket_as(&client, stash_node(), &TicketSpec::valid(6, 9), 9);
+    outcome.unwrap();
+}
+
+fn stash_request() -> Request {
+    Request { generation: 1, nonce: 1, action: Action::DepositAll }
+}
+
+/// The frames of the ordinary and of the final checkpoint.
+fn stash_frames() -> [Vec<u8>; 2] {
+    [false, true].map(|last| stash_request().result(1, last).unwrap())
+}
+
+/// A one-seat game with the shared stash that reports what the host asks of it.
+struct StashApp {
+    seat: LeaseApp,
+    checkpointed: bool,
+    calls: mpsc::Sender<&'static str>,
+}
+
+impl MultiPeerApplication for StashApp {
+    fn claim_realm_with_lease(
+        &mut self,
+        connection: ConnectionId,
+        request: &c2s::JoinGame,
+        available: &[PeerIdentity],
+        login: Option<&VerifiedLogin>,
+        lease: &mut Option<TakenLease>,
+    ) -> io::Result<RealmClaim> {
+        self.seat.claim_realm_with_lease(connection, request, available, login, lease)
+    }
+
+    fn game_flags(&self, peer: Peer) -> s2c::GameFlags {
+        self.seat.game_flags(peer)
+    }
+
+    fn load(&mut self, peer: Peer) -> io::Result<ApplicationLoad> {
+        self.seat.load(peer)
+    }
+
+    fn advance(&mut self, _: u32, _: &[PeerInput]) -> io::Result<Vec<PeerReply>> {
+        Ok(Vec::new())
+    }
+
+    fn save(&mut self, _: Peer) -> io::Result<()> {
+        let _ = self.calls.send("save");
+        Ok(())
+    }
+
+    fn stash_request(&mut self, _: Peer, _: Request) -> io::Result<()> {
+        let _ = self.calls.send("request");
+        Ok(())
+    }
+
+    fn stash_output(&mut self, _: Peer, final_save: bool) -> io::Result<Vec<Vec<u8>>> {
+        if !final_save && std::mem::replace(&mut self.checkpointed, true) {
+            return Ok(Vec::new());
+        }
+        let _ = self.calls.send(if final_save { "final" } else { "checkpoint" });
+        Ok(vec![stash_frames()[usize::from(final_save)].clone()])
+    }
+}
+
+/// Plays one session until the host stops, or until the client asks for something of the stash, and returns the bytes
+/// after the greeting with the calls the game saw.
+fn play(d2r: bool, asks: bool) -> (Vec<u8>, Vec<&'static str>) {
+    let (mut realm, _gate) = stash_realm();
+    let client = client();
+    let (_conn, mut stream) = if d2r {
+        let (conn, stream, outcome) = realm.dial_ticket_as(&client, stash_node(), &TicketSpec::valid(1, 7), 7);
+        outcome.unwrap();
+        (conn, stream)
+    } else {
+        let (conn, stream, outcome) =
+            dial_as(&realm, &client, phone_profile(), &phone(1, 7), &device_key(PHONE), |_, _| {});
+        outcome.unwrap();
+        (conn, stream)
+    };
+    let (calls, log) = mpsc::channel();
+    let seat = LeaseApp { script: vec![Verdict::Accept { attach: true }], lent: Arc::default(), attached: Arc::default() };
+    let mut app = StashApp { seat, checkpointed: false, calls };
+    let (logons, stop) = (realm.hosted(), realm.stop.clone());
+    let game = thread::spawn(move || run_realm_routed(logons, Compression::Raw, [PeerIdentity(1)], &mut app, &stop));
+
+    read_greeting(&mut stream);
+    send_join_as(&mut stream, CHARACTER, GAME_ID);
+    stream.write_all(&ClientMessage::JoinAct(c2s::JoinAct {}).encode()).unwrap();
+    stream.flush().unwrap();
+    let mut seen = vec![log.recv_timeout(WAIT).expect("the first checkpoint")];
+    if asks {
+        stream.write_all(&stash_request().encode().unwrap()).unwrap();
+        stream.flush().unwrap();
+        seen.push(log.recv_timeout(WAIT).expect("the request or the end of the session"));
+    }
+    let mut wire = Vec::new();
+    let mut chunk = [0; 256];
+    if !asks {
+        // A stop drops what is still queued. The answer to a ping comes behind the checkpoint.
+        stream.write_all(&ClientMessage::Move(MoveCommand::Ping { tick: 1, delay: 0 }).encode()).unwrap();
+        stream.flush().unwrap();
+        let pong = pong().encode();
+        while !wire.windows(pong.len()).any(|part| part == pong) {
+            let read = stream.read(&mut chunk).unwrap();
+            assert_ne!(read, 0, "the session ended early");
+            wire.extend_from_slice(&chunk[..read]);
+        }
+    }
+    realm.stop.request_stop();
+    while let Ok(read @ 1..) = stream.read(&mut chunk) {
+        wire.extend_from_slice(&chunk[..read]);
+    }
+    drop(stream);
+    game.join().unwrap().unwrap();
+    seen.extend(log.try_iter());
+    (wire, seen)
+}
+
+#[test]
+fn a_classic_seat_keeps_its_stash_checkpoints_but_never_sees_their_frames() {
+    let (mut d2r, seen) = play(true, false);
+    assert_eq!(seen[..2], ["checkpoint", "final"]);
+    let (classic, classic_seen) = play(false, false);
+    assert_eq!(classic_seen, seen, "the same saves at the same moments");
+    for frame in stash_frames() {
+        let at = d2r.windows(frame.len()).position(|part| part == frame).expect("a D2R client gets the frame");
+        d2r.drain(at..at + frame.len());
+    }
+    assert_eq!(classic, d2r, "nothing else differs");
+}
+
+#[test]
+fn a_classic_seat_cannot_ask_for_the_shared_stash() {
+    assert_eq!(play(true, true).1[..2], ["checkpoint", "request"]);
+    let seen = play(false, true).1;
+    assert!(!seen.contains(&"request") && seen.contains(&"save"), "{seen:?}");
 }
