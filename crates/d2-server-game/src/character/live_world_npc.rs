@@ -1893,7 +1893,8 @@ impl LiveWorld {
             (Some(npc), Some(with)) if with.guid == npc.guid && RESURRECT_CLASSES.contains(&npc.class) => {}
             _ => return self.npc_transaction(index, result::BAD_NPC, -1, 0),
         }
-        let Some((merc, level, _)) = self.area.npc_hireling(index) else {
+        // Only a dead hireling can be revived; a live one would be replaced and lose its items.
+        let Some((merc, level, true)) = self.area.npc_hireling(index) else {
             return self.npc_transaction(index, result::BAD_NPC, -1, 0);
         };
         let Some(who) = self.npc_who(index) else { return };
