@@ -117,7 +117,7 @@ impl Inventory {
         if occupied {
             return Err(BridgeError::Denied("destination cells are occupied".to_owned()));
         }
-        if !tables.inventory_grids.extra_placement_allowed(page, x, y, w, h, tables.is_charm(class_id)) {
+        if !self.extra_cells_allowed(tables, page, (x, y), (w, h), tables.is_charm(class_id)) {
             return Err(BridgeError::Denied("destination breaks the page's charm rect rules".to_owned()));
         }
         Ok((w, h))

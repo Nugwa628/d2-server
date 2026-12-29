@@ -88,6 +88,10 @@ pub struct Client {
     pub data_profile: DataProfile,
     /// The peer accepted the wide state messages (`d2_gs::d2r::WIDE_STATES`).
     pub wide_states: bool,
+    /// The seat plays with the 1.14d client.
+    pub classic: bool,
+    /// The position reports of a 1.14d seat.
+    pub position_claims: crate::character::live_world::PositionClaims,
     pub char_name: Vec<u8>,
     pub account: Vec<u8>,
     /// Verified seat identity and dev-menu grant set by a realm host at admission; `None` for TCP/IP games.

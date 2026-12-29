@@ -654,6 +654,9 @@ impl LiveWorld {
         if self.slots.get(index).is_none_or(Option::is_none) {
             return refuse(format!("client {index} has no player"));
         }
+        if super::area_missing(&self.game, index, level) {
+            return refuse(format!("the 1.14d client has no area {level}"));
+        }
         if dest_act > 4 {
             return refuse(format!("InitDrlgAct of act {dest_act}: unknown act"));
         }
@@ -854,6 +857,9 @@ impl LiveWorld {
         }
         let Some(slot) = self.slots[index].as_ref() else { return Ok(()) };
         let level = i32::from(level);
+        if super::area_missing(&self.game, index, level) {
+            return Ok(());
+        }
         let at = slot.walker.path.subtile().map(i32::from);
         let class = self.game.clients[index].class;
         if let Err(reason) = self.act_slot_mut(act).world.can_take_waypoint(index, guid, level, at, class) {

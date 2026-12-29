@@ -168,6 +168,8 @@ pub(crate) struct Inventory {
     pub(crate) rotw: bool,
     /// Backup inventory and pending trade operations.
     pub(crate) trade: super::trade::TradeItems,
+    /// A 1.14d client: it never puts an item into a part of an extra page that no window shows.
+    pub(crate) shown_cells_only: bool,
     /// Pending cutscene status used by busy and item movement checks.
     pub(crate) cutscene_pending: bool,
 }
@@ -427,6 +429,13 @@ impl Inventory {
                 Some((extra.page_id(), (x as i32, y as i32)))
             })
         })
+    }
+
+    /// Whether the player may put an item of this size on these cells; only extra pages have rules of their own.
+    pub(crate) fn extra_cells_allowed(&self, tables: &ItemTables, page: u8, (x, y): (i32, i32), (w, h): (i32, i32), charm: bool) -> bool {
+        let grids = &tables.inventory_grids;
+        grids.extra_placement_allowed(page, x, y, w, h, charm)
+            && !(self.shown_cells_only && grids.extra_page(page).is_some_and(|extra| !extra.visible().contains(x, y, w, h)))
     }
 
     fn pickup_blocked(&self) -> bool {

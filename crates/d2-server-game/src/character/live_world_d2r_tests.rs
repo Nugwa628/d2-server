@@ -57,6 +57,10 @@ const DWELL: u32 = 12;
 mod monster_status;
 #[path = "live_world_mosaic_tests.rs"]
 mod mosaic;
+#[path = "live_world_classic_guard_tests.rs"]
+mod classic_guard;
+#[path = "live_world_classic_play_tests.rs"]
+mod classic_play;
 #[path = "live_world_npc_guard_tests.rs"]
 mod npc_guard;
 #[path = "live_world_storage_guard_tests.rs"]

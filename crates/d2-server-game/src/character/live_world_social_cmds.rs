@@ -343,6 +343,10 @@ impl LiveWorld {
             self.send_system_chat(Some(index), notice.as_bytes());
             return true;
         }
+        if self.game.clients[index].classic {
+            self.send_system_chat(Some(index), b"Only a player on PC can change the player count.");
+            return true;
+        }
         if arg == "0" || arg.eq_ignore_ascii_case("auto") || arg.eq_ignore_ascii_case("reset") {
             self.set_difficulty_scaling(None, true);
             return true;

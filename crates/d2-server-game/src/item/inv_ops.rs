@@ -478,7 +478,7 @@ impl Loot {
                 let (ow, oh) = (i32::from(r.inv_width()), i32::from(r.inv_height()));
                 x < other.pos.0 + ow && other.pos.0 < x + cw && y < other.pos.1 + oh && other.pos.1 < y + ch
             });
-        if collides || !tables.inventory_grids.extra_placement_allowed(page, x, y, cw, ch, tables.is_charm(inv.items[cursor_idx].class_id)) {
+        if collides || !inv.extra_cells_allowed(tables, page, (x, y), (cw, ch), tables.is_charm(inv.items[cursor_idx].class_id)) {
             return Status::BadParams;
         }
 

@@ -1462,6 +1462,9 @@ fn take_stairs_now(state: &mut FrameState<'_>, area: &mut Area, game: &mut Game,
     })?;
     state.act_slot(act).world.push_rooms(area);
     let Some(mut landing) = landing else { return Ok(()) };
+    if area_missing(game, index, landing.dest_level) {
+        return Ok(());
+    }
     if !landing.spawns.is_empty() {
         for spawn in &mut landing.spawns {
             spawn.room += base as u32;
@@ -1729,6 +1732,9 @@ fn consume_key(loot: &mut crate::item::ground::Loot, client: usize, player_guid:
 /// Relocate to a global room ID, reveal it (0x07), flag the teleport and refresh visibility. The
 /// client changes rooms on its next update.
 fn relocate(state: &mut FrameState<'_>, area: &mut Area, game: &mut Game, index: usize, room: usize, point: [i32; 2]) -> io::Result<()> {
+    if state.room_level(room).is_some_and(|level| area_missing(game, index, level)) {
+        return Ok(());
+    }
     let act = state.client_act(index);
     let prev_act = area.st.map.active_act;
     area.st.map.active_act = Some(act);
@@ -1807,6 +1813,9 @@ fn relocate(state: &mut FrameState<'_>, area: &mut Area, game: &mut Game, index:
 /// Find a spawn in the current act using the player's size and spawn type. Without a spawn room the
 /// player stays in place.
 fn init_level_in_act(state: &mut FrameState<'_>, area: &mut Area, game: &mut Game, index: usize, level: i32, spawn_type: i32) -> io::Result<()> {
+    if area_missing(game, index, level) {
+        return Ok(());
+    }
     let act = state.client_act(index);
     let act_slot = state.acts[usize::from(act)].as_mut().expect("act slot loaded");
     let (base, count) = (act_slot.room_base, act_slot.world.rooms.len());
@@ -1854,6 +1863,9 @@ fn operate_player_move(
             Ok(())
         }
         PlayerMove::SpawnInLevel { level } => {
+            if area_missing(game, index, level) {
+                return Ok(());
+            }
             if crate::quest::act_of_level(level) != act {
                 eprintln!("live world: ObjectActivatePortalObject into level {level} of another act is not hosted");
                 return Ok(());
@@ -1916,6 +1928,10 @@ fn operate_portal(state: &mut FrameState<'_>, area: &mut Area, game: &mut Game, 
     if state.act_slot(act).world.object(guid).is_some_and(|portal| portal.is_owned_red_portal())
         && area.st.units.iter().any(|unit| unit.client == Some(index) && unit.state(STATE_JUST_PORTALED))
     {
+        return Ok(());
+    }
+    if state.act_slot(act).world.object(guid).is_some_and(|portal| area_missing(game, index, i32::from(portal.shrine))) {
+        area.attach_player_event_sound(game, index, portal::SOUND_REFUSED, true);
         return Ok(());
     }
     let Some(slot) = state.slots[index].as_ref() else { return Ok(()) };
@@ -2765,6 +2781,7 @@ impl LiveWorld {
         // item moves.
         loot.inventory(index).class_id = Some(i32::from(client.class));
         loot.inventory(index).expansion = self.area.st.rules.expansion;
+        loot.inventory(index).shown_cells_only = client.classic;
         let mut item_messages = Vec::new();
         let mut items_live = false;
         let mut restored = Vec::new();
@@ -4043,7 +4060,7 @@ impl LiveWorld {
     fn apply_in_act(&mut self, index: usize, packet: &[u8]) {
         // Ignore commands during uninterruptible actions and death. Resurrection requires the dead
         // mode.
-        if !self.area.player_packet_gate(index, packet[0]) {
+        if !self.area.player_packet_gate(index, packet[0]) || self.classic_refuses(index, packet) {
             return;
         }
         if self.reaches_closed_storage(index, packet) {
@@ -5214,6 +5231,10 @@ mod live_world_act;
 pub(crate) mod live_world_clone;
 #[path = "live_world_terror.rs"]
 mod live_world_terror;
+#[path = "live_world_classic_guard.rs"]
+mod classic_guard;
+pub(crate) use classic_guard::area_missing;
+pub use classic_guard::PositionClaims;
 #[path = "live_world_cmds.rs"]
 mod live_world_cmds;
 #[path = "live_world_approach.rs"]
