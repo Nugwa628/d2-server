@@ -248,6 +248,7 @@ pub(crate) fn item_footprint(tables: &ItemTables, class_id: i32) -> Option<(i32,
 }
 
 /// First row-major cell of an extra page the charm rect rules allow, inside a charm rect when asked.
+/// The footprint stays in the part of the page the client shows, so the player can always reach the item.
 pub(crate) fn find_extra_page_position(page: &ExtraPage, cells: &[bool], w: usize, h: usize, charm: bool, in_charm_rect: bool) -> Option<(usize, usize)> {
     let (cols, rows) = page.dimensions();
     let (cols, rows) = (usize::from(cols), usize::from(rows));
@@ -258,6 +259,7 @@ pub(crate) fn find_extra_page_position(page: &ExtraPage, cells: &[bool], w: usiz
         let (cx, cy, cw, ch) = (x as i32, y as i32, w as i32, h as i32);
         rect_empty(cells, cols, x, y, w, h)
             && page.placement_allowed(cx, cy, cw, ch, charm)
+            && page.visible().contains(cx, cy, cw, ch)
             && (!in_charm_rect || page.charm_rect_containing(cx, cy, cw, ch).is_some())
     })
 }

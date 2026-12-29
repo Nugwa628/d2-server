@@ -115,6 +115,18 @@ impl ExtraPage {
         &self.charm_rects
     }
 
+    /// The part of the page the client shows: the bounding box of the charm rects, or the whole page without any.
+    pub(crate) fn visible(&self) -> GridRect {
+        self.charm_rects
+            .iter()
+            .copied()
+            .reduce(|a, b| {
+                let (x, y) = (a.x.min(b.x), a.y.min(b.y));
+                GridRect::new(x, y, (a.x + a.w).max(b.x + b.w) - x, (a.y + a.h).max(b.y + b.h) - y)
+            })
+            .unwrap_or(GridRect::new(0, 0, self.cols, self.rows))
+    }
+
     /// The index of the charm rect holding the whole `w` by `h` footprint at `(x, y)`.
     pub(crate) fn charm_rect_containing(&self, x: i32, y: i32, w: i32, h: i32) -> Option<usize> {
         self.charm_rects.iter().position(|rect| rect.contains(x, y, w, h))
@@ -475,14 +487,53 @@ pub(crate) mod extra_page_tests {
 
     #[test]
     fn pickup_overflows_to_extra_pages_in_configured_order() {
-        let mut loot = extra_loot(extra_config());
+        let mut loot = extra_loot(vec![ExtraPage::new(5, 8, 4, Vec::new()).unwrap(), ExtraPage::new(6, 16, 16, Vec::new()).unwrap()]);
         fill_page(&mut loot, 1000, 0, 10, 4);
         assert_eq!(pick(&mut loot, 1, PLAIN), (5, (0, 0)));
         fill_page(&mut loot, 2000, 5, 8, 3);
-        assert_eq!(pick(&mut loot, 2, BIG), (6, (10, 0)));
+        assert_eq!(pick(&mut loot, 2, BIG), (6, (0, 0)));
         assert_eq!(pick(&mut loot, 3, PLAIN), (5, (0, 3)));
-        assert_eq!(pick(&mut loot, 4, BIG), (6, (12, 0)));
+        assert_eq!(pick(&mut loot, 4, BIG), (6, (2, 0)));
         assert!(loot.unported.is_empty(), "{:?}", loot.unported);
+    }
+
+    /// The client draws only the charm rect of a page that has one: a pickup elsewhere on it would be out of reach.
+    #[test]
+    fn a_pickup_never_lands_outside_the_charm_rect_of_a_page() {
+        let refused = |loot: &mut Loot, guid, code: &[u8; 4]| {
+            let before = loot.inventory(0).items.len();
+            let mut map = crate::item::drop_spot::open_area(1, (0, 0), 8);
+            let mut item = make_item(&loot.data.tables, guid, code, mode::GROUND, PAGE_NONE, 0);
+            item.pos = (2, 2);
+            loot.items.push(GroundItem::new(item, Some(1)));
+            let mut picker = crate::item::pickup_tests::picker();
+            picker.class_id = 7;
+            loot.pick_to_inventory(&mut map, 0, &picker, guid);
+            loot.items.iter().any(|ground| ground.item.guid == guid && ground.item.mode == mode::GROUND)
+                && loot.inventory(0).items.len() == before
+        };
+        let mut loot = extra_loot(vec![ExtraPage::new(6, 16, 16, vec![GridRect::new(0, 0, 10, 6)]).unwrap()]);
+        // An item stored outside the rect earlier stays where it is.
+        store(&mut loot, 1, PLAIN, 6, (12, 9));
+        fill_page(&mut loot, 1000, 0, 10, 4);
+        for (guid, code) in [(2, PLAIN), (3, BIG)] {
+            assert!(refused(&mut loot, guid, code), "item {guid} left the ground");
+        }
+        assert_eq!(pick(&mut loot, 4, CHARM), (6, (0, 0)));
+        loot.inventory(0).items.retain(|item| item.guid != 4);
+        for n in 0..60 {
+            store(&mut loot, 3000 + n, CHARM, 6, (n as i32 % 10, n as i32 / 10));
+        }
+        assert!(refused(&mut loot, 5, CHARM), "a charm left the ground with the charm rect full");
+        let kept = loot.inventory(0).items.iter().find(|item| item.guid == 1).unwrap();
+        assert_eq!((kept.page, kept.pos), (6, (12, 9)));
+
+        // Between two rects the client shows the page too.
+        let rects = vec![GridRect::new(0, 0, 2, 2), GridRect::new(4, 0, 2, 2)];
+        let mut loot = extra_loot(vec![ExtraPage::new(6, 16, 16, rects).unwrap()]);
+        fill_page(&mut loot, 1000, 0, 10, 4);
+        assert_eq!(pick(&mut loot, 2, BIG), (6, (2, 0)));
+        assert!(refused(&mut loot, 3, BIG));
     }
 
     #[test]
