@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
 //! Requests an NPC must refuse without taking gold, items or a mercenary.
 
 use d2_gs::d2gs_messages::{ClientMessage, ServerMessage, c2s};

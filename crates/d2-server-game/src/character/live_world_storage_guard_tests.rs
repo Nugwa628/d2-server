@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
 //! Items in the stash answer only while the player has it open, those in the cube while the cube or the stash is open.
 
 use d2_gs::d2gs_messages::{ClientMessage, ServerMessage, c2s};

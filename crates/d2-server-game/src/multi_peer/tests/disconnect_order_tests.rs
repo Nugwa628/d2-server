@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
 //! A player whom the server disconnects leaves the game world once, before the final save.
 
 use super::*;
