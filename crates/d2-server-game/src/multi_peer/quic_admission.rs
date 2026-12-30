@@ -441,7 +441,7 @@ impl ClaimGuard {
 
     fn into_taken(mut self, lease: LeaseRef) -> TakenLease {
         self.armed = false;
-        TakenLease::new(Arc::clone(&self.gate), lease)
+        TakenLease { gate: Arc::clone(&self.gate), lease, armed: true }
     }
 }
 
@@ -506,6 +506,7 @@ pub struct TakenLease {
 
 #[cfg(feature = "quic")]
 impl TakenLease {
+    #[cfg(any(test, feature = "test-support"))]
     pub fn new(gate: Arc<dyn TicketAdmissionGate>, lease: LeaseRef) -> Self {
         Self { gate, lease, armed: true }
     }
