@@ -7,7 +7,7 @@ use d2_tickets::{
 };
 
 use super::{
-    save_isolation::{HERO, MATE, Rig, attach_native, join_late, with_two_seats, word},
+    save_isolation::{HERO, MATE, Rig, attach_native, join_late, refuse_load, reject, with_two_seats, word},
     *,
 };
 use crate::{character::native_starter, data_source::DataRoot};
@@ -240,6 +240,69 @@ fn a_player_ended_while_joining_departs_with_the_image_the_hub_sent() {
         assert_eq!(word(&rig.saved()[&HERO]), 0x31);
         mate_plays_on(rig, carried);
     });
+}
+
+/// When the hub's end arrives for a joiner whose save is refused.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum EndArrives {
+    BeforeTheRefusal,
+    BeforeTheSessionEnds,
+    AfterTheSessionEnded,
+}
+
+fn a_refused_joiner_is_ended(arrives: EndArrives) {
+    const LATE: u64 = 3;
+    with_a_classic_player(|rig, host| {
+        let other = rig.peers[1];
+        let carried = rig.world().carried_units(other).len();
+        rig.progress(0, 0x30);
+        rig.progress(1, 0x50);
+        let (late, image) = join_late(rig, LATE, attach_classic);
+        if arrives == EndArrives::BeforeTheRefusal {
+            end(rig, host, LATE);
+        }
+        reject(rig, late, &refuse_load);
+        if arrives == EndArrives::BeforeTheSessionEnds {
+            end(rig, host, LATE);
+        }
+        if arrives != EndArrives::AfterTheSessionEnded {
+            assert_eq!(rig.app.take_ended_joiners(), [late], "{arrives:?}");
+        }
+        rig.step();
+        rig.app.retire(late).unwrap();
+        if arrives == EndArrives::AfterTheSessionEnded {
+            end_for_nothing(rig, host, LATE);
+        }
+        let group = next_group_with_stash(&mut rig.f, |_| Ok(true));
+        receipt_for(&mut rig.f, group.group_id);
+        assert_eq!(group.reason, SaveReason::Leave);
+        assert_eq!(group.seats.iter().find(|seat| seat.lease_id == LATE).unwrap().char_image, image);
+        end_for_nothing(rig, host, LATE);
+        assert!(!rig.halted(), "{arrives:?}");
+        // The next group holds only the others: the refused player departed once.
+        rig.progress(0, 0x31);
+        end(rig, host, HERO);
+        leave(rig, rig.peers[0]);
+        let saved = rig.saved();
+        assert_eq!(saved.keys().collect::<Vec<_>>(), [&HERO, &MATE], "{arrives:?}");
+        assert_eq!(word(&saved[&HERO]), 0x31);
+        mate_plays_on(rig, carried);
+    });
+}
+
+#[test]
+fn an_end_before_a_refusal_departs_the_joiner_once() {
+    a_refused_joiner_is_ended(EndArrives::BeforeTheRefusal);
+}
+
+#[test]
+fn an_end_right_after_a_refusal_departs_the_joiner_once() {
+    a_refused_joiner_is_ended(EndArrives::BeforeTheSessionEnds);
+}
+
+#[test]
+fn an_end_after_a_refused_joiner_departed_does_nothing() {
+    a_refused_joiner_is_ended(EndArrives::AfterTheSessionEnded);
 }
 
 #[test]

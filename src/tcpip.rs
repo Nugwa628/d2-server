@@ -1056,16 +1056,17 @@ impl TcpIpApplication<'_> {
                 ZoneChoice::Creator(id) => world.configure_terror_zones(true, Some(*id)),
             }
         }
-        world.admit(peer, client, &player, bootstrap, priming_at, queue_load)?;
         if let Some(stash) = stash {
-            world.validate_shared_stash(peer, &stash).map_err(multi_peer::AdmitError::Rejected)?;
+            world.validate_shared_stash(&player, &stash).map_err(multi_peer::AdmitError::Rejected)?;
         }
+        world.stage_admit(peer, client, &player, bootstrap, priming_at, queue_load)?;
         if native {
             let original = world.save_state(peer);
             let admission = self.seat_mut(peer)?.admission.as_mut()
                 .and_then(|entry| entry.as_mut().ok()).ok_or_else(unknown_peer)?;
             admission.establish_baseline(original).map_err(multi_peer::AdmitError::Rejected)?;
         }
+        self.live.installed().expect("installed above").commit_admit(peer)?;
         Ok(())
     }
 

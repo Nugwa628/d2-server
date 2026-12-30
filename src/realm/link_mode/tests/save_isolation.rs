@@ -1,5 +1,9 @@
 //! One player whose character cannot be saved must not cost the others in the game theirs.
-use d2_save::{d2r::D2rSave, stash::Stash};
+use d2_save::{
+    d2r::D2rSave,
+    layout::{d2r_head::Merc, d2r_item_lists::{Corpse, ItemList}},
+    stash::Stash,
+};
 
 use super::*;
 use crate::{
@@ -77,6 +81,22 @@ pub(super) fn with_two_seats(
     seat: impl Fn(&mut Fixture, u64, &str, Vec<u8>, Vec<u8>),
     run: impl FnOnce(&mut Rig<'_>),
 ) {
+    with_players(2, linked, seat, |rig| {
+        rig.progress(0, 0x10);
+        rig.progress(1, 0x10);
+        rig.periodic();
+        assert!(rig.saved().values().all(|save| word(save) == 0x10));
+        run(rig);
+    });
+}
+
+/// The first `players` of two in a linked game that has not saved yet.
+fn with_players(
+    players: usize,
+    linked: impl FnOnce() -> Fixture,
+    seat: impl Fn(&mut Fixture, u64, &str, Vec<u8>, Vec<u8>),
+    run: impl FnOnce(&mut Rig<'_>),
+) {
     let Some(path) = std::env::var_os("D2_SERVER_TEST_DATA_D2R") else {
         eprintln!("skipped: no native D2R installation configured");
         return;
@@ -93,7 +113,7 @@ pub(super) fn with_two_seats(
     // The slow part comes first: the link fences itself while nobody answers its heartbeats.
     let world = LiveWorld::create_game_with_profile(None, &root, RuntimeProfile::d2r34_vanilla(), true, 0, false, 1);
     let mut f = linked();
-    for ((lease, name), image) in [(HERO, "Hero"), (MATE, "Mate")].into_iter().zip(&images) {
+    for ((lease, name), image) in [(HERO, "Hero"), (MATE, "Mate")].into_iter().zip(&images).take(players) {
         seat(&mut f, lease, name, image.clone(), stash.clone());
     }
     let (bank, promotion, stop) = (Mutex::new(SeatBank::new(2)), PromotionGate::default(), StopHandle::default());
@@ -120,7 +140,7 @@ pub(super) fn with_two_seats(
         link: Some(link),
     };
     let peers = [0, 1].map(|index| Peer { identity: SEAT_IDENTITIES[index], connection: ConnectionId(index as u64 + 1) });
-    for (index, name) in ["Hero", "Mate"].into_iter().enumerate() {
+    for (index, name) in ["Hero", "Mate"].into_iter().enumerate().take(players) {
         let bytes = images[index].clone();
         let (_, mut application) = Admission::from_realm_mode_save(bytes.clone(), 1, name, true, false, 0, false, 3, &tables).unwrap();
         application.attach_stash(stash.clone(), Some(1)).unwrap();
@@ -152,11 +172,7 @@ pub(super) fn with_two_seats(
         rig.frame += 1;
         entered += rig.app.live_frame(rig.frame, BTreeMap::new()).unwrap().len();
     }
-    assert_eq!(entered, 2, "both players enter the game");
-    rig.progress(0, 0x10);
-    rig.progress(1, 0x10);
-    rig.periodic();
-    assert!(rig.saved().values().all(|save| word(save) == 0x10));
+    assert_eq!(entered, players, "every player enters the game");
     run(&mut rig);
 }
 
@@ -388,13 +404,38 @@ fn late_leaves_unchanged_and_the_others_play_on(rig: &mut Rig<'_>, late: Peer, b
     assert!(!rig.app.link.as_ref().unwrap().shared.is_aborted());
 }
 
-/// The order of the peer loop for a joiner whose save cannot enter the world: refused, then retired without a save.
-fn a_late_joiner_is_rejected(rig: &mut Rig<'_>, late: Peer, bytes: &[u8], queue_load: multi_peer::QueueLoad<'_>) {
+pub(super) fn refuse_load(_: &mut crate::egress::frame::Client, _: &[ServerMessage], _: Option<usize>) -> io::Result<()> {
+    Err(io::Error::other("no such stat"))
+}
+
+pub(super) fn reject(rig: &mut Rig<'_>, late: Peer, queue_load: multi_peer::QueueLoad<'_>) {
     let ApplicationLoad::ReadyGrouped(load) = rig.app.load(late).unwrap() else { panic!("native load") };
     let (client, priming) = rig.app.egress_client(late).unwrap();
     let entered = rig.app.live_admit(late, client, &load, priming, queue_load);
     assert!(matches!(entered, Err(multi_peer::AdmitError::Rejected(_))), "{entered:?}");
     assert!(rig.world().carried_units(late).is_empty(), "the rejected player is still in the world");
+}
+
+/// The packets waiting for `peer`.
+fn sent(rig: &mut Rig<'_>, peer: Peer) -> Vec<Vec<u8>> {
+    let mut sent = Vec::new();
+    rig.app.live_flush(peer, false, &mut |packet| {
+        sent.push(packet.to_vec());
+        packet.len()
+    });
+    sent
+}
+
+/// The order of the peer loop for a joiner whose save cannot enter the world: refused, then retired without a save.
+fn a_late_joiner_is_rejected(rig: &mut Rig<'_>, late: Peer, bytes: &[u8], queue_load: multi_peer::QueueLoad<'_>) {
+    let others = rig.peers;
+    for peer in others {
+        sent(rig, peer);
+    }
+    reject(rig, late, queue_load);
+    for peer in others {
+        assert_eq!(sent(rig, peer), Vec::<Vec<u8>>::new(), "another player heard of the refused one");
+    }
     // A frame and a save of the others can pass before the connection ends.
     rig.step();
     rig.progress(0, 0x20);
@@ -420,8 +461,44 @@ fn a_joiner_whose_items_overlap_departs_once_with_the_stored_image() {
 #[test]
 fn a_joiner_refused_with_the_items_already_restored_departs_once_with_the_stored_image() {
     with_two_players(|rig| {
+        let (late, bytes) = join_late_as(rig, LATE, attach_native, |save| {
+            let worn: Vec<_> = save.items.player.items.iter().filter(|r| r.item.mode == 1).take(1).cloned().collect();
+            assert_eq!(worn.len(), 1);
+            let worn = ItemList { count: 1, items: worn };
+            save.head.header.merc = Merc { flags: 0, seed: 0x1234, name: 3, hireling_id: 1, experience: 100_000 };
+            save.items.tail.as_mut().unwrap().mercenary.items = Some(worn.clone());
+            save.items.corpses.count = 1;
+            save.items.corpses.corpses = vec![Corpse { unknown: 0, x: 0, y: 0, items: worn }];
+        });
+        a_late_joiner_is_rejected(rig, late, &bytes, &refuse_load);
+    });
+}
+
+#[test]
+fn a_refused_only_player_frees_the_lease_with_the_stored_image_and_the_game_closes() {
+    with_players(0, linked, attach_native, |rig| {
+        let mut host = LinkHost::new(rig.f.node.clone(), Arc::clone(&rig.f.games));
+        host.track(GAME, Arc::clone(&rig.app.link.as_ref().unwrap().shared));
         let (late, bytes) = join_late(rig, LATE, attach_native);
-        a_late_joiner_is_rejected(rig, late, &bytes, &|_, _, _| Err(io::Error::other("no such stat")));
+        reject(rig, late, &refuse_load);
+        rig.step();
+        assert!(!rig.app.stop.is_requested(), "the host still serves the connection that ends");
+        rig.app.retire(late).unwrap();
+        assert!(rig.app.stop.is_requested(), "a game without players ends");
+        assert!(!rig.halted());
+
+        let group = next_group_with_stash(&mut rig.f, |_| Ok(true));
+        let [seat] = group.seats.as_slice() else { panic!("one seat departs: {:?}", group.seats.len()) };
+        assert_eq!((group.reason, seat.lease_id, &seat.char_image), (SaveReason::Leave, LATE, &bytes));
+        host.close_admissions(GAME);
+        receipt_for(&mut rig.f, group.group_id);
+        let node = rig.f.node.clone();
+        wait_for_signal(&node, &mut host, |signal| {
+            assert!(!matches!(signal, LinkSignal::GameAborted { .. }), "{signal:?}");
+            matches!(signal, LinkSignal::GameClosed { game_uid: GAME })
+        });
+        assert!(rig.f.node.game_view(GAME).is_none());
+        assert!(!rig.app.link.as_ref().unwrap().shared.is_aborted());
     });
 }
 

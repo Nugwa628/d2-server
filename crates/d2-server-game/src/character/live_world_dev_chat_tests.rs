@@ -237,6 +237,7 @@ fn synthetic_world() -> LiveWorld {
         runtime_profile: super::RuntimeProfile::default(),
         session_policy: d2_mod::SessionPolicy::SinglePlayer,
         host_seat: None,
+        joining: None,
         vendor_policy: Default::default(),
         stash_filters: Vec::new(),
         expansion: true,
