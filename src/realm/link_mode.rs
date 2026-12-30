@@ -1043,8 +1043,8 @@ impl TicketAdmissionGate for LinkTicketGate {
             ladder: meta.ladder,
             mod_manifest_sha256: grant.mod_manifest_sha256,
             identity_ref: grant.identity_ref,
-            // Never for a 1.14d seat, whoever plays it.
-            dev_menu: grant.dev_menu && grant.grant.is_none(),
+            // Signed either way: FLAG_DEV_MENU for a D2R seat, the grant's `dev-menu` channel for a 1.14d one.
+            dev_menu: grant.dev_menu,
             grant: grant.grant,
         })
     }
@@ -2217,6 +2217,7 @@ pub(super) mod tests {
     };
     use super::*;
 
+    mod classic_dev_menu;
     mod first_stash;
     mod save_isolation;
     mod seat_end;

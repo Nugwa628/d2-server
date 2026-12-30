@@ -53,6 +53,11 @@ fn claim_new_account(rig: &mut Rig<'_>, client: Client) -> (Peer, Vec<u8>) {
         }
         Client::Classic => (take_classic_record(&mut rig.f, "Late", record), None),
     };
+    (join_taken(rig, taken, login), image)
+}
+
+/// The world's claim of the taken seat of "Late".
+pub(super) fn join_taken(rig: &mut Rig<'_>, taken: LeaseRef, login: Option<VerifiedLogin>) -> Peer {
     let gate: Arc<dyn TicketAdmissionGate> = Arc::new(LinkTicketGate::new(
         rig.f.node.clone(),
         Arc::clone(&rig.f.games),
@@ -81,15 +86,12 @@ fn claim_new_account(rig: &mut Rig<'_>, client: Client) -> (Peer, Vec<u8>) {
         )
         .unwrap();
     let RealmClaim::Accepted(authorized) = claimed else {
-        panic!("the {client:?} joiner was refused")
+        panic!("the joiner was refused")
     };
-    (
-        Peer {
-            identity: authorized.identity,
-            connection,
-        },
-        image,
-    )
+    Peer {
+        identity: authorized.identity,
+        connection,
+    }
 }
 
 fn late_stash(group: &SaveGroup) -> (u64, [u8; 32], &[u8]) {

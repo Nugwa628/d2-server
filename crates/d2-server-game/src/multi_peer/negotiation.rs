@@ -30,10 +30,7 @@ pub(super) fn classic_manifest(profile: Profile, limits: d2_tickets::SeatCapabil
     filter_classic(offered_manifest(profile), &crate::mods::active_mod_builtins(), limits)
 }
 
-/// Conveniences of the D2R client's own panels. A 1.14d seat plays without them, also where the realm requires them.
-/// NOTE(follow-up): `dev-menu` is also exempted here so 1.14d seats can join realms that enable `median-xl-2012-dev-menu`
-/// (`required = true` by default for D2R) while 1.14d stays without `dev-menu` (`allows_channel("dev-menu") == false`,
-/// `dev_menu = false`). Backport `dev-menu` support to the 1.14d client later (with full server-side authorization).
+/// A 1.14d seat joins without these even where required; a grant still offers them (`dev-menu`: `SEAT_CHANNELS` bit 7).
 #[cfg(feature = "quic")]
 const D2R_ONLY: [&str; 6] = [
     crate::builtins::stash_send::STASH_SEND_NAME,
@@ -164,7 +161,7 @@ mod classic_tests {
     use d2_tickets::{SEAT_CAP_CLASSIC_114D, SEAT_CHANNELS, SEAT_CHANNELS_KNOWN, SeatCapabilities, seat_channel_bit};
 
     use super::filter_classic;
-    use crate::builtins::player_pages::PLAYER_PAGES_NAME;
+    use crate::builtins::{dev_menu::DEV_MENU_NAME, player_pages::PLAYER_PAGES_NAME};
 
     /// The mod ids left for a seat with the channels of `granted`; each entry is a mod id, its built-in and `required`.
     fn left(mods: &[(&str, Option<&str>, bool)], granted: u32) -> Result<Vec<String>, String> {
@@ -219,11 +216,18 @@ mod classic_tests {
     }
 
     #[test]
-    fn no_grant_brings_the_developer_menu_or_the_bag_rows() {
-        let menu = crate::builtins::dev_menu::DEV_MENU_NAME;
-        // A 1.14d seat is never offered `dev-menu` (even when `required = true` for D2R), nor `bag-rows`.
-        assert_eq!(left(&[("menu", Some(menu), false), (BAG_ROWS, None, true)], u32::MAX).unwrap(), Vec::<String>::new());
-        assert_eq!(left(&[("menu", Some(menu), true)], u32::MAX).unwrap(), Vec::<String>::new());
+    fn only_a_granted_seat_is_offered_the_developer_menu() {
+        let bit = seat_channel_bit(DEV_MENU_NAME).unwrap();
+        for required in [false, true] {
+            let menu = [("menu", Some(DEV_MENU_NAME), required)];
+            assert_eq!(left(&menu, bit).unwrap(), ["menu"], "required = {required}");
+            assert!(left(&menu, SEAT_CHANNELS_KNOWN & !bit).unwrap().is_empty(), "required = {required}");
+        }
+    }
+
+    #[test]
+    fn no_grant_brings_the_bag_rows() {
+        assert!(left(&[(BAG_ROWS, None, true)], u32::MAX).unwrap().is_empty());
         // Plain data is named only when everybody must have it.
         let data = [("data", None, true), ("cosmetic", None, false)];
         assert_eq!(left(&data, 0).unwrap(), ["data"]);
@@ -249,6 +253,16 @@ mod classic_tests {
     #[test]
     fn the_median_xl_realm_takes_a_seat_with_only_wide_states_and_pages() {
         assert_eq!(left(&MEDIAN_XL, classic_client()).unwrap(), ["data", "pages", WIDE_STATES]);
+    }
+
+    #[test]
+    fn the_median_xl_realm_offers_the_developer_menu_to_a_granted_seat_only() {
+        let bit = seat_channel_bit(DEV_MENU_NAME).unwrap();
+        assert_eq!(left(&MEDIAN_XL, classic_client() | bit).unwrap(), ["data", "pages", "dev-menu", WIDE_STATES]);
+        // Ungranted, the required package is left out instead of refusing the seat.
+        let offered = left(&MEDIAN_XL, SEAT_CHANNELS_KNOWN & !bit).unwrap();
+        assert!(offered.iter().all(|id| id != "dev-menu"), "{offered:?}");
+        assert!(offered.iter().any(|id| id == "pages"), "{offered:?}");
     }
 
     #[test]

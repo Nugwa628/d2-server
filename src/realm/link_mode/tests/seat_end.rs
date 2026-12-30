@@ -16,7 +16,7 @@ use crate::{character::native_starter, data_source::DataRoot};
 
 const CLASSIC_NODE: u16 = EDITION_MASK_NATIVE | d2_link::EDITION_MASK_CLASSIC_SEATS;
 
-fn classic_grant(seed: u8) -> SeatGrant {
+pub(super) fn classic_grant(seed: u8) -> SeatGrant {
     SeatGrant {
         principal: Principal::Classic,
         proof: SeatProofKind::SessionKey(SessionKey::from_seed(&[seed; 32]).public()),
@@ -86,7 +86,7 @@ fn offer_classic(f: &mut Fixture, lease: u64, character: &str, grant: SeatGrant,
     offer_classic_record(f, character, grant, record)
 }
 
-fn offer_classic_record(f: &mut Fixture, character: &str, grant: SeatGrant, record: SeatRecord) -> Vec<u8> {
+pub(super) fn offer_classic_record(f: &mut Fixture, character: &str, grant: SeatGrant, record: SeatRecord) -> Vec<u8> {
     let signed = announce_classic(f, record.lease_id, character, grant);
     f.conn.send_uni(&record.encode().unwrap());
     signed
@@ -105,13 +105,18 @@ fn attach_classic(f: &mut Fixture, lease: u64, character: &str, image: Vec<u8>, 
 
 /// The hub offers the seat of `record`, and the node takes it. The world has not attached it.
 pub(super) fn take_classic_record(f: &mut Fixture, character: &str, record: SeatRecord) -> LeaseRef {
+    let grant = classic_grant(record.lease_id as u8);
+    take_classic_granted(f, character, grant, record).1
+}
+
+/// Like `take_classic_record`, under `grant`.
+pub(super) fn take_classic_granted(f: &mut Fixture, character: &str, grant: SeatGrant, record: SeatRecord) -> (ClaimedSeat, LeaseRef) {
     let lease = record.lease_id;
-    let grant = classic_grant(lease as u8);
     let ticket = offer_classic_record(f, character, grant, record);
     take_classic(f, lease, character, grant, ticket)
 }
 
-fn take_classic(f: &mut Fixture, lease: u64, character: &str, grant: SeatGrant, ticket: Vec<u8>) -> LeaseRef {
+fn take_classic(f: &mut Fixture, lease: u64, character: &str, grant: SeatGrant, ticket: Vec<u8>) -> (ClaimedSeat, LeaseRef) {
     assert!(matches!(f.conn.next(), ControlFrame::SeatOfferAck { ok: true, .. }));
     let claimed = claim(f, ticket);
     assert_eq!(claimed.grant, Some(grant));
@@ -127,7 +132,7 @@ fn take_classic(f: &mut Fixture, lease: u64, character: &str, grant: SeatGrant, 
         attempt_id: take.attempt_id,
         verdict: SeatTakeVerdict::Active,
     });
-    taking.join().unwrap().unwrap()
+    (claimed, taking.join().unwrap().unwrap())
 }
 
 /// A 1.14d player ("Hero") and a D2R player ("Mate") in one game.

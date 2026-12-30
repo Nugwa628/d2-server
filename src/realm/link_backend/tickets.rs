@@ -18,6 +18,7 @@ use d2_tickets::{
 
 use super::fsm::{LinkConfig, LinkCore, LinkSignal, SeatLostReason, SeatOutcome};
 use super::groups::Chain;
+use crate::builtins::dev_menu::DEV_MENU_NAME;
 
 const MAX_ABORTED_ATTEMPTS: usize = 256;
 const MAX_ORPHAN_RECORDS: usize = 16;
@@ -503,7 +504,10 @@ impl TicketState {
             edition: body.edition,
             mod_manifest_sha256: body.mod_manifest_sha256,
             identity_ref: body.identity_ref,
-            dev_menu: body.dev_menu,
+            dev_menu: body.dev_menu
+                || verified
+                    .grant()
+                    .is_some_and(|grant| grant.capabilities.allows_channel(DEV_MENU_NAME)),
         });
         seat.stage = Stage::Claiming {
             attempt_id,

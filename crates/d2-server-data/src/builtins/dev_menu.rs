@@ -1032,6 +1032,22 @@ mod tests {
     }
 
     #[test]
+    fn a_managed_grant_holds_the_cooldown_and_audits_while_a_forged_request_is_denied() {
+        let mut rig = Rig::new(SessionPolicy::ServerManaged, &sample(), true);
+        rig.grant(HOST_SEAT, "phone", true);
+        rig.grant(JOINER, "forger", false);
+        for (frame, expected) in [(100, STATUS_OK), (100 + COOLDOWN_FRAMES - 1, STATUS_RATE_LIMITED), (100 + COOLDOWN_FRAMES, STATUS_OK)] {
+            assert_eq!(status(&rig.request_at(frame, HOST_SEAT, &spawn_req(0, 8))), expected, "frame {frame}");
+        }
+        assert_eq!(status(&rig.request_at(200, JOINER, &spawn_req(0, 8))), STATUS_REFUSED);
+        assert_eq!(rig.calls().len(), 2);
+        let audit = rig.audit();
+        assert_eq!(audit.len(), 4, "{audit:?}");
+        assert!(audit[..3].iter().all(|(_, line)| line.contains("account=\"phone\"")), "{audit:?}");
+        assert!(audit[3].1.contains("account=\"forger\"") && audit[3].1.contains("result=refused"), "{audit:?}");
+    }
+
+    #[test]
     fn server_managed_audits_a_deferred_request_as_queued() {
         let mut rig = Rig::build(SessionPolicy::ServerManaged, &sample(), true, "", true);
         rig.grant(HOST_SEAT, "devone", true);

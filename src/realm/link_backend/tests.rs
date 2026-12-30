@@ -3466,6 +3466,13 @@ fn alt_observed_addr_rejects_private_loopback_and_unroutable() {
 
 // ---- seats of the 1.14d client ----
 
+/// `classic_grant` with the `dev-menu` channel.
+fn dev_menu_grant() -> SeatGrant {
+    let grant = classic_grant();
+    let mod_channels = d2_tickets::seat_channel_bit("dev-menu").unwrap();
+    SeatGrant { capabilities: SeatCapabilities { mod_channels, ..grant.capabilities }, ..grant }
+}
+
 fn classic_grant() -> SeatGrant {
     SeatGrant {
         principal: Principal::Classic,
@@ -3538,6 +3545,31 @@ fn a_classic_seat_is_claimed_proved_and_taken_with_its_session_key() {
         if take.lease_id == 1 && take.attempt_id == handle.attempt_id && &take.device_key == classic_grant().session_key()
             && take.negotiated_manifest == MANIFEST)));
     assert!(!fx.has_frame(|f| matches!(f, ControlFrame::SeatTake { .. })));
+}
+
+#[test]
+fn a_classic_seat_has_the_developer_menu_only_by_its_signed_grant() {
+    for (grant, dev_menu) in [(classic_grant(), false), (dev_menu_grant(), true)] {
+        let mut r = Rig::classic();
+        let conn = r.link_up();
+        r.open(GAME, 1);
+        let (ticket, _) = r.offer_classic(conn, 1, grant, grant);
+        let handle = r.core.claim_ticket(&ticket, Rig::target(GAME)).unwrap();
+        r.fx();
+        r.recv(conn, ControlFrame::SeatClaimAck { lease_id: 1, lease_epoch: 1, attempt_id: handle.attempt_id, verdict: SeatClaimVerdict::Admitting });
+        let ClaimStatus::Admitting(admitted) = r.core.claim_status(&handle) else { panic!("not admitting") };
+        assert_eq!((admitted.grant, admitted.dev_menu), (Some(grant), dev_menu));
+    }
+}
+
+#[test]
+fn a_ticket_cannot_add_the_developer_menu_to_its_offer() {
+    let mut r = Rig::classic();
+    let conn = r.link_up();
+    r.open(GAME, 1);
+    let (ticket, _) = r.offer_classic(conn, 1, classic_grant(), dev_menu_grant());
+    assert!(r.core.claim_ticket(&ticket, Rig::target(GAME)).is_err());
+    assert!(!r.fx().has_frame(|f| matches!(f, ControlFrame::SeatClaim { .. })));
 }
 
 #[test]
