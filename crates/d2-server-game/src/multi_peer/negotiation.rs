@@ -46,13 +46,13 @@ fn filter_classic(
     builtins: &std::collections::BTreeMap<String, String>,
     limits: d2_tickets::SeatCapabilities,
 ) -> Result<ModManifest, String> {
-    use d2_gs::d2r::{BAG_ROWS, WIDE_STATES};
+    use d2_gs::d2r::{BAG_ROWS, MISSILE_OUTCOMES, WIDE_STATES};
 
     let mut missing = None;
     manifest.mods.retain(|entry| {
         let builtin = builtins.get(&entry.mod_id).map(String::as_str);
         let offered = match (entry.mod_id.as_str(), builtin) {
-            (BAG_ROWS, _) => return false,
+            (BAG_ROWS | MISSILE_OUTCOMES, _) => return false,
             (WIDE_STATES, _) => return limits.allows_channel(WIDE_STATES),
             (_, Some(builtin)) => limits.allows_channel(builtin),
             (_, None) => return entry.required,
@@ -197,6 +197,21 @@ mod classic_tests {
         assert_eq!(left(&[("pages-mod", Some(PLAYER_PAGES_NAME), false)], SEAT_CHANNELS_KNOWN & !pages), Err("pages-mod".into()));
         assert_eq!(left(&[(WIDE_STATES, None, false)], seat_channel_bit(WIDE_STATES).unwrap()).unwrap(), [WIDE_STATES]);
         assert!(left(&[(WIDE_STATES, None, false)], 0).unwrap().is_empty());
+    }
+
+    #[test]
+    fn only_a_d2r_seat_is_offered_missile_outcomes() {
+        use d2_gs::d2r::{EXTENDED_CAPABILITIES, MISSILE_OUTCOMES, MISSILE_OUTCOMES_CHANNEL, Profile};
+
+        let profile = Profile::new(1, EXTENDED_CAPABILITIES);
+        assert!(super::offered_manifest(profile).offers_missile_outcomes(), "a D2R seat");
+        for granted in [0, classic_client(), SEAT_CHANNELS_KNOWN, u32::MAX] {
+            let limits = SeatCapabilities { flags: SEAT_CAP_CLASSIC_114D, mod_channels: granted };
+            let offer = super::classic_manifest(profile, limits).unwrap();
+            assert!(offer.mods.iter().all(|entry| entry.mod_id != MISSILE_OUTCOMES && entry.channel_id != MISSILE_OUTCOMES_CHANNEL));
+            // A 1.14d client must answer every entry it is offered, so not even a required one may reach it.
+            assert!(left(&[(MISSILE_OUTCOMES, None, true)], granted).unwrap().is_empty(), "{granted:#x}");
+        }
     }
 
     #[test]
