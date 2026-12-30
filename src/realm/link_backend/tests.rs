@@ -18,7 +18,7 @@ use d2_link::{
 };
 use d2_realm::GsEndpoint;
 use d2_tickets::{
-    DeviceKey, KeyState, Principal, SEAT_CAP_CLASSIC_114D, SeatCapabilities, SeatGrant, SeatProofKind, SeatTicketBody, PublicKeyEntry, SigningKeyPair, TICKET_TTL_MS, TicketBody, TicketError,
+    KeyState, Principal, SEAT_CAP_CLASSIC_114D, SeatCapabilities, SeatGrant, SeatProofKind, SeatTicketBody, SessionKey, PublicKeyEntry, SigningKeyPair, TICKET_TTL_MS, TicketBody, TicketError,
     encode_character_name, encode_node_id, identity_ref_from_user_hash, nonce_hash,
 };
 use sha2::{Digest, Sha256};
@@ -3466,10 +3466,10 @@ fn alt_observed_addr_rejects_private_loopback_and_unroutable() {
 
 // ---- seats of the 1.14d client ----
 
-fn device_grant() -> SeatGrant {
+fn classic_grant() -> SeatGrant {
     SeatGrant {
-        principal: Principal::InvitedClassic,
-        proof: SeatProofKind::DeviceKey(DeviceKey::from_seed(&[3; 32]).public()),
+        principal: Principal::Classic,
+        proof: SeatProofKind::SessionKey(SessionKey::from_seed(&[3; 32]).public()),
         capabilities: SeatCapabilities { flags: SEAT_CAP_CLASSIC_114D, mod_channels: 0 },
         entitlements: 0,
     }
@@ -3493,7 +3493,7 @@ impl Rig {
     }
 
     fn end(&mut self, conn: u64, lease: u64, epoch: u64) -> Fx {
-        self.recv(conn, ControlFrame::SeatEnd(SeatEnd { lease_id: lease, lease_epoch: epoch, reason: SeatEndReason::DeviceRevoked }))
+        self.recv(conn, ControlFrame::SeatEnd(SeatEnd { lease_id: lease, lease_epoch: epoch, reason: SeatEndReason::AccountClosed }))
     }
 }
 
@@ -3511,31 +3511,31 @@ fn lost(fx: &Fx) -> usize {
     fx.signals().into_iter().filter(|s| matches!(s, LinkSignal::SeatLost { reason: SeatLostReason::Revoked, .. })).count()
 }
 
-const DEVICE: fn() -> SeatIdentity = || SeatIdentity::Device { key: *device_grant().device_key().unwrap() };
+const CLASSIC: fn() -> SeatIdentity = || SeatIdentity::Classic { session_key: *classic_grant().session_key() };
 
 #[test]
-fn a_classic_seat_is_claimed_proved_and_taken_with_its_device_key() {
+fn a_classic_seat_is_claimed_proved_and_taken_with_its_session_key() {
     let mut r = Rig::classic();
     let conn = r.link_up();
     r.open(GAME, 1);
-    let (ticket, fx) = r.offer_classic(conn, 1, device_grant(), device_grant());
+    let (ticket, fx) = r.offer_classic(conn, 1, classic_grant(), classic_grant());
     assert!(fx.has_frame(|f| matches!(f, ControlFrame::SeatOfferAck { ok: true, .. })));
     let handle = r.core.claim_ticket(&ticket, Rig::target(GAME)).unwrap();
     r.fx();
     r.recv(conn, ControlFrame::SeatClaimAck { lease_id: 1, lease_epoch: 1, attempt_id: handle.attempt_id, verdict: SeatClaimVerdict::Admitting });
     let ClaimStatus::Admitting(admitted) = r.core.claim_status(&handle) else { panic!("not admitting") };
-    assert_eq!((admitted.grant, admitted.dev_menu), (Some(device_grant()), false));
+    assert_eq!((admitted.grant, admitted.dev_menu), (Some(classic_grant()), false));
     // No other key, no realm proof of whoever it is, no other mods.
-    for identity in [SeatIdentity::Device { key: DeviceKey::from_seed(&[4; 32]).public() }, owner(USER_HASH, 7)] {
+    for identity in [SeatIdentity::Classic { session_key: SessionKey::from_seed(&[4; 32]).public() }, owner(USER_HASH, 7)] {
         assert_eq!(r.core.verify_stage_b(1, 1, MANIFEST, identity, 0), Err(StageBError::Identity));
     }
-    assert_eq!(r.core.verify_stage_b(1, 1, [0; 32], DEVICE(), 0), Err(StageBError::Manifest));
-    assert!(r.core.take_seat(1, 1, DEVICE(), MANIFEST).is_err(), "no take before the proof");
-    r.core.verify_stage_b(1, 1, MANIFEST, DEVICE(), 0).unwrap();
-    r.core.take_seat(1, 1, DEVICE(), MANIFEST).unwrap();
+    assert_eq!(r.core.verify_stage_b(1, 1, [0; 32], CLASSIC(), 0), Err(StageBError::Manifest));
+    assert!(r.core.take_seat(1, 1, CLASSIC(), MANIFEST).is_err(), "no take before the proof");
+    r.core.verify_stage_b(1, 1, MANIFEST, CLASSIC(), 0).unwrap();
+    r.core.take_seat(1, 1, CLASSIC(), MANIFEST).unwrap();
     let fx = r.fx();
     assert!(fx.has_frame(|f| matches!(f, ControlFrame::SeatTakeDevice(take)
-        if take.lease_id == 1 && take.attempt_id == handle.attempt_id && Some(&take.device_key) == device_grant().device_key()
+        if take.lease_id == 1 && take.attempt_id == handle.attempt_id && &take.device_key == classic_grant().session_key()
             && take.negotiated_manifest == MANIFEST)));
     assert!(!fx.has_frame(|f| matches!(f, ControlFrame::SeatTake { .. })));
 }
@@ -3545,15 +3545,15 @@ fn a_ticket_whose_grant_is_not_the_offers_is_refused() {
     let mut r = Rig::classic();
     let conn = r.link_up();
     r.open(GAME, 1);
-    let more = SeatGrant { capabilities: SeatCapabilities { mod_channels: 2, ..device_grant().capabilities }, ..device_grant() };
-    let (ticket, _) = r.offer_classic(conn, 1, device_grant(), more);
+    let more = SeatGrant { capabilities: SeatCapabilities { mod_channels: 2, ..classic_grant().capabilities }, ..classic_grant() };
+    let (ticket, _) = r.offer_classic(conn, 1, classic_grant(), more);
     assert!(r.core.claim_ticket(&ticket, Rig::target(GAME)).is_err());
     // Neither does a ticket of today open a classic offer, nor a classic ticket an offer of today.
     let (v1, _, _) = r.offer_parts(GAME, 1, false, false);
     assert!(r.core.claim_ticket(&signer(1).sign(&v1).unwrap().to_vec(), Rig::target(GAME)).is_err());
     r.offer(conn, GAME, 2, 1, false);
     let (v2, _, _) = r.offer_parts(GAME, 2, false, false);
-    let v2 = signer(1).sign_seat(&SeatTicketBody { ticket: v2, grant: device_grant() }).unwrap().to_vec();
+    let v2 = signer(1).sign_seat(&SeatTicketBody { ticket: v2, grant: classic_grant() }).unwrap().to_vec();
     assert!(r.core.claim_ticket(&v2, Rig::target(GAME)).is_err());
     assert!(!r.fx().has_frame(|f| matches!(f, ControlFrame::SeatClaim { .. })));
 }
@@ -3566,7 +3566,7 @@ fn without_the_switch_a_node_neither_announces_nor_takes_classic_seats() {
         let fx = r.welcome(conn, &hello);
         r.ack(conn, &fx);
         r.open(GAME, 1);
-        let (ticket, fx) = r.offer_classic(conn, 1, device_grant(), device_grant());
+        let (ticket, fx) = r.offer_classic(conn, 1, classic_grant(), classic_grant());
         assert_eq!(fx.has_frame(|f| matches!(f, ControlFrame::SeatOfferAck { ok: true, .. })), on);
         assert_eq!(r.core.claim_ticket(&ticket, Rig::target(GAME)).is_ok(), on);
         assert_eq!(aborts(&r.end(conn, 1, 1)).is_empty(), !on);
@@ -3588,7 +3588,7 @@ fn the_end_of_a_seat_that_is_not_in_the_game_aborts_it_once_at_every_stage() {
         let conn = r.link_up();
         r.open(GAME, 1);
         r.join(conn, GAME, 7, false);
-        let (ticket, _) = r.offer_classic(conn, 1, device_grant(), device_grant());
+        let (ticket, _) = r.offer_classic(conn, 1, classic_grant(), classic_grant());
         let mut attempt = [0; 16];
         if until != Until::Offered {
             let handle = r.core.claim_ticket(&ticket, Rig::target(GAME)).unwrap();
@@ -3596,10 +3596,10 @@ fn the_end_of_a_seat_that_is_not_in_the_game_aborts_it_once_at_every_stage() {
         }
         if matches!(until, Until::Admitting | Until::Taking | Until::Taken) {
             r.recv(conn, ControlFrame::SeatClaimAck { lease_id: 1, lease_epoch: 1, attempt_id: attempt, verdict: SeatClaimVerdict::Admitting });
-            r.core.verify_stage_b(1, 1, MANIFEST, DEVICE(), 0).unwrap();
+            r.core.verify_stage_b(1, 1, MANIFEST, CLASSIC(), 0).unwrap();
         }
         if matches!(until, Until::Taking | Until::Taken) {
-            r.core.take_seat(1, 1, DEVICE(), MANIFEST).unwrap();
+            r.core.take_seat(1, 1, CLASSIC(), MANIFEST).unwrap();
         }
         if until == Until::Taken {
             r.take_ack(conn, 1, attempt, SeatTakeVerdict::Active);

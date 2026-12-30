@@ -2,8 +2,8 @@
 //! The hub ends the seat of one 1.14d player: that player leaves with one final save, the other keeps playing.
 use d2_link::control::{ClassicSeatOffer, SeatEnd, SeatEndReason};
 use d2_tickets::{
-    DeviceKey, Principal, SEAT_CAP_CLASSIC_114D, SEAT_CAP_EDITION3_WITHOUT_DLC, SeatCapabilities, SeatGrant, SeatProofKind,
-    SeatTicketBody,
+    Principal, SEAT_CAP_CLASSIC_114D, SEAT_CAP_EDITION3_WITHOUT_DLC, SeatCapabilities, SeatGrant, SeatProofKind,
+    SeatTicketBody, SessionKey,
 };
 
 use super::{
@@ -14,10 +14,10 @@ use crate::{character::native_starter, data_source::DataRoot};
 
 const CLASSIC_NODE: u16 = EDITION_MASK_NATIVE | d2_link::EDITION_MASK_CLASSIC_SEATS;
 
-fn device_grant(seed: u8) -> SeatGrant {
+fn classic_grant(seed: u8) -> SeatGrant {
     SeatGrant {
-        principal: Principal::InvitedClassic,
-        proof: SeatProofKind::DeviceKey(DeviceKey::from_seed(&[seed; 32]).public()),
+        principal: Principal::Classic,
+        proof: SeatProofKind::SessionKey(SessionKey::from_seed(&[seed; 32]).public()),
         capabilities: SeatCapabilities { flags: SEAT_CAP_CLASSIC_114D | SEAT_CAP_EDITION3_WITHOUT_DLC, mod_channels: 0 },
         entitlements: 0,
     }
@@ -91,7 +91,7 @@ fn no_login() -> QuicAdmission {
 }
 
 fn attach_classic(f: &mut Fixture, lease: u64, character: &str, image: Vec<u8>, stash: Vec<u8>) {
-    let grant = device_grant(lease as u8);
+    let grant = classic_grant(lease as u8);
     let ticket = offer_classic(f, lease, character, grant, image, stash);
     assert!(matches!(f.conn.next(), ControlFrame::SeatOfferAck { ok: true, .. }));
     let claimed = claim(f, ticket);
@@ -100,8 +100,8 @@ fn attach_classic(f: &mut Fixture, lease: u64, character: &str, image: Vec<u8>, 
     let gate = LinkTicketGate::new(f.node.clone(), Arc::clone(&f.games));
     let (taken, request) = (claimed.clone(), join(character, 1));
     let taking = std::thread::spawn(move || gate.take_seat(&taken, &request, None, MANIFEST));
-    let ControlFrame::SeatTakeDevice(take) = f.conn.next() else { panic!("no device take") };
-    assert_eq!((take.lease_id, Some(&take.device_key)), (lease, grant.device_key()));
+    let ControlFrame::SeatTakeDevice(take) = f.conn.next() else { panic!("no classic take") };
+    assert_eq!((take.lease_id, &take.device_key), (lease, grant.session_key()));
     f.conn.send(&ControlFrame::SeatTakeAck {
         lease_id: lease,
         lease_epoch: 1,
@@ -129,7 +129,7 @@ fn with_a_classic_player(run: impl FnOnce(&mut Rig<'_>, &mut LinkHost)) {
 }
 
 fn seat_end(lease_id: u64) -> ControlFrame {
-    ControlFrame::SeatEnd(SeatEnd { lease_id, lease_epoch: 1, reason: SeatEndReason::DeviceRevoked })
+    ControlFrame::SeatEnd(SeatEnd { lease_id, lease_epoch: 1, reason: SeatEndReason::AccountClosed })
 }
 
 /// The hub ends `lease` and the host hands it to the game.
@@ -328,7 +328,7 @@ fn an_end_that_finds_no_session_yet_waits_for_it() {
 fn the_other_player_is_never_ended_by_a_wrong_lease() {
     with_a_classic_player(|rig, host| {
         end_for_nothing(rig, host, 99);
-        rig.f.conn.send(&ControlFrame::SeatEnd(SeatEnd { lease_id: HERO, lease_epoch: 2, reason: SeatEndReason::InviteRevoked }));
+        rig.f.conn.send(&ControlFrame::SeatEnd(SeatEnd { lease_id: HERO, lease_epoch: 2, reason: SeatEndReason::AccountClosed }));
         end_for_nothing(rig, host, 99);
         rig.progress(0, 0x22);
         rig.periodic();
@@ -341,6 +341,8 @@ fn an_end_repeated_after_a_reconnect_still_takes_the_player_out() {
     with_a_classic_player(|rig, host| {
         let [hero, mate] = rig.peers;
         let carried = rig.world().carried_units(mate).len();
+        // Else the node sends the first save again, when the drop overtakes its receipt.
+        assert!(rig.f.node.wait_saves_drained(WAIT));
         // The link drops with the first request on its way.
         rig.f.conn.send(&seat_end(HERO));
         rig.f.reconnect(2);
@@ -365,7 +367,7 @@ fn a_hero_the_1_14d_client_lacks_is_refused_before_the_take() {
     let mut f = linked_for(CLASSIC_NODE);
     for (lease, name, class, playable) in [(1, "Warlock", 7, false), (2, "Assassin", 6, true)] {
         let image = native_starter::create_for_edition(&mut source, name, class, 3, false, false, 1, 1).unwrap();
-        let ticket = offer_classic(&mut f, lease, name, device_grant(lease as u8), image, d2_save::stash::Stash::empty_bytes());
+        let ticket = offer_classic(&mut f, lease, name, classic_grant(lease as u8), image, d2_save::stash::Stash::empty_bytes());
         assert!(matches!(f.conn.next(), ControlFrame::SeatOfferAck { ok: true, .. }));
         let claimed = claim(&mut f, ticket);
         let verdict = f.gate.stage_b_verify(&claimed, &no_login());
@@ -381,7 +383,7 @@ fn a_hero_the_1_14d_client_lacks_is_refused_before_the_take() {
 #[test]
 fn a_node_without_the_switch_takes_no_classic_frame() {
     let mut f = linked();
-    let ticket = announce_classic(&mut f, 1, "Hero", device_grant(1));
+    let ticket = announce_classic(&mut f, 1, "Hero", classic_grant(1));
     let closed = f.conn.closed();
     assert!(closed.contains("unexpected frame"), "{closed}");
     assert!(f.gate.stage_a_claim(&ticket).is_err());

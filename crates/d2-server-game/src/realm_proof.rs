@@ -42,7 +42,7 @@ use d2_gs::d2r::{
 };
 #[cfg(feature = "quic")]
 use d2_gs::{
-    d2r::{negotiate_server_with_proof_and_exact_mods, negotiate_server_with_seat_proof_and_mods},
+    d2r::negotiate_server_with_seat_proof_and_mods,
     seat_proof::SeatChallenge,
 };
 use d2_realm_tls::{
@@ -250,8 +250,8 @@ impl RealmProofVerifier for RigVerifier {
 /// Policy: at most one active D2GS session per `user_hash`; newcomers arriving while an active
 /// session exists are rejected with [`ProofStatus::DuplicateIdentity`].
 ///
-/// With the `quic` feature the ticket's `identity_ref` counts too: a seat with a device key has no `user_hash`, and it
-/// must not play beside its owner.
+/// With the `quic` feature the ticket's `identity_ref` counts too: a 1.14d seat has no `user_hash`, and it must not
+/// play beside a D2R client of the same account.
 #[derive(Default)]
 pub struct SessionRegistry {
     active: Mutex<ActiveIdentities>,
@@ -291,7 +291,7 @@ impl SessionRegistry {
         }
     }
 
-    /// [`Self::try_acquire`] for a seat that proved a device key, which has no `user_hash`.
+    /// [`Self::try_acquire`] for a seat that proved a session key, which has no `user_hash`.
     #[cfg(feature = "quic")]
     pub fn try_acquire_identity(self: &Arc<Self>, identity_ref: [u8; 16]) -> Option<ActiveSessionGuard> {
         let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
@@ -323,7 +323,7 @@ impl SessionRegistry {
 /// RAII lease releasing a `user_hash` from [`SessionRegistry`] when its D2GS connection drops.
 pub struct ActiveSessionGuard {
     registry: Arc<SessionRegistry>,
-    /// `None` for a seat that proved a device key.
+    /// `None` for a seat that proved a session key.
     user_hash: Option<[u8; 32]>,
     #[cfg(feature = "quic")]
     identity_ref: [u8; 16],
@@ -842,16 +842,13 @@ impl RealmProofGate {
     }
 
     /// Authenticates one QUIC stream natively (no TLS bridge) on its connection's own exporter; a rejection is flushed before it returns.
-    /// With `exact` the client must answer with every offered mod and no other, as a 1.14d seat does.
     #[cfg(feature = "quic")]
-    #[expect(clippy::too_many_arguments, reason = "the inputs of one negotiation")]
     pub(crate) fn authenticate_quic(
         &self,
         stream: &mut PeerStream,
         conn: &d2_transport::quic::QuicConn,
         profile: Profile,
         manifest: &ModManifest,
-        exact: bool,
         stop: &StopHandle,
         deadline: Instant,
     ) -> io::Result<QuicAdmission> {
@@ -878,12 +875,8 @@ impl RealmProofGate {
                 let authorized = authorize(&pres.proof, &pres.token, &pres.machine_hash);
                 self.verdict(authorized, &mut admitted)
             };
-            if exact {
-                negotiate_server_with_proof_and_exact_mods(&mut io_stream, profile, &challenge, verify, manifest)
-            } else {
-                negotiate_server_with_proof_and_mods(&mut io_stream, profile, &challenge, verify, manifest)
-            }
-            .map(|(_, handshake)| negotiated = Some(handshake))
+            negotiate_server_with_proof_and_mods(&mut io_stream, profile, &challenge, verify, manifest)
+                .map(|(_, handshake)| negotiated = Some(handshake))
         });
         if let Err(err) = negotiation {
             drain_rejection(stream, &err, deadline);
@@ -906,23 +899,23 @@ impl RealmProofGate {
         })
     }
 
-    /// Authenticates the 1.14d seat of a verified `ticket` that names `device_key`: one signature over a fresh nonce,
+    /// Authenticates the 1.14d seat of a verified `ticket` that names `session_key`: one signature over a fresh nonce,
     /// this connection's exporter and the whole ticket. The bans and the one-session rule apply by `identity_ref`.
     #[cfg(feature = "quic")]
     #[expect(clippy::too_many_arguments, reason = "the inputs of one negotiation")]
-    pub(crate) fn authenticate_device_seat(
+    pub(crate) fn authenticate_classic_seat(
         &self,
         stream: &mut PeerStream,
         conn: &d2_transport::quic::QuicConn,
         profile: Profile,
         manifest: &ModManifest,
-        (ticket, device_key, identity_ref): (&[u8], &[u8; 32], [u8; 16]),
+        (ticket, session_key, identity_ref): (&[u8], &[u8; 32], [u8; 16]),
         stop: &StopHandle,
         deadline: Instant,
     ) -> io::Result<QuicAdmission> {
         let mut binding = d2_tickets::ProofBinding { exporter: conn.channel_binding()?, nonce: [0; 32] };
-        for half in binding.nonce.chunks_exact_mut(16) {
-            half.copy_from_slice(&d2_tickets::generate_nonce().map_err(io::Error::other)?);
+        for half in binding.nonce.as_chunks_mut::<16>().0 {
+            *half = d2_tickets::generate_nonce().map_err(io::Error::other)?;
         }
         let previous_read = stream.read_timeout()?;
         let challenge = SeatChallenge { ttl_secs: self.ttl_secs, nonce: binding.nonce };
@@ -933,7 +926,7 @@ impl RealmProofGate {
             profile,
             &challenge,
             |proof| {
-                if d2_tickets::verify_seat_proof(device_key, &proof.signature, &binding, ticket).is_err() {
+                if d2_tickets::verify_seat_proof(session_key, &proof.signature, &binding, ticket).is_err() {
                     return ProofResult::rejected(ProofStatus::InvalidProof, "the seat proof does not fit the ticket");
                 }
                 if self.bans.is_identity_banned(&identity_ref) {
@@ -971,7 +964,7 @@ impl RealmProofGate {
 /// A QUIC peer that passed the proof its ticket asks for: its login, the session lease, and the negotiated mods.
 #[cfg(feature = "quic")]
 pub struct QuicAdmission {
-    /// `None` when the peer proved the device key of its ticket.
+    /// `None` when the peer proved the session key of its ticket.
     pub login: Option<VerifiedLogin>,
     /// Held on the connection for the whole session, never dropped at the end of admission.
     pub session_guard: ActiveSessionGuard,

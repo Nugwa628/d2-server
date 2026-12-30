@@ -661,27 +661,26 @@ struct TicketSpec {
     game: Game,
     identity: u8,
     other_manifest: bool,
-    /// 0 for a ticket of today; else the proof a 1.14d seat's ticket asks for.
+    /// 0 for a D2R client's ticket; else the seed of the session key that a 1.14d seat's ticket names.
     classic: u8,
 }
 
-/// `TicketSpec::classic` for the realm proof; any other value is the seed of the device key.
-const OWNER_PROOF: u8 = 0xFF;
+/// Set in `TicketSpec::identity` for an account without a D2R owner.
+const UNBOUND: u8 = 0x80;
 
-fn device_key(seed: u8) -> d2_tickets::DeviceKey {
-    d2_tickets::DeviceKey::from_seed(&[seed; 32])
+fn session_key(seed: u8) -> d2_tickets::SessionKey {
+    d2_tickets::SessionKey::from_seed(&[seed; 32])
 }
 
 fn classic_grant(classic: u8) -> Option<d2_tickets::SeatGrant> {
     use d2_tickets::{Principal, SEAT_CAP_CLASSIC_114D, SeatCapabilities, SeatGrant, SeatProofKind};
 
-    let (principal, proof) = match classic {
-        0 => return None,
-        OWNER_PROOF => (Principal::Owner, SeatProofKind::RealmProof),
-        seed => (Principal::InvitedClassic, SeatProofKind::DeviceKey(device_key(seed).public())),
-    };
-    let capabilities = SeatCapabilities { flags: SEAT_CAP_CLASSIC_114D, mod_channels: 0 };
-    Some(SeatGrant { principal, proof, capabilities, entitlements: 0 })
+    (classic != 0).then(|| SeatGrant {
+        principal: Principal::Classic,
+        proof: SeatProofKind::SessionKey(session_key(classic).public()),
+        capabilities: SeatCapabilities { flags: SEAT_CAP_CLASSIC_114D, mod_channels: 0 },
+        entitlements: 0,
+    })
 }
 
 impl TicketSpec {
@@ -703,7 +702,7 @@ impl TicketSpec {
     }
 }
 
-/// The user hash the gate's log shows for a seat with a device key.
+/// The user hash the gate's log shows for a 1.14d seat.
 const NO_LOGIN: [u8; 32] = [0; 32];
 
 fn vanilla_digest() -> [u8; 32] {
@@ -781,7 +780,11 @@ impl TicketAdmissionGate for MockGate {
             hardcore: hardcore != 0,
             ladder: ladder != 0,
             mod_manifest_sha256: if other_manifest != 0 { [0xEE; 32] } else { vanilla_digest() },
-            identity_ref: d2_tickets::identity_ref_from_user_hash(&user_hash(identity)),
+            identity_ref: if identity & UNBOUND != 0 {
+                d2_tickets::identity_ref_from_classic(&format!("account{identity}"))
+            } else {
+                d2_tickets::identity_ref_from_user_hash(&user_hash(identity))
+            },
             dev_menu: false,
             grant: classic_grant(classic),
         })
@@ -793,7 +796,7 @@ impl TicketAdmissionGate for MockGate {
         admission: &crate::realm_proof::QuicAdmission,
     ) -> Result<(), TicketReject> {
         let Some(login) = admission.login.as_ref() else {
-            assert!(claim.grant.as_ref().is_some_and(|grant| grant.device_key().is_some()), "the realm proof has a login");
+            assert!(claim.grant.is_some(), "the realm proof has a login");
             self.push(Event::StageB { digest: admission.manifest_digest, user_hash: NO_LOGIN });
             return Ok(());
         };

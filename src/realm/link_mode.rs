@@ -989,13 +989,13 @@ fn names_character(client_name: &[u8], character: &str) -> bool {
     !character.is_empty() && client_name[..end].eq_ignore_ascii_case(character.as_bytes())
 }
 
-/// What the connection proved, for the hub: the realm proof's login, or the device key that the ticket names.
+/// What the connection proved, for the hub: the realm proof's login, or the session key that the ticket names.
 fn seat_identity(claim: &ClaimedSeat, login: Option<&VerifiedLogin>) -> Result<SeatIdentity, TicketReject> {
-    match (login, claim.grant.as_ref().and_then(d2_tickets::SeatGrant::device_key)) {
+    match (login, claim.grant.as_ref()) {
         (Some(login), None) => {
             Ok(SeatIdentity::Owner { user_hash: login.user_hash, entitlements: login.entitlements })
         }
-        (None, Some(key)) => Ok(SeatIdentity::Device { key: *key }),
+        (None, Some(grant)) => Ok(SeatIdentity::Classic { session_key: *grant.session_key() }),
         _ => Err(TicketReject::IdentityMismatch),
     }
 }
@@ -1614,8 +1614,7 @@ impl RealmApplication<'_> {
             return Ok(RealmClaim::Rejected);
         };
         let seat = taken.lease();
-        let device_seat = seat.grant.as_ref().is_some_and(|grant| grant.device_key().is_some());
-        if login.is_none() != device_seat {
+        if login.is_some() == seat.grant.is_some() {
             return Ok(RealmClaim::Rejected);
         }
         let lease_epoch = seat.lease_epoch;

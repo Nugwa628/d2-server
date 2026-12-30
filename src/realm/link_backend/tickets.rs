@@ -38,8 +38,8 @@ pub(crate) mod abort_reason {
 pub(crate) enum SeatIdentity {
     /// The realm proof.
     Owner { user_hash: [u8; 32], entitlements: u32 },
-    /// A signature with the device key that the ticket names.
-    Device { key: [u8; 32] },
+    /// A signature with the session key that a 1.14d seat's ticket names.
+    Classic { session_key: [u8; 32] },
 }
 
 /// The game a ticket is presented to: stage A checks the ticket against these flags before any proof.
@@ -720,13 +720,14 @@ impl<C: FenceClock> LinkCore<C> {
         if manifest_digest != facts.mod_manifest_sha256 {
             return Err(StageBError::Manifest);
         }
-        let device_key = facts.grant.as_ref().and_then(SeatGrant::device_key);
         let (proven, entitlements) = match identity {
             SeatIdentity::Owner { user_hash, entitlements } => {
-                (device_key.is_none() && identity_ref_from_user_hash(&user_hash) == facts.identity_ref, entitlements)
+                (facts.grant.is_none() && identity_ref_from_user_hash(&user_hash) == facts.identity_ref, entitlements)
             }
-            // The key signed this connection; the ticket ties it to the identity and its entitlements.
-            SeatIdentity::Device { key } => (device_key == Some(&key), facts.grant.map_or(0, |grant| grant.entitlements)),
+            // The key signed this connection; the ticket ties it to the identity. It brings no entitlements.
+            SeatIdentity::Classic { session_key } => {
+                (facts.grant.is_some_and(|grant| *grant.session_key() == session_key), 0)
+            }
         };
         if !proven {
             return Err(StageBError::Identity);
@@ -738,7 +739,7 @@ impl<C: FenceClock> LinkCore<C> {
         Ok(())
     }
 
-    /// Marks the seat `taking` and sends `SeatTake`, or `SeatTakeDevice` for a device key; the hub must answer within
+    /// Marks the seat `taking` and sends `SeatTake`, or `SeatTakeDevice` for a 1.14d seat; the hub must answer within
     /// the 6 s take-ack deadline.
     pub(crate) fn take_seat(
         &mut self,
@@ -791,12 +792,12 @@ impl<C: FenceClock> LinkCore<C> {
                 entitlements,
                 negotiated_manifest,
             },
-            SeatIdentity::Device { key } => ControlFrame::SeatTakeDevice(SeatTakeDevice {
+            SeatIdentity::Classic { session_key } => ControlFrame::SeatTakeDevice(SeatTakeDevice {
                 lease_id,
                 lease_epoch,
                 attempt_id,
                 identity_ref,
-                device_key: key,
+                device_key: session_key,
                 negotiated_manifest,
             }),
         });

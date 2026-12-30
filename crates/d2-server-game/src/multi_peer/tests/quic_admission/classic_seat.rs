@@ -6,19 +6,21 @@ use d2_gs::{
     movement::MoveCommand,
     stash::{Action, Request},
 };
-use d2_tickets::{DeviceKey, ProofBinding};
+use d2_tickets::{ProofBinding, SessionKey};
 
 use super::*;
 use crate::session::pong;
 
 const PHONE: u8 = 3;
 
+type Spoil = fn(&mut ProofBinding, &mut Vec<u8>);
+
 /// A client that signs with `key`; `alter` can spoil what it signs.
 fn dial(
     realm: &Realm,
     client: &QuicEndpoint,
     ticket: &TicketSpec,
-    key: &DeviceKey,
+    key: &SessionKey,
     alter: impl FnOnce(&mut ProofBinding, &mut Vec<u8>),
 ) -> (QuicConn, PeerStream, Result<SeatProofOutcome, ProofAndModsError>) {
     dial_as(realm, client, profile(), ticket, key, alter)
@@ -29,7 +31,7 @@ fn dial_as(
     client: &QuicEndpoint,
     profile: Profile,
     ticket: &TicketSpec,
-    key: &DeviceKey,
+    key: &SessionKey,
     alter: impl FnOnce(&mut ProofBinding, &mut Vec<u8>),
 ) -> (QuicConn, PeerStream, Result<SeatProofOutcome, ProofAndModsError>) {
     let (conn, mut stream) = realm.connect(client);
@@ -57,10 +59,10 @@ fn status<T>(outcome: Result<T, ProofAndModsError>) -> ProofStatus {
 }
 
 #[test]
-fn a_device_key_opens_the_seat_of_its_ticket_without_a_realm_proof() {
+fn a_session_key_opens_the_seat_of_its_ticket_without_a_realm_proof() {
     let (realm, gate) = Realm::ticket_realm(HD, GAME);
     let client = client();
-    let (_conn, mut stream, outcome) = dial(&realm, &client, &phone(1, 7), &device_key(PHONE), |_, _| {});
+    let (_conn, mut stream, outcome) = dial(&realm, &client, &phone(1, 7), &session_key(PHONE), |_, _| {});
     outcome.unwrap();
     read_greeting(&mut stream);
     send_join_as(&mut stream, CHARACTER, GAME_ID);
@@ -74,17 +76,17 @@ fn a_device_key_opens_the_seat_of_its_ticket_without_a_realm_proof() {
     let lease = logon.connection.take_lease().unwrap();
     assert_eq!((lease.lease().grant, lease.lease().dev_menu), (classic_grant(PHONE), false));
 
-    // The owner's PC cannot join beside their own phone, which stays in the game.
+    // The account's D2R client cannot join beside its 1.14d seat, which stays in the game.
     let (_second, _stream, outcome) = realm.dial_ticket(&client, &TicketSpec::valid(2, 7), 7);
     assert_eq!(status(outcome), ProofStatus::DuplicateIdentity);
     gate.expect(&[Event::StageA, MockGate::abort(2, SEAT_ABORT_PROOF)]);
     drop((lease, logon));
     gate.expect(&[MockGate::abort(1, SEAT_ABORT_UNATTACHED)]);
 
-    // Once the phone's seat ended the PC gets in, and then the phone does not.
+    // Once that seat ended the D2R client gets in, and then the 1.14d one does not.
     let (_third, _pc, outcome) = realm.dial_ticket(&client, &TicketSpec::valid(3, 7), 7);
     outcome.unwrap();
-    let (_fourth, _stream, outcome) = dial(&realm, &client, &phone(4, 7), &device_key(PHONE), |_, _| {});
+    let (_fourth, _stream, outcome) = dial(&realm, &client, &phone(4, 7), &session_key(PHONE), |_, _| {});
     assert_eq!(status(outcome), ProofStatus::DuplicateIdentity);
 }
 
@@ -92,14 +94,14 @@ fn a_device_key_opens_the_seat_of_its_ticket_without_a_realm_proof() {
 fn a_signature_that_is_not_for_this_ticket_and_connection_is_refused() {
     let (realm, gate) = Realm::ticket_realm(HD, GAME);
     let client = client();
-    let spoiled: [(&str, u8, fn(&mut ProofBinding, &mut Vec<u8>)); 4] = [
-        ("another device", 4, |_, _| {}),
+    let spoiled: [(&str, u8, Spoil); 4] = [
+        ("another session", 4, |_, _| {}),
         ("another connection", PHONE, |binding, _| binding.exporter[0] ^= 1),
         ("an old challenge", PHONE, |binding, _| binding.nonce[31] ^= 1),
         ("another ticket", PHONE, |_, ticket| ticket[0] ^= 1),
     ];
     for (name, key, alter) in spoiled {
-        let (conn, mut stream, outcome) = dial(&realm, &client, &phone(1, 7), &device_key(key), alter);
+        let (conn, mut stream, outcome) = dial(&realm, &client, &phone(1, 7), &session_key(key), alter);
         assert_eq!(status(outcome), ProofStatus::InvalidProof, "{name}");
         expect_rejected(&conn, &mut stream, ADMISSION_REJECTED_CODE);
         gate.expect(&[Event::StageA, MockGate::abort(1, SEAT_ABORT_PROOF)]);
@@ -111,34 +113,60 @@ fn a_signature_that_is_not_for_this_ticket_and_connection_is_refused() {
 fn neither_proof_stands_in_for_the_other() {
     let (realm, gate) = Realm::ticket_realm(HD, GAME);
     let client = client();
-    // An owner's realm proof where the ticket names a device.
+    // A realm proof where the ticket names a session key.
     let (conn, stream, outcome) = realm.dial_ticket(&client, &phone(1, 7), 7);
     assert!(outcome.is_err());
     drop((conn, stream));
     gate.expect(&[Event::StageA, MockGate::abort(1, SEAT_ABORT_PROOF)]);
     assert_eq!(realm.verifier.calls.load(Ordering::SeqCst), 0);
-    // A device where the ticket names the realm proof.
-    let owner = TicketSpec { classic: OWNER_PROOF, ..TicketSpec::valid(2, 7) };
-    let (conn, stream, outcome) = dial(&realm, &client, &owner, &device_key(PHONE), |_, _| {});
+    // A session key where a D2R client's ticket asks for the realm proof.
+    let native = TicketSpec::valid(2, 7);
+    let (conn, stream, outcome) = dial(&realm, &client, &native, &session_key(PHONE), |_, _| {});
     assert!(outcome.is_err());
     drop((conn, stream));
     gate.expect(&[Event::StageA, MockGate::abort(2, SEAT_ABORT_PROOF)]);
     // The proof it names opens it.
-    let (_conn, _stream, outcome) = realm.dial_ticket(&client, &TicketSpec { lease: 3, ..owner }, 7);
+    let (_conn, _stream, outcome) = realm.dial_ticket(&client, &TicketSpec { lease: 3, ..native }, 7);
     outcome.unwrap();
     gate.expect(&[Event::StageA, MockGate::stage_b(7)]);
 }
 
 #[test]
-fn a_ban_of_the_owner_covers_their_phone() {
+fn a_ban_covers_both_seats_of_a_bound_account_and_no_other_account() {
     let (realm, gate) = Realm::ticket_realm(HD, GAME);
     let client = client();
+    let aborted = |lease| [Event::StageA, MockGate::abort(lease, SEAT_ABORT_PROOF)];
     realm.bans.ban(user_hash(7));
-    let (_conn, _stream, outcome) = dial(&realm, &client, &phone(1, 7), &device_key(PHONE), |_, _| {});
-    assert_eq!(status(outcome), ProofStatus::InvalidProof);
-    gate.expect(&[Event::StageA, MockGate::abort(1, SEAT_ABORT_PROOF)]);
-    let (_conn, _stream, outcome) = dial(&realm, &client, &phone(2, 8), &device_key(PHONE), |_, _| {});
+    let (_conn, _stream, outcome) = dial(&realm, &client, &phone(1, 7), &session_key(PHONE), |_, _| {});
+    assert_eq!(status(outcome), ProofStatus::InvalidProof, "1.14d");
+    gate.expect(&aborted(1));
+    let (_conn, _stream, outcome) = realm.dial_ticket(&client, &TicketSpec::valid(2, 7), 7);
+    assert_eq!(status(outcome), ProofStatus::InvalidProof, "D2R");
+    gate.expect(&aborted(2));
+    // Another bound account, and one that no D2R client ever signed in to.
+    for (lease, identity) in [(3, 8), (4, UNBOUND | 7)] {
+        let (conn, stream, outcome) = dial(&realm, &client, &phone(lease, identity), &session_key(PHONE), |_, _| {});
+        outcome.unwrap();
+        gate.expect(&[Event::StageA, MockGate::stage_b(0)]);
+        drop((conn, stream));
+        gate.expect(&[MockGate::abort(lease, SEAT_ABORT_DISCONNECT)]);
+    }
+    // Only the ban kept the first one out.
+    assert!(realm.bans.unban(&user_hash(7)));
+    let (_conn, _stream, outcome) = dial(&realm, &client, &phone(5, 7), &session_key(PHONE), |_, _| {});
     outcome.unwrap();
+}
+
+#[test]
+fn an_unbound_account_plays_one_session_at_a_time() {
+    let (realm, _gate) = Realm::ticket_realm(HD, GAME);
+    let client = client();
+    let (_first, _stream, outcome) = dial(&realm, &client, &phone(1, UNBOUND | 7), &session_key(PHONE), |_, _| {});
+    outcome.unwrap();
+    let (_second, _stream, outcome) = dial(&realm, &client, &phone(2, UNBOUND | 7), &session_key(4), |_, _| {});
+    assert_eq!(status(outcome), ProofStatus::InvalidProof, "the ticket names another key");
+    let (_third, _stream, outcome) = dial(&realm, &client, &phone(3, UNBOUND | 7), &session_key(PHONE), |_, _| {});
+    assert_eq!(status(outcome), ProofStatus::DuplicateIdentity);
 }
 
 // ---- a node with the shared stash ----
@@ -162,10 +190,8 @@ fn stash_realm() -> (Realm, Arc<MockGate>) {
 fn only_a_d2r_seat_is_told_of_the_shared_stash() {
     let (realm, _gate) = stash_realm();
     let client = client();
-    let owner = TicketSpec { classic: OWNER_PROOF, ..TicketSpec::valid(2, 8) };
     for (name, ticket, expected) in [
-        ("device key", phone(1, 7), phone_profile()),
-        ("owner with a 1.14d client", owner, phone_profile()),
+        ("1.14d", phone(1, 7), phone_profile()),
         ("D2R", TicketSpec::valid(3, 9), stash_node()),
     ] {
         let (_conn, mut stream) = realm.connect(&client);
@@ -176,9 +202,7 @@ fn only_a_d2r_seat_is_told_of_the_shared_stash() {
         assert_eq!(hello, expected.hello().unwrap(), "{name}");
     }
 
-    let (_phone, _stream, outcome) = dial_as(&realm, &client, phone_profile(), &phone(4, 7), &device_key(PHONE), |_, _| {});
-    outcome.unwrap();
-    let (_owner, _stream, outcome) = realm.dial_ticket_as(&client, phone_profile(), &TicketSpec { lease: 5, ..owner }, 8);
+    let (_phone, _stream, outcome) = dial_as(&realm, &client, phone_profile(), &phone(4, 7), &session_key(PHONE), |_, _| {});
     outcome.unwrap();
     let (_pc, _stream, outcome) = realm.dial_ticket_as(&client, stash_node(), &TicketSpec::valid(6, 9), 9);
     outcome.unwrap();
@@ -254,7 +278,7 @@ fn play(d2r: bool, asks: bool) -> (Vec<u8>, Vec<&'static str>) {
         (conn, stream)
     } else {
         let (conn, stream, outcome) =
-            dial_as(&realm, &client, phone_profile(), &phone(1, 7), &device_key(PHONE), |_, _| {});
+            dial_as(&realm, &client, phone_profile(), &phone(1, 7), &session_key(PHONE), |_, _| {});
         outcome.unwrap();
         (conn, stream)
     };

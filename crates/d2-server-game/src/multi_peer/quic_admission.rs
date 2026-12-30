@@ -183,14 +183,8 @@ fn establish(
             };
             mod_channels = Some(offer.mods.iter().map(|entry| entry.channel_id).collect());
             let identity_ref = claim.seat().identity_ref;
-            match grant.device_key() {
-                Some(key) => {
-                    let seat = (preface.ticket.as_slice(), key, identity_ref);
-                    gate.authenticate_device_seat(socket, conn, profile, &offer, seat, stop, deadline)
-                }
-                None => gate.authenticate_quic(socket, conn, profile, &offer, true, stop, deadline),
-            }
-            .map(|admission| QuicAdmission {
+            let proof = (preface.ticket.as_slice(), grant.session_key(), identity_ref);
+            gate.authenticate_classic_seat(socket, conn, profile, &offer, proof, stop, deadline).map(|admission| QuicAdmission {
                 session_guard: admission.session_guard.holding(slot),
                 manifest_digest: crate::realm_proof::canonical_mod_manifest_digest(&crate::mods::active_mod_manifest()),
                 ..admission
@@ -285,7 +279,7 @@ pub(super) fn negotiate_after_preface(
     deadline: Instant,
 ) -> io::Result<QuicAdmission> {
     let manifest = super::negotiation::offered_manifest(profile);
-    let admission = gate.authenticate_quic(stream, conn, profile, &manifest, false, stop, deadline)?;
+    let admission = gate.authenticate_quic(stream, conn, profile, &manifest, stop, deadline)?;
     Ok(QuicAdmission { session_guard: admission.session_guard.holding(slot), ..admission })
 }
 
@@ -372,12 +366,12 @@ pub struct ClaimedSeat {
     pub grant: Option<SeatGrant>,
 }
 
-/// Whether a seat may enter a game of `edition`. The entitlements come from the realm proof, or from the ticket for a
-/// device key; a grant can also let an invited player into an edition 3 game without them.
+/// Whether a seat may enter a game of `edition`. The entitlements come from the realm proof alone; a
+/// grant has none, but can let a 1.14d player into an edition 3 game without them.
 #[cfg(feature = "quic")]
 pub fn seat_allows_edition(grant: Option<&SeatGrant>, login: Option<&VerifiedLogin>, edition: u8) -> bool {
     let without_dlc = grant.is_some_and(|grant| grant.capabilities.flags & SEAT_CAP_EDITION3_WITHOUT_DLC != 0);
-    let entitlements = login.map_or_else(|| grant.map_or(0, |grant| grant.entitlements), |login| login.entitlements);
+    let entitlements = login.map_or(0, |login| login.entitlements);
     without_dlc || VerifiedLogin { entitlements, user_hash: [0; 32] }.allows_native_edition(edition)
 }
 
@@ -409,7 +403,7 @@ pub trait TicketAdmissionGate: Send + Sync {
     fn stage_b_verify(&self, claim: &ClaimedSeat, admission: &QuicAdmission) -> Result<(), TicketReject>;
 
     /// Runs once `JoinGame` names the offered character and game: `SeatTake` within its 6 s deadline. `login` is `None`
-    /// only for a seat whose ticket names a device key.
+    /// only for a 1.14d seat.
     fn take_seat(
         &self,
         claim: &ClaimedSeat,
@@ -481,7 +475,7 @@ impl TicketSeat {
             claim.fail(SEAT_ABORT_CHARACTER);
             return Err(TicketReject::WrongCharacter);
         }
-        if login.is_none() && seat.grant.as_ref().and_then(SeatGrant::device_key).is_none() {
+        if login.is_some() == seat.grant.is_some() {
             claim.fail(SEAT_ABORT_STAGE_B);
             return Err(TicketReject::IdentityMismatch);
         }
