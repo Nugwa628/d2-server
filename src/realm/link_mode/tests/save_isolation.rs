@@ -518,3 +518,96 @@ fn a_joiner_whose_stash_overlaps_departs_once_with_the_stored_image() {
         a_late_joiner_is_rejected(rig, late, &bytes, &queue_load_into);
     });
 }
+
+/// A third player who has entered the world, with everybody saved once.
+fn join_live(rig: &mut Rig<'_>) -> Peer {
+    let (late, _) = join_late(rig, LATE, attach_native);
+    rig.app.character_mut(late).unwrap().application.attach_stash(Stash::empty_bytes(), Some(1)).unwrap();
+    let ApplicationLoad::ReadyGrouped(load) = rig.app.load(late).unwrap() else { panic!("native load") };
+    let (client, priming) = rig.app.egress_client(late).unwrap();
+    rig.app.live_admit(late, client, &load, priming, &queue_load_into).unwrap();
+    rig.app.stash_output(late, false).unwrap();
+    let entered = (0..50).any(|_| {
+        rig.frame += 1;
+        rig.app.live_frame(rig.frame, BTreeMap::new()).unwrap().contains(&late)
+    });
+    assert!(entered, "the third player enters the game");
+    rig.progress(2, 0x10);
+    rig.periodic();
+    assert_eq!(rig.saved().len(), 3);
+    late
+}
+
+/// The hero leaves; their connection still flushes, so the seat is not retired yet.
+fn hero_leaves(rig: &mut Rig<'_>) {
+    rig.progress(0, 0x20);
+    let hero = rig.peers[0];
+    rig.app.live_remove(hero, multi_peer::LiveDeparture::Left);
+    rig.app.save_on_cleanup(hero).unwrap();
+    let saved = rig.saved();
+    assert_eq!((saved.len(), word(&saved[&HERO])), (3, 0x20));
+}
+
+#[test]
+fn a_trade_of_the_others_is_saved_while_a_leaver_still_disconnects() {
+    with_two_players(|rig| {
+        join_live(rig);
+        hero_leaves(rig);
+        rig.progress(1, 0x40);
+        rig.progress(2, 0x50);
+        rig.app.link_exchanged();
+        rig.app.link_event_capture(SaveReason::Trade).unwrap();
+        // A capture that failed is sealed again in the next frames; the third failure ends the game.
+        rig.app.link_checkpoint(false).unwrap();
+        rig.app.link_checkpoint(false).unwrap();
+        assert!(rig.f.node.game_view(GAME).is_some(), "the trade ended the game for everybody");
+        let group = next_group_with_stash(&mut rig.f, |_| Ok(true));
+        receipt_for(&mut rig.f, group.group_id);
+        assert_eq!((group.reason, group.seats.len()), (SaveReason::Trade, 2));
+        assert!(rig.app.take_disconnect_requests().is_empty());
+
+        rig.app.retire(rig.peers[0]).unwrap();
+        rig.step();
+        rig.progress(1, 0x41);
+        rig.progress(2, 0x51);
+        rig.periodic();
+        let saved = rig.saved();
+        assert_eq!(saved.keys().collect::<Vec<_>>(), [&MATE, &LATE]);
+        assert_eq!((word(&saved[&MATE]), word(&saved[&LATE])), (0x41, 0x51));
+    });
+}
+
+#[test]
+fn a_second_leaver_takes_an_unsaved_trade_along_while_the_first_still_disconnects() {
+    with_two_players(|rig| {
+        join_live(rig);
+        hero_leaves(rig);
+        let mate = rig.peers[1];
+        rig.progress(1, 0x40);
+        rig.progress(2, 0x50);
+        rig.app.link_exchanged();
+        rig.app.live_remove(mate, multi_peer::LiveDeparture::Left);
+        rig.app.save_on_cleanup(mate).unwrap();
+        let saved = rig.saved();
+        assert_eq!(saved.keys().collect::<Vec<_>>(), [&MATE, &LATE]);
+        assert_eq!((word(&saved[&MATE]), word(&saved[&LATE])), (0x40, 0x50));
+        rig.app.retire(rig.peers[0]).unwrap();
+        rig.app.retire(mate).unwrap();
+        rig.step();
+        rig.progress(2, 0x51);
+        rig.periodic();
+        assert_eq!(word(&rig.saved()[&LATE]), 0x51);
+    });
+}
+
+#[test]
+fn a_departed_seat_is_not_held_by_a_later_save() {
+    with_two_players(|rig| {
+        join_live(rig);
+        hero_leaves(rig);
+        rig.progress(1, 0x40);
+        rig.periodic();
+        assert_eq!(rig.saved().keys().collect::<Vec<_>>(), [&MATE, &LATE]);
+        assert!(!rig.app.link_held(0), "the final save of the leaver counts as one that failed");
+    });
+}

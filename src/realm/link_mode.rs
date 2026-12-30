@@ -1117,7 +1117,7 @@ pub(super) struct LinkSeat {
     last_char: Vec<u8>,
     checksum: u32,
     last_stash: Option<Vec<u8>>,
-    /// The world has admitted the player, so its state can be sealed.
+    /// The world has admitted the player and the hub has not taken its final image, so its state can be sealed.
     live: bool,
     /// The live state could not be sealed: the seat keeps its last image to the end and its player is disconnected.
     held: bool,
@@ -1532,9 +1532,12 @@ impl LinkBarrier {
                     event.detail = format!("bytes:{stash_len}").into_bytes();
                     audit_events.push(event);
                 }
-                if capture.depart == Some(seat.lease_id) && !seat.leave_audited {
-                    seat.leave_audited = true;
-                    audit_events.push(seat.audit_event(self.game_uid, AuditEventKind::SeatLeave));
+                if capture.depart == Some(seat.lease_id) {
+                    seat.live = false;
+                    if !seat.leave_audited {
+                        seat.leave_audited = true;
+                        audit_events.push(seat.audit_event(self.game_uid, AuditEventKind::SeatLeave));
+                    }
                 }
             }
             receipts.extend(s.stash_handle.map(Receipt::Stash));
