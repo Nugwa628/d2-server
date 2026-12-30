@@ -5668,11 +5668,6 @@ impl Ctx<'_> {
                 if !self.default_expire(unit, list.state) {
                     return;
                 }
-                if self.st.rules.runs_d2r_added_content() && list.skill == combat::skill_hex::SIPHON as u32
-                    && Some(list.state) == combat::skill_hex::siphon_state(self.st)
-                {
-                    combat::item_events::sync_player_item_events(self.st, unit);
-                }
                 if self.st.rules.runs_d2r_added_content() && list.skill == combat::skill_demons::CONSUME as u32 {
                     self.consume_expired(unit);
                 }
