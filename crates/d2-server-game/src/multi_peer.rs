@@ -227,6 +227,9 @@ pub enum NativeSaveDelivery {
     Quest(usize),
 }
 
+/// Mod messages one peer may have waiting while its input is deferred.
+const DEFERRED_MOD_MESSAGES: usize = 64;
+
 /// A realm can separate a possible sale from commands that would spend its proceeds.
 /// Deferred sessions still service heartbeats while holding up to one batch of commands.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -2364,6 +2367,7 @@ fn admit_stream(
     let mut wide_states = false;
     let mut missile_outcomes = false;
     let mut mod_channels = None;
+    let mut stash_frames = profile.is_some_and(d2_gs::d2r::Profile::shared_stash);
     let (socket, verified_login, session_guard, connection_slot) = if socket.is_quic() {
         let Some((socket, established)) =
             quic_admission::admit_quic(socket, quic, slot, profile, stop, deadline, catalogue)
@@ -2377,6 +2381,7 @@ fn admit_stream(
         wide_states = established.wide_states;
         missile_outcomes = established.missile_outcomes;
         mod_channels = established.mod_channels;
+        stash_frames = established.stash_frames;
         (socket, established.login, established.guard, established.slot)
     } else if let Some(gate) = catalogue.realm_proof.as_deref() {
         let Some(profile) = profile else {
@@ -2424,6 +2429,7 @@ fn admit_stream(
     connection.wide_states = wide_states;
     connection.missile_outcomes = missile_outcomes;
     connection.mod_channels = mod_channels;
+    connection.stash_frames = stash_frames;
     while Instant::now() < deadline {
         if stop.is_requested() {
             return Admission::Stopped(connection);
@@ -2726,6 +2732,32 @@ impl Session<'_> {
         }
         self.phase = Phase::Closing { broadcast, cause };
         self.io.close();
+    }
+
+    #[track_caller]
+    fn fail_shared(&mut self, error: &io::Error) {
+        eprintln!("peer {:?}: shared session failed: {error}", self.peer.connection);
+        self.close(false);
+    }
+
+    /// Dispatches until the application defers this peer's input; the rest waits, in order.
+    fn dispatch_mod_messages(&mut self, application: &mut dyn MultiPeerApplication) -> io::Result<()> {
+        let mut queued = std::mem::take(&mut self.io.pending_mod_messages).into_iter();
+        while application.input_batch(self.peer) != InputBatch::Deferred {
+            let Some((channel_id, payload)) = queued.next() else { return Ok(()) };
+            if self.io.mod_channels.as_ref().is_some_and(|allowed| !allowed.contains(&channel_id)) {
+                continue;
+            }
+            application.mod_message_request(self.peer, channel_id, payload)?;
+        }
+        self.io.pending_mod_messages = queued.collect();
+        let unread = self.deferred_inputs.iter().filter(|input| matches!(input, Input::ModMessage(..))).count();
+        let waiting = self.io.pending_mod_messages.len() + unread;
+        if waiting > DEFERRED_MOD_MESSAGES {
+            eprintln!("peer {:?}: {waiting} mod messages queued while its input is deferred", self.peer.connection);
+            self.close(false);
+        }
+        Ok(())
     }
 
     /// Build before cleanup removes the owner. The checkpoint shares the terminal
@@ -3276,12 +3308,16 @@ impl Session<'_> {
         overhead_requires_load_complete: bool,
         policy: InputBatch,
     ) -> Option<Departure> {
+        // Later input must not pass a mod message or stash request that still waits.
+        let waits = self.io.pending_stash.is_some() || !self.io.pending_mod_messages.is_empty();
+        let policy = if waits { InputBatch::Deferred } else { policy };
         #[cfg(feature = "test-support")]
         let batch = if policy == InputBatch::Deferred {
             None
         } else {
             queued_leave::pause(&self.io, inputs.len())
         };
+        let mut commands = false;
         let mut dispatch = |packet: peer::Packet| {
             if overhead_requires_load_complete
                 && !packet.load_complete_written
@@ -3300,6 +3336,7 @@ impl Session<'_> {
             // Requests held behind JoinAct were stamped when they were read.
             let mut held = std::mem::take(&mut self.held).into_iter();
             while let Some(packet) = held.next() {
+                commands = true;
                 let last = policy.ends_batch(&packet.message);
                 dispatch(packet);
                 if last {
@@ -3321,11 +3358,14 @@ impl Session<'_> {
             &mut stash,
             &mut difficulty_scaling,
             &mut mod_messages,
+            commands,
             dispatch,
         );
-        self.io.pending_stash = stash;
+        if stash.is_some() {
+            self.io.pending_stash = stash;
+        }
         self.io.pending_difficulty_scaling = difficulty_scaling;
-        self.io.pending_mod_messages = mod_messages;
+        self.io.pending_mod_messages.append(&mut mod_messages);
         #[cfg(feature = "test-support")]
         if matches!(departure, Some(Departure::Leave))
             && let Some((start, report)) = batch
@@ -3357,6 +3397,7 @@ fn drain_active_inputs(
     stash: &mut Option<d2_gs::stash::Request>,
     difficulty_scaling: &mut Option<Option<u8>>,
     mod_messages: &mut Vec<(u16, Vec<u8>)>,
+    mut commands: bool,
     mut dispatch: impl FnMut(peer::Packet),
 ) -> Option<Departure> {
     for _ in 0..FRAME_INPUTS {
@@ -3409,6 +3450,16 @@ fn drain_active_inputs(
             deferred.push_back(input);
             continue;
         }
+        // Mod messages run before the tick's commands, so a batch never holds one behind the other.
+        let overtakes = match input {
+            Input::ModMessage(..) => commands,
+            Input::Packet(_) | Input::DifficultyScaling(..) => !mod_messages.is_empty(),
+            _ => false,
+        };
+        if overtakes {
+            deferred.push_front(input);
+            break;
+        }
         // Stop here so later commands cannot pass the post-advance request.
         if let Input::Stash(_, request) = input {
             *stash = Some(request);
@@ -3432,6 +3483,7 @@ fn drain_active_inputs(
                     return Some(Departure::Rejected);
                 }
                 _ => {
+                    commands = true;
                     let last = policy.ends_batch(&packet.message);
                     dispatch(packet);
                     if last {
@@ -3837,12 +3889,7 @@ fn advance_frame_with(
         {
             application.difficulty_scaling_request(session.peer, custom)?;
         }
-        for (channel_id, payload) in session.io.pending_mod_messages.drain(..) {
-            if session.io.mod_channels.as_ref().is_some_and(|allowed| !allowed.contains(&channel_id)) {
-                continue;
-            }
-            application.mod_message_request(session.peer, channel_id, payload)?;
-        }
+        session.dispatch_mod_messages(application)?;
     }
     if crate::mods::has_any_c2s_packet_hooks() {
         let mut filtered = Vec::with_capacity(inputs.len());
@@ -3881,20 +3928,13 @@ fn advance_frame_with(
     let replies = application.advance_with_clock(frame, &inputs, elapsed_millis)?;
     drop(advance);
     for session in sessions.values_mut().filter(|s| s.active() && s.loaded && s.io.shared_stash) {
-        let result = session.io.pending_stash.take()
-            .map_or(Ok(()), |request| application.stash_request(session.peer, request))
-            .and_then(|()| application.stash_output(session.peer, false));
-        match result {
-            Ok(batch) if batch.is_empty() => {}
-            Ok(batch) => {
-                if !session.io.send_stash(batch) {
-                    session.close(false);
-                }
-            }
-            Err(error) => {
-                eprintln!("peer {:?}: shared session failed: {error}", session.peer.connection);
-                session.close(false);
-            }
+        let held = !session.io.pending_mod_messages.is_empty()
+            || application.input_batch(session.peer) == InputBatch::Deferred;
+        let request = if held { None } else { session.io.pending_stash.take() };
+        if let Some(request) = request
+            && let Err(error) = application.stash_request(session.peer, request)
+        {
+            session.fail_shared(&error);
         }
     }
     for reply in replies {
@@ -4242,6 +4282,19 @@ fn advance_frame_with(
         let injected = application.take_injected_packets(session.peer);
         if !injected.is_empty() && !session.io.send_injected_packets(injected) {
             session.close(false);
+            continue;
+        }
+        // Last: a write confirmed within this frame must not show its snapshot before the frame's replies.
+        if session.io.shared_stash {
+            match application.stash_output(session.peer, false) {
+                Ok(batch) if batch.is_empty() => {}
+                Ok(batch) => {
+                    if !session.io.send_stash(batch) {
+                        session.close(false);
+                    }
+                }
+                Err(error) => session.fail_shared(&error),
+            }
         }
     }
     Ok(dispatched)

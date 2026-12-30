@@ -5,7 +5,7 @@ use std::{
     io,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 
@@ -25,7 +25,7 @@ fn invalid(message: &'static str) -> io::Error {
 
 #[derive(Default)]
 struct Confirmation {
-    nonce: AtomicU32,
+    edit: AtomicU64,
     failed: AtomicBool,
 }
 
@@ -34,29 +34,30 @@ struct Confirmation {
 #[derive(Clone)]
 pub(crate) struct StashImage {
     pub(crate) bytes: Arc<[u8]>,
-    nonce: u32,
+    /// Counts the accepted changes of this session, whoever asked for them.
+    edit: u64,
     confirmed: Arc<Confirmation>,
 }
 
 impl StashImage {
     pub(crate) fn confirm(&self) {
-        self.confirmed.nonce.store(self.nonce, Ordering::Release);
+        self.confirmed.edit.fetch_max(self.edit, Ordering::AcqRel);
     }
 
     pub(crate) fn fail(&self) {
         self.confirmed.failed.store(true, Ordering::Release);
     }
 
-    /// A handle with a nonce of its own, and what the controller side has seen of it: `(confirmed, failed)`.
+    /// A handle with an edit number of its own, and what the controller side has seen of it: `(confirmed, failed)`.
     #[cfg(all(test, feature = "quic"))]
-    pub(crate) fn probe(nonce: u32) -> Self {
-        Self { bytes: Vec::new().into(), nonce, confirmed: Arc::default() }
+    pub(crate) fn probe(edit: u64) -> Self {
+        Self { bytes: Vec::new().into(), edit, confirmed: Arc::default() }
     }
 
     #[cfg(all(test, feature = "quic"))]
     pub(crate) fn outcome(&self) -> (bool, bool) {
         (
-            self.confirmed.nonce.load(Ordering::Acquire) == self.nonce,
+            self.confirmed.edit.load(Ordering::Acquire) == self.edit,
             self.confirmed.failed.load(Ordering::Acquire),
         )
     }
@@ -99,7 +100,7 @@ impl SharedStash {
         }
         Ok(Self {
             value,
-            image: StashImage { bytes: data.into(), nonce: 0, confirmed: Arc::default() },
+            image: StashImage { bytes: data.into(), edit: 0, confirmed: Arc::default() },
             baseline: revision.map(|version| (version, bytes)),
             generation: 0,
             result: None,
@@ -114,7 +115,7 @@ impl SharedStash {
     }
 
     pub(crate) fn pending(&self) -> bool {
-        self.realm && self.image.nonce != self.image.confirmed.nonce.load(Ordering::Acquire)
+        self.realm && self.image.edit != self.image.confirmed.edit.load(Ordering::Acquire)
     }
 
     pub(crate) fn checkpoint(&mut self) {
@@ -145,12 +146,18 @@ impl SharedStash {
             world.apply_shared_stash(peer, &mut self.value, request.action)?
         };
         if accepted {
-            self.image.bytes = self.value.encode_native(tables.save_tables())?.into();
-            self.image.nonce = request.nonce;
-            self.due = true;
+            self.record_edit(tables)?;
         }
         self.result = Some((request, accepted));
         Ok(accepted)
+    }
+
+    /// `value` changed: its new image waits for its own write, and the next snapshot shows it.
+    fn record_edit(&mut self, tables: &NativeTables) -> io::Result<()> {
+        self.image.bytes = self.value.encode_native(tables.save_tables())?.into();
+        self.image.edit += 1;
+        self.due = true;
+        Ok(())
     }
 
     /// The edit handle a mod frame uses for this account's stash.
@@ -201,7 +208,7 @@ impl SharedStash {
     }
 }
 
-/// A mod frame's edit of a local session's account stash; a realm takes none.
+/// A mod frame's edit of a session's account stash; on a realm it waits for its write like a request does.
 pub(crate) struct ModStash<'a> {
     stash: &'a mut SharedStash,
     tables: &'a NativeTables,
@@ -211,17 +218,18 @@ impl AccountStash for ModStash<'_> {
     fn stash_mut(&mut self) -> io::Result<&mut Stash> {
         let stash = &mut *self.stash;
         stash.image.check()?;
-        if stash.realm || stash.closed || stash.generation == 0 || stash.result.is_some() || stash.pending() {
+        if stash.closed || stash.generation == 0 || stash.result.is_some() || stash.pending() {
             return Err(invalid("account storage takes no mod edits right now"));
         }
         Ok(&mut stash.value)
     }
 
     fn edited(&mut self) -> io::Result<()> {
-        let stash = &mut *self.stash;
-        stash.image.bytes = stash.value.encode_native(self.tables.save_tables())?.into();
-        stash.due = true;
-        Ok(())
+        let recorded = self.stash.record_edit(self.tables);
+        if recorded.is_err() {
+            self.stash.image.fail();
+        }
+        recorded
     }
 }
 
@@ -233,7 +241,7 @@ mod tests {
     fn session() -> SharedStash {
         SharedStash {
             value: Stash::empty(),
-            image: StashImage { bytes: Stash::empty_bytes().into(), nonce: 0, confirmed: Arc::default() },
+            image: StashImage { bytes: Stash::empty_bytes().into(), edit: 0, confirmed: Arc::default() },
             baseline: Some((0, Vec::new())),
             generation: 0,
             result: None,
@@ -249,7 +257,7 @@ mod tests {
 
     fn queued(state: &mut SharedStash) {
         let request = Request { nonce: 1, generation: 1, action: Action::Gold { tab: Tab::Shared(0), amount: 17 } };
-        state.image.nonce = request.nonce;
+        state.image.edit += 1;
         state.result = Some((request, true));
         state.checkpoint();
     }
@@ -293,5 +301,27 @@ mod tests {
         assert!(state.output(false, Vec::new()).is_err());
         assert!(state.output(true, Vec::new()).is_err());
         assert_eq!(state.generation, 1);
+    }
+
+    #[test]
+    fn a_mod_edit_waits_for_its_own_write_whatever_the_requests_were_numbered() {
+        let mut state = session();
+        let mut inbox = Inbox::realm();
+        updates(&mut inbox, &state.output(false, Vec::new()).unwrap());
+        queued(&mut state);
+        let first = state.image();
+        first.confirm();
+        assert_eq!(updates(&mut inbox, &state.output(false, Vec::new()).unwrap()).len(), 2);
+        // A mod edit has no request and no nonce.
+        state.image.edit += 1;
+        state.checkpoint();
+        assert!(state.pending());
+        assert!(state.output(false, Vec::new()).unwrap().is_empty());
+        let second = state.image();
+        second.confirm();
+        first.confirm();
+        assert!(!state.pending(), "an older write arriving late takes nothing back");
+        assert!(matches!(updates(&mut inbox, &state.output(false, Vec::new()).unwrap()).as_slice(),
+            [Update::Snapshot(Snapshot { generation: 3, .. })]));
     }
 }

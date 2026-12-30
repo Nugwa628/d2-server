@@ -41,6 +41,7 @@ impl Client {
             &mut self.stash,
             &mut difficulty_scaling,
             &mut mod_messages,
+            false,
             |packet| self.commands.push(packet.frame),
         )
     }
