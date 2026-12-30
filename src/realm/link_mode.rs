@@ -1663,6 +1663,8 @@ impl RealmApplication<'_> {
             eprintln!("realm stash refused: {error}");
             return Ok(RealmClaim::Rejected);
         }
+        // The offer of an account without a stash is empty, and the hub takes no empty image back.
+        let last_stash = application.stash().map(|stash| stash.image().bytes.to_vec());
         let ticket = match ticket.with_game_name(game.settings.name.as_bytes()) {
             Ok(ticket) => ticket,
             Err(error) => {
@@ -1730,7 +1732,7 @@ impl RealmApplication<'_> {
             character: character_name,
             last_char: record.char_image,
             checksum,
-            last_stash: record.stash.map(|(_, _, bytes)| bytes),
+            last_stash,
             live: false,
             held: false,
             join_audited: false,
@@ -2215,6 +2217,7 @@ pub(super) mod tests {
     };
     use super::*;
 
+    mod first_stash;
     mod save_isolation;
     mod seat_end;
 
@@ -2294,6 +2297,22 @@ pub(super) mod tests {
         dev_menu: bool,
         stash: Option<Vec<u8>>,
     ) -> Vec<u8> {
+        let image = vec![lease as u8; 32];
+        let record = SeatRecord {
+            lease_id: lease,
+            lease_epoch: 1,
+            game_uid,
+            char_rev: 10,
+            char_sha256: sha(&image),
+            char_image: image,
+            stash: stash.map(|bytes| (1, sha(&bytes), bytes)),
+        };
+        offer_record(f, character, edition, dev_menu, record)
+    }
+
+    /// The hub offers the seat of `record` to `character` and signs the ticket for `edition`.
+    fn offer_record(f: &mut Fixture, character: &str, edition: u8, dev_menu: bool, record: SeatRecord) -> Vec<u8> {
+        let (lease, game_uid) = (record.lease_id, record.game_uid);
         let hub_now = unix_ms();
         let nonce = [lease as u8; 16];
         let identity_ref = identity_ref_from_user_hash(&USER_HASH);
@@ -2331,19 +2350,9 @@ pub(super) mod tests {
             character: character.into(),
             edition,
             mode_flags: 0,
-            requires_stash: stash.is_some(),
+            requires_stash: record.stash.is_some(),
             ticket_nonce_hash: nonce_hash(&nonce),
         }));
-        let image = vec![lease as u8; 32];
-        let record = SeatRecord {
-            lease_id: lease,
-            lease_epoch: 1,
-            game_uid,
-            char_rev: 10,
-            char_sha256: sha(&image),
-            char_image: image,
-            stash: stash.map(|bytes| (1, sha(&bytes), bytes)),
-        };
         f.conn.send_uni(&record.encode().unwrap());
         assert!(matches!(f.conn.next(), ControlFrame::SeatOfferAck { ok: true, .. }));
         ticket
@@ -2402,6 +2411,13 @@ pub(super) mod tests {
 
     /// Stage A to the attach of a signed `ticket`; returns the claim and the lease the take produced.
     fn attach_ticket(f: &mut Fixture, lease: u64, character: &str, ticket: Vec<u8>) -> (ClaimedSeat, LeaseRef) {
+        let seat = take_ticket(f, character, ticket);
+        f.node.attach_seat(GAME, lease, 1).unwrap();
+        seat
+    }
+
+    /// Stage A to the take of a signed `ticket`; the world has not attached the seat.
+    fn take_ticket(f: &mut Fixture, character: &str, ticket: Vec<u8>) -> (ClaimedSeat, LeaseRef) {
         let claimed = claim(f, ticket);
         f.gate.stage_b_verify(&claimed, &admission(USER_HASH, 0, MANIFEST)).unwrap();
         let gate = LinkTicketGate::new(f.node.clone(), Arc::clone(&f.games));
@@ -2417,7 +2433,6 @@ pub(super) mod tests {
             verdict: SeatTakeVerdict::Active,
         });
         let taken = taking.join().unwrap().unwrap();
-        f.node.attach_seat(GAME, lease, 1).unwrap();
         (claimed, taken)
     }
 

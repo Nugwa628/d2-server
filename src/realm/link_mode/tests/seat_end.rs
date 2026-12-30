@@ -7,7 +7,9 @@ use d2_tickets::{
 };
 
 use super::{
-    save_isolation::{HERO, MATE, Rig, attach_native, join_late, refuse_load, reject, with_two_seats, word},
+    save_isolation::{
+        Data, HERO, MATE, Rig, attach_native, join_late, refuse_load, reject, vanilla, with_two_seats_on, word,
+    },
     *,
 };
 use crate::{character::native_starter, data_source::DataRoot};
@@ -72,7 +74,6 @@ fn announce_classic(f: &mut Fixture, lease: u64, character: &str, grant: SeatGra
 
 /// The hub offers a classic seat for the hero in `image` and signs its ticket.
 fn offer_classic(f: &mut Fixture, lease: u64, character: &str, grant: SeatGrant, image: Vec<u8>, stash: Vec<u8>) -> Vec<u8> {
-    let signed = announce_classic(f, lease, character, grant);
     let record = SeatRecord {
         lease_id: lease,
         lease_epoch: 1,
@@ -82,6 +83,11 @@ fn offer_classic(f: &mut Fixture, lease: u64, character: &str, grant: SeatGrant,
         char_image: image,
         stash: Some((1, sha(&stash), stash)),
     };
+    offer_classic_record(f, character, grant, record)
+}
+
+fn offer_classic_record(f: &mut Fixture, character: &str, grant: SeatGrant, record: SeatRecord) -> Vec<u8> {
+    let signed = announce_classic(f, record.lease_id, character, grant);
     f.conn.send_uni(&record.encode().unwrap());
     signed
 }
@@ -93,6 +99,19 @@ fn no_login() -> QuicAdmission {
 fn attach_classic(f: &mut Fixture, lease: u64, character: &str, image: Vec<u8>, stash: Vec<u8>) {
     let grant = classic_grant(lease as u8);
     let ticket = offer_classic(f, lease, character, grant, image, stash);
+    take_classic(f, lease, character, grant, ticket);
+    f.node.attach_seat(GAME, lease, 1).unwrap();
+}
+
+/// The hub offers the seat of `record`, and the node takes it. The world has not attached it.
+pub(super) fn take_classic_record(f: &mut Fixture, character: &str, record: SeatRecord) -> LeaseRef {
+    let lease = record.lease_id;
+    let grant = classic_grant(lease as u8);
+    let ticket = offer_classic_record(f, character, grant, record);
+    take_classic(f, lease, character, grant, ticket)
+}
+
+fn take_classic(f: &mut Fixture, lease: u64, character: &str, grant: SeatGrant, ticket: Vec<u8>) -> LeaseRef {
     assert!(matches!(f.conn.next(), ControlFrame::SeatOfferAck { ok: true, .. }));
     let claimed = claim(f, ticket);
     assert_eq!(claimed.grant, Some(grant));
@@ -108,13 +127,18 @@ fn attach_classic(f: &mut Fixture, lease: u64, character: &str, image: Vec<u8>, 
         attempt_id: take.attempt_id,
         verdict: SeatTakeVerdict::Active,
     });
-    taking.join().unwrap().unwrap();
-    f.node.attach_seat(GAME, lease, 1).unwrap();
+    taking.join().unwrap().unwrap()
 }
 
 /// A 1.14d player ("Hero") and a D2R player ("Mate") in one game.
 fn with_a_classic_player(run: impl FnOnce(&mut Rig<'_>, &mut LinkHost)) {
-    with_two_seats(
+    with_a_classic_player_on(vanilla(), run);
+}
+
+/// Like `with_a_classic_player`, on the given data.
+pub(super) fn with_a_classic_player_on(data: Option<Data>, run: impl FnOnce(&mut Rig<'_>, &mut LinkHost)) {
+    with_two_seats_on(
+        data,
         || linked_for(CLASSIC_NODE),
         |f, lease, name, image, stash| {
             let attach = if lease == HERO { attach_classic } else { attach_native };
@@ -133,7 +157,7 @@ fn seat_end(lease_id: u64) -> ControlFrame {
 }
 
 /// The hub ends `lease` and the host hands it to the game.
-fn end(rig: &mut Rig<'_>, host: &mut LinkHost, lease: u64) {
+pub(super) fn end(rig: &mut Rig<'_>, host: &mut LinkHost, lease: u64) {
     rig.f.conn.send(&seat_end(lease));
     let node = rig.f.node.clone();
     wait_for_signal(&node, host, |signal| matches!(signal, LinkSignal::SeatEnd { lease_id, .. } if *lease_id == lease));

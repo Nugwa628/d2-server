@@ -22,6 +22,8 @@ pub(super) struct Rig<'a> {
     pub(super) tables: Arc<NativeTables>,
     pub(super) peers: [Peer; 2],
     pub(super) frame: u32,
+    pub(super) root: DataRoot,
+    pub(super) empty_stash: Vec<u8>,
 }
 
 impl Rig<'_> {
@@ -50,11 +52,22 @@ impl Rig<'_> {
         self.app.link.as_ref().unwrap().halted()
     }
 
-    /// The next group the hub received, committed: each lease's character.
-    pub(super) fn saved(&mut self) -> BTreeMap<u64, D2rSave> {
+    /// The next group the hub received, committed. The hub refuses a whole group when one of its images is empty.
+    pub(super) fn group(&mut self) -> SaveGroup {
         assert!(!self.halted(), "the game was given up");
         let group = next_group_with_stash(&mut self.f, |_| Ok(true));
+        for seat in &group.seats {
+            let stash = &seat.stash.as_ref().expect("a stash image").image;
+            assert!(!stash.is_empty(), "lease {} saves a stash of 0 bytes: {:?}", seat.lease_id, group.reason);
+            Stash::parse_native(stash, self.tables.save_tables()).unwrap();
+        }
         receipt_for(&mut self.f, group.group_id);
+        group
+    }
+
+    /// The next group the hub received, committed: each lease's character.
+    pub(super) fn saved(&mut self) -> BTreeMap<u64, D2rSave> {
+        let group = self.group();
         let tables = Arc::clone(&self.tables);
         group
             .seats
@@ -76,12 +89,22 @@ fn with_two_players(run: impl FnOnce(&mut Rig<'_>)) {
 }
 
 /// Like `with_two_players`; `seat` offers and attaches the seat of a lease with the character image and stash.
-pub(super) fn with_two_seats(
+fn with_two_seats(
     linked: impl FnOnce() -> Fixture,
     seat: impl Fn(&mut Fixture, u64, &str, Vec<u8>, Vec<u8>),
     run: impl FnOnce(&mut Rig<'_>),
 ) {
-    with_players(2, linked, seat, |rig| {
+    with_two_seats_on(vanilla(), linked, seat, run);
+}
+
+/// Like `with_two_seats`, on the given data.
+pub(super) fn with_two_seats_on(
+    data: Option<Data>,
+    linked: impl FnOnce() -> Fixture,
+    seat: impl Fn(&mut Fixture, u64, &str, Vec<u8>, Vec<u8>),
+    run: impl FnOnce(&mut Rig<'_>),
+) {
+    with_players(data, 2, linked, seat, |rig| {
         rig.progress(0, 0x10);
         rig.progress(1, 0x10);
         rig.periodic();
@@ -90,33 +113,40 @@ pub(super) fn with_two_seats(
     });
 }
 
+pub(super) type Data = (DataRoot, RuntimeProfile);
+
+pub(super) fn vanilla() -> Option<Data> {
+    let path = std::env::var_os("D2_SERVER_TEST_DATA_D2R")?;
+    Some((DataRoot::native_d2r(path), RuntimeProfile::d2r34_vanilla()))
+}
+
 /// The first `players` of two in a linked game that has not saved yet.
 fn with_players(
+    data: Option<Data>,
     players: usize,
     linked: impl FnOnce() -> Fixture,
     seat: impl Fn(&mut Fixture, u64, &str, Vec<u8>, Vec<u8>),
     run: impl FnOnce(&mut Rig<'_>),
 ) {
-    let Some(path) = std::env::var_os("D2_SERVER_TEST_DATA_D2R") else {
+    let Some((root, profile)) = data else {
         eprintln!("skipped: no native D2R installation configured");
         return;
     };
     static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
     let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let root = DataRoot::native_d2r(path);
     root.share_reads();
     let mut source = root.open(true).unwrap();
     let native = Arc::new(NativeTables::read(&mut source).unwrap());
     let tables = Tables::Native { rotw: Arc::clone(&native), base: Arc::clone(&native) };
-    let stash = Stash::empty_bytes();
+    let stash = if native.data_profile().is_extended() { Stash::empty_extended_bytes() } else { Stash::empty_bytes() };
     let images = ["Hero", "Mate"].map(|name| native_starter::create_for_edition(&mut source, name, 4, 3, false, false, 1, 1).unwrap());
     // The slow part comes first: the link fences itself while nobody answers its heartbeats.
-    let world = LiveWorld::create_game_with_profile(None, &root, RuntimeProfile::d2r34_vanilla(), true, 0, false, 1);
+    let world = LiveWorld::create_game_with_profile(None, &root, profile, true, 0, false, 1);
     let mut f = linked();
     for ((lease, name), image) in [(HERO, "Hero"), (MATE, "Mate")].into_iter().zip(&images).take(players) {
         seat(&mut f, lease, name, image.clone(), stash.clone());
     }
-    let (bank, promotion, stop) = (Mutex::new(SeatBank::new(2)), PromotionGate::default(), StopHandle::default());
+    let (bank, promotion, stop) = (Mutex::new(SeatBank::new(3)), PromotionGate::default(), StopHandle::default());
     let window = Arc::new(InitialFrameWindow::default());
     let (lifecycle, _events) = sync_channel(16);
     let settings = Game { name: "isolation".into(), expansion: true, hardcore: false, difficulty: 0, ladder: false, edition: 3 };
@@ -166,7 +196,7 @@ fn with_players(
         app.live_admit(peers[index], client, &load, priming, &queue_load_into).unwrap();
         app.stash_output(peers[index], false).unwrap();
     }
-    let mut rig = Rig { f, app, tables: native, peers, frame: 0 };
+    let mut rig = Rig { f, app, tables: native, peers, frame: 0, root, empty_stash: stash };
     let mut entered = 0;
     for _ in 0..50 {
         rig.frame += 1;
@@ -370,16 +400,14 @@ fn a_joiner_who_drops_before_loading_does_not_stop_the_saves_of_the_others() {
     });
 }
 
-const LATE: u64 = 3;
+pub(super) const LATE: u64 = 3;
 
-fn late_leaves_unchanged_and_the_others_play_on(rig: &mut Rig<'_>, late: Peer, bytes: &[u8]) {
+pub(super) fn late_leaves_unchanged_and_the_others_play_on(rig: &mut Rig<'_>, late: Peer, bytes: &[u8]) {
     rig.progress(0, 0x30);
     rig.progress(1, 0x50);
 
     rig.app.retire(late).unwrap();
-    assert!(!rig.halted(), "the game was given up");
-    let group = next_group_with_stash(&mut rig.f, |_| Ok(true));
-    receipt_for(&mut rig.f, group.group_id);
+    let group = rig.group();
     assert_eq!(group.reason, SaveReason::Leave);
     let own = group.seats.iter().find(|seat| seat.lease_id == LATE).expect("the seat of the joiner");
     assert_eq!(own.char_image, bytes);
@@ -476,7 +504,7 @@ fn a_joiner_refused_with_the_items_already_restored_departs_once_with_the_stored
 
 #[test]
 fn a_refused_only_player_frees_the_lease_with_the_stored_image_and_the_game_closes() {
-    with_players(0, linked, attach_native, |rig| {
+    with_players(vanilla(), 0, linked, attach_native, |rig| {
         let mut host = LinkHost::new(rig.f.node.clone(), Arc::clone(&rig.f.games));
         host.track(GAME, Arc::clone(&rig.app.link.as_ref().unwrap().shared));
         let (late, bytes) = join_late(rig, LATE, attach_native);
