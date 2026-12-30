@@ -9,6 +9,8 @@ use crate::monster::states::{Expire, StatList};
 use super::*;
 use crate::ruleset::classic_113c::skill_gates;
 
+const SKILL_FLAG_SEARCH_ENEMY_XY: u32 = 1 << 21;
+
 /// Elemental damage codes used by skills.
 mod etype {
     pub(crate) const FIRE: i32 = 1;
@@ -844,7 +846,11 @@ impl Ctx<'_> {
         }
         match item_charges::current_item_owner(self.st, player, skill_id) {
             Some(owner) => item_charges::charged_node(self.st, player, skill_id, owner).is_some_and(|n| n.charges > 0),
-            None => self.meets_cast_mana_requirement(player, row, skills::mana_cost(row, level.max(1))),
+            None => self.meets_cast_mana_requirement(
+                player,
+                row,
+                skills::mana_cost(row, level.max(1)).max(i32::from(row.minmana) * 256),
+            ),
         }
     }
 
@@ -922,7 +928,7 @@ impl Ctx<'_> {
             }
             2 => self.kick_start(player, skill_id),
             3 => self.unsummon_start(player),
-            4 => self.check_throwable_ammo(player),
+            4 => self.check_throwable_ammo_for_skill(player, Some(skill_id)),
             65 => self.throw_start(player),
             67 if self.st.rules.uses_d2r34_rules() && skill_bar::native_frenzy(skill_id, &row) => self.bar_start(player, skill_id, level),
             5 => self.u(player).target.is_some(),
@@ -968,39 +974,127 @@ impl Ctx<'_> {
         self.deduct_mana_cost(player, cost);
     }
 
-    /// Bows and crossbows can use either arm's stackable or throwable ammunition. Other weapons
-    /// supply their own quantity. Run weapon upkeep on failure.
+    fn skill_weapon_itypea(&self, skill_id: Option<i32>) -> ([i32; 3], [i32; 2]) {
+        let Some(skill_id) = skill_id.filter(|&id| id >= 0) else {
+            return ([0; 3], [0; 2]);
+        };
+        if let Some(rule) = self.st.loot.as_ref().and_then(|l| l.data.skill_rules.get(skill_id as usize)) {
+            return (rule.itypea.map(i32::from), rule.etypea.map(i32::from));
+        }
+        ([self.skill_row(skill_id).itypea1, 0, 0], [0; 2])
+    }
+
+    fn throwable_ammo_slot(&self, player: UnitId, skill_id: Option<i32>) -> Option<bool> {
+        let active_guid = self.active_weapon_guid(player);
+        let arms = self.st.combat.arms.get(&player)?;
+        let slots = [(false, arms.weapon.as_ref()), (true, arms.other.as_ref())];
+        let is_ammo = |item: &Equipped| {
+            item.profile.stackable || item.profile.throwable || item.stat(cstat::ITEM_THROWABLE) != 0
+        };
+        let is_bow = |item: &Equipped| {
+            item.profile.is_a(ITYPE_BOW) || item.profile.is_a(ITYPE_CROSSBOW)
+        };
+        let (itypea, etypea) = self.skill_weapon_itypea(skill_id);
+        let has_filter = itypea.iter().any(|&t| t > 0) || etypea.iter().any(|&t| t > 0);
+        let matches_type = |item: &Equipped| Self::weapon_matches_skill_types(item, &itypea, &etypea);
+
+        let active = slots.into_iter().find_map(|(slot, item)| item.filter(|w| Some(w.guid) == active_guid).map(|w| (slot, w)));
+        if let Some((active_slot, active_item)) = active
+            && matches_type(active_item)
+        {
+            if is_bow(active_item) {
+                return slots.into_iter().find_map(|(slot, item)| item.filter(|i| is_ammo(i)).map(|_| slot));
+            }
+            if is_ammo(active_item) {
+                return Some(active_slot);
+            }
+        }
+        if has_filter || active.is_some_and(|(_, w)| !w.usable()) {
+            for (slot, item) in slots {
+                let Some(item) = item.filter(|w| Some(w.guid) != active_guid) else { continue };
+                if !matches_type(item) {
+                    continue;
+                }
+                if is_bow(item) {
+                    return slots.into_iter().find_map(|(s, i)| i.filter(|i| is_ammo(i)).map(|_| s));
+                }
+                if is_ammo(item) {
+                    return Some(slot);
+                }
+            }
+        }
+        None
+    }
+
     pub(super) fn check_throwable_ammo(&mut self, player: UnitId) -> bool {
+        let skill_id = self.st.combat.current_skill.get(&player).copied();
+        self.check_throwable_ammo_for_skill(player, skill_id)
+    }
+
+    pub(super) fn check_throwable_ammo_for_skill(&mut self, player: UnitId, skill_id: Option<i32>) -> bool {
         if self.u(player).kind != UNIT_PLAYER {
             return true;
         }
-        let active_guid = self.active_weapon_guid(player);
-        let Some(arms) = self.st.combat.arms.get(&player) else { return false };
-        let Some(active) = [arms.weapon.as_ref(), arms.other.as_ref()].into_iter().flatten().find(|w| Some(w.guid) == active_guid) else {
-            return false;
-        };
-        let any = active.profile.is_a(ITYPE_BOW) || active.profile.is_a(ITYPE_CROSSBOW);
-        let mut found = None;
-        for item in [arms.weapon.as_ref(), arms.other.as_ref()].into_iter().flatten() {
-            if !(any || item.guid == active.guid) {
-                continue;
-            }
-            if item.profile.stackable || item.profile.throwable || item.stat(cstat::ITEM_THROWABLE) != 0 {
-                found = Some(!item.profile.stackable || item.stat(cstat::QUANTITY) > 0);
-                break;
-            }
-        }
-        if found == Some(true) {
+        let has_ammo = self.throwable_ammo_slot(player, skill_id).is_some_and(|slot| {
+            self.st.combat.arms.get(&player).and_then(|arms| if slot { arms.other.as_ref() } else { arms.weapon.as_ref() })
+                .is_some_and(|item| !item.profile.stackable || item.stat(cstat::QUANTITY) > 0)
+        });
+        if has_ammo {
             return true;
         }
         self.weapon_upkeep(player);
         false
     }
 
+    fn consume_throwable_ammo(&mut self, player: UnitId, skill_id: Option<i32>) -> i32 {
+        match self.throwable_ammo_slot(player, skill_id) {
+            Some(slot) => self.bow_decrease_quantity(player, slot),
+            None => 0,
+        }
+    }
+
+    pub(super) fn search_enemy_xy_target(&mut self, player: UnitId, skill_id: i32, at: (i32, i32)) -> Option<UnitId> {
+        let row = self.skill_row(skill_id);
+        if row.flags & SKILL_FLAG_SEARCH_ENEMY_XY == 0 || at.0 == 0 || at.1 == 0 {
+            return None;
+        }
+        let radius = self.melee_range_plus_four(player);
+        let origin = self.u(player).pos;
+        let mut best: Option<(i64, i64, u32, UnitId)> = None;
+        self.apply_area_effect(player, at, radius, 0x2A783, false, |ctx, target| {
+            let pos = ctx.u(target).pos;
+            let dx = i64::from(pos.0 - at.0);
+            let dy = i64::from(pos.1 - at.1);
+            let dist_xy = dx * dx + dy * dy;
+            let px = i64::from(pos.0 - origin.0);
+            let py = i64::from(pos.1 - origin.1);
+            let dist_player = px * px + py * py;
+            let key = (dist_xy, dist_player, ctx.u(target).guid, target);
+            if best.is_none_or(|cur| key < cur) {
+                best = Some(key);
+            }
+            true
+        });
+        best.map(|(_, _, _, target)| target)
+    }
+
     /// Power Strike applies damage at startup. A hit includes the damage bonus, elemental
     /// conversion and event damage.
     fn power_strike(&mut self, player: UnitId, skill_id: i32, level: i32) -> bool {
-        let Some(target) = self.u(player).target else { return false };
+        let target = match self.u(player).target {
+            Some(target) => target,
+            None => {
+                let Some(at) = self.st.combat.sorc.cursor.get(&player).copied() else { return false };
+                let Some(found) = self.search_enemy_xy_target(player, skill_id, at) else { return false };
+                let tracked = self.u(found).path_target_ref();
+                let caster = self.um(player);
+                caster.target = Some(found);
+                if let Some(path) = caster.path.dynamic.as_mut() {
+                    path.set_target(tracked);
+                }
+                found
+            }
+        };
         let row = self.skill_row(skill_id);
         let mut damage = Damage::default();
         let expansion = i32::from(self.st.rules.expansion);
@@ -1088,7 +1182,7 @@ impl Ctx<'_> {
             0 => true,
             2 => self.kick_start(unit, skill_id),
             3 => self.unsummon_start(unit),
-            4 => self.check_throwable_ammo(unit),
+            4 => self.check_throwable_ammo_for_skill(unit, Some(skill_id)),
             65 => self.throw_start(unit),
             67 if self.st.rules.uses_d2r34_rules() && skill_bar::native_frenzy(skill_id, &row) => self.bar_start(unit, skill_id, level),
             5 => self.u(unit).target.is_some(),
@@ -1328,7 +1422,7 @@ impl Ctx<'_> {
             self.calculate_mana_use(player, skill_id, level);
         }
         if row.decquant() {
-            self.remove_quantity_on_use(player);
+            self.consume_throwable_ammo(player, Some(skill_id));
         }
         if self.uses_d2r34_skill(&row) {
             let first = self.st.combat.seq_data.get(&player).copied().unwrap_or(0) == 0;
@@ -1539,7 +1633,7 @@ impl Ctx<'_> {
     /// Strafe checks ammunition, clamps nearby target count to the skill's arrow limits, stores
     /// the first target and consumes ammunition.
     fn strafe_start(&mut self, player: UnitId, skill_id: i32, level: i32) -> bool {
-        if !self.check_throwable_ammo(player) {
+        if !self.check_throwable_ammo_for_skill(player, Some(skill_id)) {
             return false;
         }
         let row = self.skill_row(skill_id);
@@ -1567,7 +1661,7 @@ impl Ctx<'_> {
         };
         let (kind, guid) = target.map_or((1, -1), |t| (self.u(t).kind as i32, self.u(t).guid as i32));
         self.set_skill_params(player, [count, kind, guid]);
-        self.remove_quantity_on_use(player);
+        self.consume_throwable_ammo(player, Some(skill_id));
         true
     }
 
@@ -2439,5 +2533,201 @@ mod gate_tests {
             assert_eq!(ctx.u(PLAYER).states.lists[list].timeout, now + 100);
             assert!(ctx.u(PLAYER).state(STATE_COOLDOWN));
         });
+    }
+
+    #[test]
+    fn offhand_throwable_matching_itypea_passes_ammo_check_and_consumes_offhand() {
+        const ITYPE_SWORD: i32 = 30;
+        const ITYPE_TAXE: i32 = 43;
+        const ITYPE_JAVE: i32 = 44;
+        let throw_row = SkillRow {
+            flags: 0x400 | 1,
+            itypea1: ITYPE_TAXE,
+            srvstfunc: 4,
+            srvdofunc: 2,
+            ..row(4, 2)
+        };
+        let plain_throw = SkillRow { flags: 0x400 | 1, itypea1: 0, srvstfunc: 4, srvdofunc: 2, ..row(4, 2) };
+        let mut a = area(RuntimeProfile::d2r34_classic_113c(), &[(7, throw_row), (8, plain_throw)], &[]);
+        let sword = Equipped {
+            guid: 101,
+            profile: WeaponProfile { types: vec![ITYPE_WEAPON, ITYPE_SWORD], ..Default::default() },
+            ..Default::default()
+        };
+        let taxe = |qty| Equipped {
+            guid: 102,
+            profile: WeaponProfile { throwable: true, stackable: true, types: vec![ITYPE_WEAPON, ITYPE_TAXE], ..Default::default() },
+            stats: [(cstat::QUANTITY, qty)].into(),
+            ..Default::default()
+        };
+        let jave = Equipped {
+            guid: 103,
+            profile: WeaponProfile { throwable: true, stackable: true, types: vec![ITYPE_WEAPON, ITYPE_JAVE], ..Default::default() },
+            stats: [(cstat::QUANTITY, 9)].into(),
+            ..Default::default()
+        };
+
+        a.st.combat.arms.insert(PLAYER, Arms { weapon: Some(sword.clone()), other: Some(taxe(5)), ..Default::default() });
+        a.with_ctx(|ctx| {
+            assert!(ctx.srv_start_skill(PLAYER, 7));
+            ctx.finish_skill_action(PLAYER, 7, 1, throw_row, true);
+            assert_eq!(ctx.st.combat.arms[&PLAYER].other.as_ref().unwrap().stat(cstat::QUANTITY), 4);
+            assert!(!ctx.srv_start_skill(PLAYER, 8));
+        });
+
+        a.st.combat.arms.insert(PLAYER, Arms { weapon: Some(sword), other: Some(taxe(0)), ..Default::default() });
+        assert!(!a.with_ctx(|ctx| ctx.srv_start_skill(PLAYER, 7)));
+
+        a.st.combat.arms.insert(PLAYER, Arms { weapon: Some(jave.clone()), other: Some(taxe(6)), ..Default::default() });
+        a.with_ctx(|ctx| {
+            assert!(ctx.srv_start_skill(PLAYER, 7));
+            ctx.finish_skill_action(PLAYER, 7, 1, throw_row, true);
+            assert_eq!(ctx.st.combat.arms[&PLAYER].weapon.as_ref().unwrap().stat(cstat::QUANTITY), 9);
+            assert_eq!(ctx.st.combat.arms[&PLAYER].other.as_ref().unwrap().stat(cstat::QUANTITY), 5);
+        });
+
+        // Mismatched mainhand javelin with no matching offhand must NOT validate or consume mainhand.
+        a.st.combat.arms.insert(PLAYER, Arms { weapon: Some(jave.clone()), other: None, ..Default::default() });
+        a.with_ctx(|ctx| {
+            assert!(!ctx.srv_start_skill(PLAYER, 7));
+            ctx.finish_skill_action(PLAYER, 7, 1, throw_row, true);
+            assert_eq!(ctx.st.combat.arms[&PLAYER].weapon.as_ref().unwrap().stat(cstat::QUANTITY), 9);
+        });
+
+        // Broken matching mainhand falls back to usable matching offhand.
+        let mut broken_taxe = taxe(4);
+        broken_taxe.guid = 104;
+        broken_taxe.broken = true;
+        a.st.combat.arms.insert(PLAYER, Arms { weapon: Some(broken_taxe), other: Some(taxe(6)), ..Default::default() });
+        a.with_ctx(|ctx| {
+            assert!(ctx.srv_start_skill(PLAYER, 7));
+            ctx.finish_skill_action(PLAYER, 7, 1, throw_row, true);
+            assert_eq!(ctx.st.combat.arms[&PLAYER].weapon.as_ref().unwrap().stat(cstat::QUANTITY), 4);
+            assert_eq!(ctx.st.combat.arms[&PLAYER].other.as_ref().unwrap().stat(cstat::QUANTITY), 5);
+        });
+
+        // Sparse itypea ([0, ITYPE_TAXE, 0]) and exclusion-only etypea ([0, ITYPE_JAVE]) via skill_rules.
+        use crate::item::ground::{Loot, LootData};
+        use crate::item::skill_select::SkillRule;
+        use crate::item::tables::ItemTables;
+        let mut loot_data = LootData::new(ItemTables::synthetic(Vec::new(), Vec::new(), Vec::new()));
+        loot_data.skill_rules = vec![SkillRule::default(); 10];
+        loot_data.skill_rules[7].itypea = [0, ITYPE_TAXE as i16, 0];
+        loot_data.skill_rules[8].etypea = [0, ITYPE_JAVE as i16];
+        a.st.loot = Some(Loot::new(std::sync::Arc::new(loot_data), 1));
+        a.st.combat.arms.insert(PLAYER, Arms { weapon: Some(jave), other: Some(taxe(3)), ..Default::default() });
+        a.with_ctx(|ctx| {
+            assert!(ctx.srv_start_skill(PLAYER, 7));
+            ctx.finish_skill_action(PLAYER, 7, 1, throw_row, true);
+            assert_eq!(ctx.st.combat.arms[&PLAYER].weapon.as_ref().unwrap().stat(cstat::QUANTITY), 9);
+            assert_eq!(ctx.st.combat.arms[&PLAYER].other.as_ref().unwrap().stat(cstat::QUANTITY), 2);
+
+            assert!(ctx.srv_start_skill(PLAYER, 8));
+            ctx.finish_skill_action(PLAYER, 8, 1, plain_throw, true);
+            assert_eq!(ctx.st.combat.arms[&PLAYER].weapon.as_ref().unwrap().stat(cstat::QUANTITY), 9);
+            assert_eq!(ctx.st.combat.arms[&PLAYER].other.as_ref().unwrap().stat(cstat::QUANTITY), 1);
+        });
+    }
+
+    #[test]
+    fn search_enemy_xy_acquires_closest_attackable_hostile_in_reach_on_point_cast() {
+        use crate::egress::frame::{Client, Game};
+        use crate::egress::vitals::PlayerVitals;
+        use crate::monster::live::{PlayerSpec, SpawnSpec};
+        use crate::monster::live_tests::fixture_rules;
+
+        let strike = SkillRow {
+            flags: 0x400 | (1 << 20) | SKILL_FLAG_SEARCH_ENEMY_XY,
+            anim: pmode::ATTACK1 as i32,
+            srvstfunc: 6,
+            srvdofunc: 2,
+            ..row(6, 2)
+        };
+        let no_search = SkillRow { flags: 0x400 | (1 << 20), anim: pmode::ATTACK1 as i32, ..strike };
+        let mut rules = fixture_rules();
+        rules.runtime_profile = RuntimeProfile::d2r34_classic_113c();
+        rules.class.flags2 |= 1 << crate::monster::tables::flag::IS_ATT;
+        let client_at = |client_no: i32, guid: u32, pos: (u32, u32)| Client {
+            client_no,
+            guid,
+            room: Some(0),
+            level: 1,
+            party_id: 0xFFFF,
+            unit: Some(PlayerVitals { position: pos, max_mana: MANA, mana: MANA, ..PlayerVitals::default() }),
+            ..Client::default()
+        };
+        let game = Game {
+            clients: vec![client_at(1, 10, (100, 100)), client_at(2, 11, (101, 100))],
+            ..Game::default()
+        };
+        let spec = |client: usize| PlayerSpec {
+            client,
+            strength: 20,
+            dexterity: 25,
+            armor_class: 0,
+            tohit: 0,
+            tohit_factor: 5,
+            seed: (0, 50),
+            vitality: 20,
+            energy: 15,
+            stats: &[],
+        };
+        let spawns = [
+            SpawnSpec { guid: 1001, x: 101, y: 100, seed: (1, 2), room: 0, class: None, creation_level: None },
+            SpawnSpec { guid: 1002, x: 99, y: 100, seed: (3, 4), room: 0, class: None, creation_level: None },
+        ];
+        let mut a = Area::new(rules, &game, &[spec(0), spec(1)], &spawns);
+        let mut skills = vec![SkillRow::default(); 9];
+        skills[7] = strike;
+        skills[8] = no_search;
+        a.st.combat.rules = Some(CombatRules { skills: skills.into(), ..Default::default() });
+        a.st.combat.set_player_skill(PLAYER, 7, 1);
+        a.st.combat.set_player_skill(PLAYER, 8, 1);
+        a.st.units[PLAYER as usize].set(cstat::MANA, MANA);
+        a.st.combat.left_skill.insert(PLAYER, 7);
+        a.st.combat.arms.insert(PLAYER, Arms::default());
+
+        a.player_skill_at(&game, 0, 102, 100);
+        assert_eq!(a.st.units[PLAYER as usize].target, Some(2));
+        assert_eq!(a.st.units[PLAYER as usize].mode, pmode::ATTACK1);
+        assert!(!a.st.units[PLAYER as usize].combat_queue.is_empty());
+
+        a.st.units[PLAYER as usize].target = None;
+        a.st.units[PLAYER as usize].mode = pmode::NEUTRAL;
+        a.player_skill_at(&game, 0, 98, 100);
+        assert_eq!(a.st.units[PLAYER as usize].target, Some(3));
+
+        a.st.units[PLAYER as usize].target = None;
+        a.st.units[PLAYER as usize].mode = pmode::NEUTRAL;
+        a.st.combat.left_skill.insert(PLAYER, 8);
+        a.player_skill_at(&game, 0, 102, 100);
+        assert_eq!(a.st.units[PLAYER as usize].target, None);
+        assert_eq!(a.st.units[PLAYER as usize].mode, pmode::NEUTRAL);
+
+        a.st.combat.left_skill.insert(PLAYER, 7);
+        a.st.units[2].pos = (112, 100);
+        a.st.units[3].pos = (112, 100);
+        a.player_skill_at(&game, 0, 112, 100);
+        assert_eq!(a.st.units[PLAYER as usize].target, None);
+        assert_eq!(a.st.units[PLAYER as usize].mode, pmode::NEUTRAL);
+
+        a.player_skill_at(&game, 0, 101, 100);
+        assert_eq!(a.st.units[PLAYER as usize].target, None);
+
+        a.st.units[2].pos = (101, 100);
+        a.st.units[2].mode = mode::DEAD;
+        a.player_skill_at(&game, 0, 101, 100);
+        assert_eq!(a.st.units[PLAYER as usize].target, None);
+
+        a.st.units[2].mode = mode::NEUTRAL;
+        a.st.combat.pal.unselectable.insert(2);
+        a.player_skill_at(&game, 0, 101, 100);
+        assert_eq!(a.st.units[PLAYER as usize].target, None);
+        a.st.combat.pal.unselectable.remove(&2);
+
+        a.st.units[2].pos = (102, 100);
+        *a.st.map.cell_at_mut(101, 100).unwrap() |= 0x804;
+        a.player_skill_at(&game, 0, 102, 100);
+        assert_eq!(a.st.units[PLAYER as usize].target, None);
     }
 }

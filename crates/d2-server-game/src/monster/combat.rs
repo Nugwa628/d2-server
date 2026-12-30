@@ -1040,6 +1040,8 @@ pub(crate) struct CombatState {
     /// The missile GUID counter.
     pub(crate) missile_counter: u32,
     pub(super) flights: BTreeMap<u32, Flight>,
+    tracked_outcomes: BTreeSet<u32>,
+    pub(crate) pending_outcomes: Vec<(RoomId, d2_gs::missile_outcomes::MissileOutcome)>,
     /// Native NextHit is shared across casters of the same skill.
     native_next_hit: BTreeMap<(i32, UnitId), u32>,
     /// Direct client sends of this frame (0x3E, 0x75, 0x5A), queued after the timer dispatch.
@@ -1128,6 +1130,7 @@ impl super::Area {
             if flight.room != Some(room) {
                 return true;
             }
+            combat.tracked_outcomes.remove(&guid);
             let at = cell(flight.fixed);
             if let Some(row) = combat.rules.as_ref().and_then(|rules| rules.missiles.get(flight.missile))
                 && row.collision
@@ -1257,6 +1260,8 @@ impl Default for CombatState {
             game_seed: crate::seed::streams::GameStream::new(Seed::from_words(0, 0)),
             missile_counter: 0,
             flights: BTreeMap::new(),
+            tracked_outcomes: BTreeSet::new(),
+            pending_outcomes: Vec::new(),
             native_next_hit: BTreeMap::new(),
             direct: Vec::new(),
             changed: Vec::new(),
@@ -2275,6 +2280,67 @@ pub(super) fn flush_direct(st: &mut State, game: &mut Game) {
     }
     if st.rules.runs_d2r_added_content() {
         st.combat.warlock.flush_successes(game);
+    }
+    flush_missile_outcomes(st, game);
+}
+
+fn outcome_room(st: &State, flight: &Flight) -> Option<RoomId> {
+    let shared_grid = !st.map_rooms && st.map.rooms.len() == 1;
+    if shared_grid {
+        flight.room.map(|_| flight.standalone_room as RoomId)
+    } else {
+        flight.room
+    }
+}
+
+fn flush_missile_outcomes(st: &mut State, game: &mut Game) {
+    const MAX_PER_CLIENT_FRAME: usize = 64;
+    let pending = std::mem::take(&mut st.combat.pending_outcomes);
+    if pending.is_empty() {
+        return;
+    }
+    for client in &mut game.clients {
+        if !client.missile_outcomes {
+            continue;
+        }
+        let visible: Vec<d2_gs::missile_outcomes::MissileOutcome> = pending
+            .iter()
+            .filter_map(|&(room, outcome)| {
+                let r = room as u32;
+                (client.room == Some(r) || client.adjacent_rooms.contains(&r)).then_some(outcome)
+            })
+            .collect();
+        if visible.is_empty() {
+            continue;
+        }
+        let selected = if visible.len() <= MAX_PER_CLIENT_FRAME {
+            visible
+        } else {
+            let mut selected_idx = Vec::with_capacity(MAX_PER_CLIENT_FRAME);
+            for (idx, outcome) in visible.iter().enumerate() {
+                if !matches!(outcome, d2_gs::missile_outcomes::MissileOutcome::Launch { .. }) {
+                    selected_idx.push(idx);
+                    if selected_idx.len() == MAX_PER_CLIENT_FRAME {
+                        break;
+                    }
+                }
+            }
+            if selected_idx.len() < MAX_PER_CLIENT_FRAME {
+                for (idx, outcome) in visible.iter().enumerate() {
+                    if matches!(outcome, d2_gs::missile_outcomes::MissileOutcome::Launch { .. }) {
+                        selected_idx.push(idx);
+                        if selected_idx.len() == MAX_PER_CLIENT_FRAME {
+                            break;
+                        }
+                    }
+                }
+            }
+            selected_idx.sort_unstable();
+            selected_idx.into_iter().map(|idx| visible[idx]).collect()
+        };
+        for frame in d2_gs::missile_outcomes::encode_batch_frames(&selected) {
+            client.queue_packet(&frame);
+        }
     }
 }
 
@@ -3355,7 +3421,39 @@ impl Ctx<'_> {
         if flight.has_path_footprint(&row, self.st.rules.runs_d2r_added_content()) {
             self.st.map.add_width(Some(room), origin.0, origin.1, row.size, COLLIDE_MISSILE);
         }
+        let launch_outcome = self.tracks_missile_outcomes(&flight, &row).then(|| {
+            let owner = missile_owner(self.st, flight.owner)?;
+            let owner_kind = match owner.kind {
+                UNIT_PLAYER => d2_gs::missile_outcomes::OWNER_PLAYER,
+                UNIT_MONSTER => d2_gs::missile_outcomes::OWNER_MONSTER,
+                _ => return None,
+            };
+            let outcome_room = outcome_room(self.st, &flight)?;
+            Some((
+                outcome_room,
+                d2_gs::missile_outcomes::MissileOutcome::Launch {
+                    guid,
+                    owner_kind,
+                    owner_guid: owner.guid,
+                    skill_id: flight.skill as u16,
+                    missile_id: id as u16,
+                    origin: (
+                        origin.0.clamp(0, u16::MAX as i32) as u16,
+                        origin.1.clamp(0, u16::MAX as i32) as u16,
+                    ),
+                    dir_q12: (
+                        flight.direction.0.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
+                        flight.direction.1.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
+                    ),
+                    pierce_budget: flight.stat(cstat::PIERCE_IDX).clamp(0, 4) as u8,
+                },
+            ))
+        }).flatten();
         self.st.combat.flights.insert(guid, flight);
+        if let Some((outcome_room, outcome)) = launch_outcome {
+            self.st.combat.tracked_outcomes.insert(guid);
+            self.st.combat.pending_outcomes.push((outcome_room, outcome));
+        }
         // Dispatch unique missile modifiers after any creation callback.
         if !self.st.combat.summon.defer_missile_umod {
             self.umod_dispatch_missile(player, guid);
@@ -3461,27 +3559,66 @@ impl Ctx<'_> {
         (profile, opposite)
     }
 
+    fn missile_skill_weapon_types(&self, row: &MissileRow, skill_id: i32) -> Option<([i32; 3], [i32; 2])> {
+        let skill = if skill_id > 0 { skill_id } else if row.skill > 0 { row.skill } else { skill_id };
+        let index = usize::try_from(skill).ok()?;
+        let (itypea, etypea) = match self.st.loot.as_ref().and_then(|l| l.data.skill_rules.get(index)) {
+            Some(rule) if rule.itypea.iter().any(|&t| t > 0) || rule.etypea.iter().any(|&t| t > 0) => {
+                (rule.itypea.map(i32::from), rule.etypea.map(i32::from))
+            }
+            _ => {
+                let itypea1 = self.combat_rules().and_then(|r| r.skills.get(index)).map_or(0, |s| s.itypea1);
+                ([itypea1, 0, 0], [0, 0])
+            }
+        };
+        (itypea.iter().any(|&t| t > 0) || etypea.iter().any(|&t| t > 0)).then_some((itypea, etypea))
+    }
+
+    pub(super) fn weapon_matches_skill_types(w: &Equipped, itypea: &[i32; 3], etypea: &[i32; 2]) -> bool {
+        let has_itype = itypea.iter().any(|&t| t > 0);
+        w.usable()
+            && !etypea.iter().any(|&t| t > 0 && w.profile.is_a(t))
+            && (!has_itype || itypea.iter().any(|&t| t > 0 && w.profile.is_a(t)))
+    }
+
+    fn player_missile_weapons(&self, player: UnitId, row: &MissileRow, skill_id: i32) -> (Option<u32>, Option<WeaponProfile>, Option<WeaponProfile>) {
+        let active = self.active_weapon_guid(player);
+        let arms = self.st.combat.arms.get(&player);
+        let right = arms.and_then(|a| a.weapon.as_ref());
+        let left = arms.and_then(|a| a.other.as_ref());
+        let (mut weapon, mut other) = match active {
+            Some(id) if right.is_some_and(|w| w.guid == id) => (right, left),
+            Some(id) if left.is_some_and(|w| w.guid == id) => (left, right),
+            _ => (None, None),
+        };
+        if let Some((itypea, etypea)) = self.missile_skill_weapon_types(row, skill_id) {
+            let matches = |w: &Equipped| Self::weapon_matches_skill_types(w, &itypea, &etypea);
+            if !weapon.is_some_and(matches) && other.is_some_and(matches) {
+                std::mem::swap(&mut weapon, &mut other);
+            }
+        }
+        let selected = weapon.map(|w| w.guid).or(active);
+        (selected, weapon.map(|w| w.profile.clone()), other.map(|w| w.profile.clone()))
+    }
+
     /// Compute damage from owner stats, equipment, seed, synergy formulas and optional parent
     /// missile.
     fn evaluate_for(&mut self, player: UnitId, row: &MissileRow, skill_id: i32, level: i32) -> (MissileDamage, Vec<&'static str>) {
+        use crate::item::stats::{WeaponStats, can_dual_wield, update_weapon_stats};
         use crate::monster::damage::DamageHost;
 
-        // A missile switches the active damage lists without resetting them after launch.
-        self.recalc_dual_wield_weapon_stats(player, 0);
-        let skill = row.damage_skill(skill_id).map(|s| self.skill_damage(player, s, level));
         let (weapon, other) = if self.u(player).kind == UNIT_MONSTER {
+            self.recalc_dual_wield_weapon_stats(player, 0);
             self.monster_missile_weapons(player)
         } else {
-            let arms = self.st.combat.arms.get(&player);
-            let right = arms.and_then(|a| a.weapon.as_ref());
-            let left = arms.and_then(|a| a.other.as_ref());
-            let (weapon, other) = match self.active_weapon_guid(player) {
-                Some(id) if right.is_some_and(|w| w.guid == id) => (right, left),
-                Some(id) if left.is_some_and(|w| w.guid == id) => (left, right),
-                _ => (None, None),
-            };
-            (weapon.map(|w| w.profile.clone()), other.map(|w| w.profile.clone()))
+            let (selected, weapon, other) = self.player_missile_weapons(player, row, skill_id);
+            // A missile switches the active damage lists without resetting them after launch.
+            if self.u(player).kind == UNIT_PLAYER && can_dual_wield(self.u(player).class_id) {
+                update_weapon_stats(self.st, player, WeaponStats::Damage { selected, reset: false });
+            }
+            (weapon, other)
         };
+        let skill = row.damage_skill(skill_id).map(|s| self.skill_damage(player, s, level));
         let bonus = weapon.as_ref().map_or([0; 3], |w| [0, self.item_bonus(player, w, 1), self.item_bonus(player, w, 2)]);
         let miss_code = self.combat_rules().map(|r| r.miss_code.clone()).unwrap_or_default();
         let (rows, skill_code) = self.combat_rules().map_or_else(Default::default, |r| (r.skills.clone(), r.skill_code.clone()));
@@ -3540,15 +3677,44 @@ impl Ctx<'_> {
         (damage, unported)
     }
 
+    fn tracks_missile_outcomes(&self, flight: &Flight, row: &MissileRow) -> bool {
+        if flight.velocity == 0 || row.collide_type == 0 || !(row.collide_kill || row.to_hit || row.srv_hit_func > 0) {
+            return false;
+        }
+        let Some(owner) = missile_owner(self.st, flight.owner) else {
+            return false;
+        };
+        owner.kind == UNIT_PLAYER
+            || (owner.kind == UNIT_MONSTER && crate::monster::ai::AiHost::alignment(self, owner.id) == 2)
+    }
+
     fn retire(&mut self, guid: u32, at: (i32, i32), why: Retire) {
         self.timers.cancel(TimerFamily::Missile, guid, 0);
+        let was_tracked = self.st.combat.tracked_outcomes.remove(&guid);
+        let mut wall_room = None;
         // A path can retire without a hit. Its last position can also be past the hit cell.
-        if let Some(flight) = self.st.combat.flights.remove(&guid)
-            && let Some(row) = self.st.combat.rules.as_ref().and_then(|r| r.missiles.get(flight.missile))
-            && (flight.has_path_footprint(row, self.st.rules.runs_d2r_added_content()) || (why == Retire::Town && row.collision))
-        {
-            let (x, y) = cell(flight.fixed);
-            self.st.map.remove_width(flight.room, x, y, row.size, COLLIDE_MISSILE);
+        if let Some(flight) = self.st.combat.flights.remove(&guid) {
+            if was_tracked && why == Retire::Wall {
+                wall_room = outcome_room(self.st, &flight);
+            }
+            if let Some(row) = self.st.combat.rules.as_ref().and_then(|r| r.missiles.get(flight.missile))
+                && (flight.has_path_footprint(row, self.st.rules.runs_d2r_added_content()) || (why == Retire::Town && row.collision))
+            {
+                let (x, y) = cell(flight.fixed);
+                self.st.map.remove_width(flight.room, x, y, row.size, COLLIDE_MISSILE);
+            }
+        }
+        if let Some(room) = wall_room {
+            self.st.combat.pending_outcomes.push((
+                room,
+                d2_gs::missile_outcomes::MissileOutcome::RetireWall {
+                    guid,
+                    cell: (
+                        at.0.clamp(0, u16::MAX as i32) as u16,
+                        at.1.clamp(0, u16::MAX as i32) as u16,
+                    ),
+                },
+            ));
         }
         let frame = self.now();
         self.st.combat.events.push(MissileEvent::Retire { frame, guid, cell: at, why });
@@ -3747,7 +3913,7 @@ impl Ctx<'_> {
                 continue;
             }
             if let Some(target) = self.missile_candidate(guid, &row, (x, y)) {
-                let (result, landed) = self.hits(guid, Some(target), false);
+                let (result, landed) = self.hits_at(guid, Some(target), false, Some((x, y)));
                 if result == 2 {
                     return self.retire(guid, (x, y), Retire::Hit { target, landed });
                 }
@@ -3802,9 +3968,8 @@ impl Ctx<'_> {
             self.hits(guid, None, true);
             return self.retire(guid, here, Retire::Expired);
         }
-        // Blizzard and Fissure controllers and quest effects can outlive a newly blocked center.
-        // Native area missiles handle units at the center in their pulse.
-        if (matches!(row.srv_do_func, 8 | 10 | 17 | 18 | 25 | 36) && row.collide_type == 0)
+        // Non-colliding stationary spawners and quest controllers outlive blocked cells.
+        if (matches!(row.srv_do_func, 1 | 8 | 10 | 15 | 17 | 18 | 25 | 28 | 36) && row.collide_type == 0)
             || self.native_area_missile(flight.missile, flight.skill, row.srv_do_func)
             || (self.st.rules.runs_d2r_added_content() && skill_fire::apocalypse_timer(&flight, row))
         {
@@ -3896,6 +4061,10 @@ impl Ctx<'_> {
     /// Result 1 keeps the missile and 2 removes it. Remaining pierces extend flight. A hit handler
     /// can override the removal flags.
     fn hits(&mut self, guid: u32, target: Option<UnitId>, force: bool) -> (i32, bool) {
+        self.hits_at(guid, target, force, None)
+    }
+
+    fn hits_at(&mut self, guid: u32, target: Option<UnitId>, force: bool, contact_cell: Option<(i32, i32)>) -> (i32, bool) {
         let Some(mut flight) = self.st.combat.flights.get(&guid).cloned() else { return (2, false) };
         let Some(row) = self.missile_row(flight.missile) else { return (2, false) };
         let owner = flight.owner;
@@ -3903,6 +4072,7 @@ impl Ctx<'_> {
         let mut kill_flags: u32 = if row.flags & 0x02 != 0 { 0 } else { 2 };
         let mut hit_result = 3;
         let mut landed = false;
+        let mut pierced = false;
         if let Some(t) = target {
             if row.next_hit && self.next_hit_blocked(&flight, self.u(t)) {
                 return (1, false);
@@ -3932,109 +4102,166 @@ impl Ctx<'_> {
                 let left = flight.stat(cstat::PIERCE_IDX);
                 if left != 0 {
                     hit_result = 2;
+                    pierced = true;
                     flight.stats.insert(cstat::PIERCE_IDX, left - 1);
                     self.st.combat.flights.insert(guid, flight.clone());
                 }
             }
         }
-        if row.collide_kill {
-            kill_flags |= 1;
-        }
-        let mut skip_hit = false;
-        if let Some(t) = target {
-            if row.to_hit && (!registered || !hit::roll_attack_hit(self, owner, t, flight.tohit, true)) {
-                self.mark_missile_hit(&flight, &row, Some(t));
-                // Dispatch event 0 to the target after a miss.
-                self.dispatch_sorc_events(0, t, skill_sor::Other::Missile(guid), None);
-                if !row.always_explode || row.srv_hit_func <= 0 {
-                    return (2, false);
-                }
-                return match self.missile_hit_function(guid, Some(t)) {
-                    Some(r) if r & 4 != 0 || flight.separate_contacts() => (1, false),
-                    Some(_) => (2, false),
-                    None => {
-                        self.unported(owner, "Missile server hit function");
-                        (2, false)
+        let fallback_room = outcome_room(self.st, &flight);
+        let fallback_cell = contact_cell.unwrap_or_else(|| cell(flight.fixed));
+        let tracked_contact = target.and_then(|t| {
+            if !self.st.combat.tracked_outcomes.contains(&guid) {
+                return None;
+            }
+            let unit = self.u(t);
+            let target_kind = match unit.kind {
+                UNIT_PLAYER => d2_gs::missile_outcomes::OWNER_PLAYER,
+                UNIT_MONSTER => d2_gs::missile_outcomes::OWNER_MONSTER,
+                _ => return None,
+            };
+            Some((target_kind, unit.guid))
+        });
+        let (result, landed, contact_landed, exploded) = 'resolve: {
+            if row.collide_kill {
+                kill_flags |= 1;
+            }
+            let mut skip_hit = false;
+            if let Some(t) = target {
+                if row.to_hit && (!registered || !hit::roll_attack_hit(self, owner, t, flight.tohit, true)) {
+                    self.mark_missile_hit(&flight, &row, Some(t));
+                    self.dispatch_sorc_events(0, t, skill_sor::Other::Missile(guid), None);
+                    let miss_result = if row.collide_kill { 2 } else { 1 };
+                    if !row.always_explode || row.srv_hit_func <= 0 {
+                        break 'resolve (miss_result, false, false, false);
                     }
-                };
+                    break 'resolve match self.missile_hit_function(guid, Some(t)) {
+                        Some(r) if r & 4 != 0 => (1, false, false, false),
+                        Some(r) => (
+                            if r & 1 == 0 || flight.separate_contacts() { 1 } else { 2 },
+                            false,
+                            false,
+                            true,
+                        ),
+                        None => {
+                            self.unported(owner, "Missile server hit function");
+                            (miss_result, false, false, false)
+                        }
+                    };
+                }
+                landed = true;
+            } else if !force && !row.always_explode {
+                skip_hit = true;
             }
-            landed = true;
-        } else if !force && !row.always_explode {
-            skip_hit = true;
-        }
-        if !skip_hit {
-            if hit_result & 2 != 0 {
-                self.mark_missile_hit(&flight, &row, target);
-            }
-            if hit_result & 2 != 0
-                && let Some(t) = target
-            {
-                // Dispatch event 0 to the target before the hit handler.
-                self.dispatch_sorc_events(0, t, skill_sor::Other::Missile(guid), None);
-            }
-            if hit_result & 2 != 0 && row.srv_hit_func > 0 {
-                match self.missile_hit_function(guid, target) {
-                    Some(r) => {
-                        kill_flags = r;
-                        if r & 4 != 0 {
-                            return (1, landed);
+            if !skip_hit {
+                if hit_result & 2 != 0 {
+                    self.mark_missile_hit(&flight, &row, target);
+                }
+                if hit_result & 2 != 0
+                    && let Some(t) = target
+                {
+                    // Dispatch event 0 to the target before the hit handler.
+                    self.dispatch_sorc_events(0, t, skill_sor::Other::Missile(guid), None);
+                }
+                if hit_result & 2 != 0 && row.srv_hit_func > 0 {
+                    match self.missile_hit_function(guid, target) {
+                        Some(r) => {
+                            kill_flags = r;
+                            if r & 4 != 0 {
+                                // Bit 4 passes a non-target without damaging it (e.g. Guided Arrow).
+                                break 'resolve (1, landed, false, false);
+                            }
+                        }
+                        None => self.unported(owner, "Missile server hit function"),
+                    }
+                    match self.st.combat.flights.get(&guid) {
+                        Some(f) => flight = f.clone(),
+                        None => break 'resolve (2, landed, landed, false),
+                    }
+                }
+                if kill_flags & 2 != 0
+                    && let Some(t) = target
+                {
+                    // A delayed Summit hit may arrive in the middle of a different attack.
+                    // Damage callbacks see the missile's skill without reselecting the aura.
+                    let auxiliary = self.st.rules.runs_d2r_added_content() && row.uses_d2r_schema()
+                        && matches!(flight.skill, 406 | 412 | 413 | 414)
+                        && missile_owner(self.st, owner).is_some_and(|u| u.kind == UNIT_MONSTER);
+                    let previous = auxiliary.then(|| self.st.combat.current_skill.insert(owner, flight.skill));
+                    let mut damage = self.missile_set_damage(&mut flight, Some(t));
+                    if row.srv_dmg_func > 0 {
+                        self.missile_damage_function(&mut flight, &row, t, &mut damage);
+                    }
+                    if self.hit_with_armor_reduction(owner, t, &mut damage, &row, &mut flight) {
+                        let frame = self.now();
+                        self.log(Event::Hit {
+                            frame,
+                            attacker: owner,
+                            victim: t,
+                            result: damage.result_flags,
+                            damage: damage.dmg_total,
+                            hit_class: damage.hit_class,
+                        });
+                    }
+                    // A callback that ended or replaced the attack owns that change.
+                    if let Some(saved) = previous && self.st.combat.current_skill.get(&owner) == Some(&flight.skill) {
+                        if let Some(skill) = saved {
+                            self.st.combat.current_skill.insert(owner, skill);
+                        } else {
+                            self.st.combat.current_skill.remove(&owner);
                         }
                     }
-                    None => self.unported(owner, "Missile server hit function"),
-                }
-                match self.st.combat.flights.get(&guid) {
-                    Some(f) => flight = f.clone(),
-                    None => return (2, landed),
-                }
-            }
-            if kill_flags & 2 != 0
-                && let Some(t) = target
-            {
-                // A delayed Summit hit may arrive in the middle of a different attack.
-                // Damage callbacks see the missile's skill without reselecting the aura.
-                let auxiliary = self.st.rules.runs_d2r_added_content() && row.uses_d2r_schema()
-                    && matches!(flight.skill, 406 | 412 | 413 | 414)
-                    && missile_owner(self.st, owner).is_some_and(|u| u.kind == UNIT_MONSTER);
-                let previous = auxiliary.then(|| self.st.combat.current_skill.insert(owner, flight.skill));
-                let mut damage = self.missile_set_damage(&mut flight, Some(t));
-                if row.srv_dmg_func > 0 {
-                    self.missile_damage_function(&mut flight, &row, t, &mut damage);
-                }
-                if self.hit_with_armor_reduction(owner, t, &mut damage, &row, &mut flight) {
-                    let frame = self.now();
-                    self.log(Event::Hit {
-                        frame,
-                        attacker: owner,
-                        victim: t,
-                        result: damage.result_flags,
-                        damage: damage.dmg_total,
-                        hit_class: damage.hit_class,
-                    });
-                }
-                // A callback that ended or replaced the attack owns that change.
-                if let Some(saved) = previous && self.st.combat.current_skill.get(&owner) == Some(&flight.skill) {
-                    if let Some(skill) = saved {
-                        self.st.combat.current_skill.insert(owner, skill);
-                    } else {
-                        self.st.combat.current_skill.remove(&owner);
+                    if self.st.combat.flights.contains_key(&guid) {
+                        self.st.combat.flights.insert(guid, flight);
                     }
                 }
-                if self.st.combat.flights.contains_key(&guid) {
-                    self.st.combat.flights.insert(guid, flight);
+            }
+            if (kill_flags & 1 != 0 || force) && hit_result & 1 != 0 {
+                // Forced hits and killing contacts clear the width even for a shared marker.
+                if let Some(f) = self.st.combat.flights.get(&guid) {
+                    let (room, at) = (f.room, cell(f.fixed));
+                    if room.is_some() {
+                        self.st.map.remove_width(room, at.0, at.1, row.size, COLLIDE_MISSILE);
+                    }
                 }
+                break 'resolve (2, landed, landed, false);
+            }
+            (1, landed, landed, false)
+        };
+        if let Some((target_kind, target_guid)) = tracked_contact {
+            let room = self.st.combat.flights.get(&guid)
+                .and_then(|f| outcome_room(self.st, f))
+                .or(fallback_room);
+            if let Some(room) = room {
+                let mut flags = 0u8;
+                if result == 2 {
+                    flags |= d2_gs::missile_outcomes::FLAG_STOPPED;
+                }
+                if contact_landed {
+                    flags |= d2_gs::missile_outcomes::FLAG_LANDED;
+                }
+                if result == 1 && pierced && contact_landed {
+                    flags |= d2_gs::missile_outcomes::FLAG_PIERCED;
+                }
+                if exploded {
+                    flags |= d2_gs::missile_outcomes::FLAG_EXPLODE;
+                }
+                self.st.combat.pending_outcomes.push((
+                    room,
+                    d2_gs::missile_outcomes::MissileOutcome::Contact {
+                        guid,
+                        target_kind,
+                        target_guid,
+                        cell: (
+                            fallback_cell.0.clamp(0, u16::MAX as i32) as u16,
+                            fallback_cell.1.clamp(0, u16::MAX as i32) as u16,
+                        ),
+                        flags,
+                    },
+                ));
             }
         }
-        if (kill_flags & 1 != 0 || force) && hit_result & 1 != 0 {
-            // Forced hits and killing contacts clear the width even for a shared marker.
-            if let Some(f) = self.st.combat.flights.get(&guid) {
-                let (room, at) = (f.room, cell(f.fixed));
-                if room.is_some() {
-                    self.st.map.remove_width(room, at.0, at.1, row.size, COLLIDE_MISSILE);
-                }
-            }
-            return (2, landed);
-        }
-        (1, landed)
+        (result, landed)
     }
 
     fn next_hit_blocked(&self, flight: &Flight, target: &Unit) -> bool {
@@ -5177,6 +5404,10 @@ pub(super) mod tests;
 mod summit_death_tests;
 
 #[cfg(test)]
+#[path = "missile_outcomes_tests.rs"]
+mod missile_outcomes_tests;
+
+#[cfg(test)]
 mod player_reveal_tests {
     use super::*;
     use crate::{
@@ -5404,5 +5635,213 @@ mod lob_wiring_tests {
         let row = MissileRow { vel: 24, vel_lev: 8, ..Default::default() };
         let (velocity, _) = missile_velocity(&row, 20, None, &UnitStates::default());
         assert_eq!(velocity, oracle::velocity(0x420, 0, 24, 8, 20));
+    }
+}
+
+#[cfg(test)]
+mod missile_rule_tests {
+    use super::*;
+    use crate::{
+        egress::{frame::Client, vitals::PlayerVitals},
+        item::{ground::{Loot, LootData}, skill_select::SkillRule, tables::ItemTables},
+        monster::{
+            live::{Area, PlayerSpec, SpawnSpec},
+            live_tests::fixture_rules,
+            tables::flag,
+        },
+        path::{CollisionMap, RoomGrid},
+    };
+
+    fn test_area(with_monster: bool) -> Area {
+        let client = Client {
+            guid: 11,
+            char_name: b"Tester".to_vec(),
+            class: 4,
+            unit: Some(PlayerVitals { position: (100, 100), ..PlayerVitals::default() }),
+            room: Some(0),
+            ..Client::default()
+        };
+        let game = Game { clients: vec![client], ..Game::default() };
+        let spec = PlayerSpec {
+            client: 0, strength: 100, dexterity: 100, armor_class: 0, tohit: 0, tohit_factor: 0,
+            seed: (5, 0), vitality: 10, energy: 10, stats: &[],
+        };
+        let mut map = CollisionMap::default();
+        map.add_room(RoomGrid::new(90, 90, 30, 30, false));
+        map.adjacent = vec![vec![0]];
+        let spawns: Vec<SpawnSpec> = if with_monster {
+            vec![SpawnSpec { guid: 1001, x: 101, y: 100, room: 0, seed: (1, 2), class: None, creation_level: None }]
+        } else {
+            Vec::new()
+        };
+        let mut rules = fixture_rules();
+        rules.class.flags2 |= 1 << flag::IS_ATT;
+        let mut area = Area::with_map(rules, vec![], &game, &[spec], &spawns, Default::default(), map);
+        area.st.units[0].class = 4;
+        area.st.units[0].class_id = 4;
+        area
+    }
+
+    #[test]
+    fn non_colliding_stationary_spawners_survive_adjacent_walls() {
+        let cases = [
+            (28, 3, 0, true, (104, 100), Retire::Expired),
+            (15, 1, 0, false, (103, 100), Retire::Expired),
+            (15, 3, 0, false, (104, 100), Retire::Expired),
+            (1, 1, 0, false, (103, 100), Retire::Expired),
+            (28, 3, 3, true, (104, 100), Retire::Wall),
+            (1, 1, 3, false, (103, 100), Retire::Wall),
+        ];
+        let child = MissileRow {
+            srv_do_func: 1,
+            vel: 16,
+            range: 5,
+            size: 1,
+            sub_missile: [-1; 3],
+            hit_sub_missile: [-1; 4],
+            ..Default::default()
+        };
+        for (srv_do_func, size, collide_type, collision, wall, expected) in cases {
+            let mut area = test_area(false);
+            let row = MissileRow {
+                srv_do_func,
+                vel: 0,
+                range: 3,
+                size,
+                collide_type,
+                collision,
+                param: [1, 19, 0, 0, 0],
+                sub_missile: [if srv_do_func == 15 { 1 } else { -1 }, -1, -1],
+                hit_sub_missile: [-1; 4],
+                ..Default::default()
+            };
+            area.st.combat.rules = Some(CombatRules { missiles: vec![row, child], ..Default::default() });
+            area.st.map.add_width(Some(0), wall.0, wall.1, 1, 4);
+            let args = skill_sor::missile_args(0, 0, 1, Some((103, 100)), (103, 100));
+            let guid = area.with_ctx(|ctx| ctx.creating_missile(0, &args)).unwrap();
+            area.with_ctx(|ctx| ctx.missile_step(guid));
+            if expected == Retire::Wall {
+                assert!(!area.st.combat.flights.contains_key(&guid), "func {srv_do_func}");
+                assert!(matches!(area.st.combat.events.last(), Some(MissileEvent::Retire { why: Retire::Wall, .. })));
+            } else {
+                assert_eq!(area.st.combat.flights[&guid].remaining, 2, "func {srv_do_func}");
+                area.with_ctx(|ctx| ctx.missile_step(guid));
+                assert_eq!(area.st.combat.flights[&guid].remaining, 1, "func {srv_do_func}");
+                area.with_ctx(|ctx| ctx.missile_step(guid));
+                assert!(!area.st.combat.flights.contains_key(&guid));
+                assert!(matches!(area.st.combat.events.last(), Some(MissileEvent::Retire { why: Retire::Expired, .. })));
+            }
+        }
+    }
+
+    #[test]
+    fn to_hit_miss_preserves_piercing_missiles_and_retires_colliding_ones() {
+        for collide_kill in [false, true] {
+            let mut area = test_area(true);
+            let row = MissileRow {
+                flags: 1,
+                srv_do_func: 1,
+                vel: 24,
+                range: 10,
+                size: 1,
+                collide_type: 3,
+                collide_kill,
+                to_hit: true,
+                sub_missile: [-1; 3],
+                hit_sub_missile: [-1; 4],
+                ..Default::default()
+            };
+            area.st.combat.rules = Some(CombatRules { missiles: vec![row], ..Default::default() });
+            // Seed 5 draws 99 on the first attack roll, above the 95% hit cap.
+            area.st.units[0].seed = Seed::from_initial(5);
+            let args = skill_sor::missile_args(0, 0, 1, Some((100, 100)), (110, 100));
+            let guid = area.with_ctx(|ctx| ctx.creating_missile(0, &args)).unwrap();
+            let result = area.with_ctx(|ctx| ctx.hits(guid, Some(1), false));
+            assert_eq!(result, (if collide_kill { 2 } else { 1 }, false));
+            assert_eq!(area.st.combat.flights[&guid].last_contact, Some(1));
+            if !collide_kill {
+                let seed_after_miss = area.st.units[0].seed.clone();
+                assert_eq!(area.with_ctx(|ctx| ctx.hits(guid, Some(1), false)), (1, false));
+                assert_eq!(area.st.units[0].seed, seed_after_miss);
+            }
+
+            let mut step_area = test_area(true);
+            step_area.st.combat.rules = Some(CombatRules { missiles: vec![row], ..Default::default() });
+            step_area.st.units[0].seed = Seed::from_initial(5);
+            let step_guid = step_area.with_ctx(|ctx| ctx.creating_missile(0, &args)).unwrap();
+            step_area.with_ctx(|ctx| ctx.missile_step(step_guid));
+            assert_eq!(step_area.st.combat.flights.contains_key(&step_guid), !collide_kill);
+            if collide_kill {
+                assert!(matches!(
+                    step_area.st.combat.events.last(),
+                    Some(MissileEvent::Retire { why: Retire::Hit { target: 1, landed: false }, .. })
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn evaluate_for_prefers_active_weapon_and_falls_back_to_matching_offhand() {
+        const ITYPE_MELEE_WEAPON: i32 = 46;
+        const ITYPE_THROWING_AXE: i32 = 44;
+        const ITYPE_THROWN: i32 = 48;
+        let mut area = test_area(false);
+        let melee = Equipped {
+            guid: 10,
+            profile: WeaponProfile {
+                str_bonus: 100,
+                dex_bonus: 0,
+                throwable: false,
+                types: vec![ITYPE_WEAPON, ITYPE_MELEE_WEAPON, 28],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let throwing = Equipped {
+            guid: 20,
+            profile: WeaponProfile {
+                str_bonus: 75,
+                dex_bonus: 75,
+                throwable: true,
+                types: vec![ITYPE_WEAPON, ITYPE_THROWN, ITYPE_THROWING_AXE],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        area.st.combat.arms.insert(0, Arms { weapon: Some(melee), other: Some(throwing), ..Default::default() });
+        area.st.units[0].set(cstat::MINDAMAGE, 10);
+        area.st.units[0].set(cstat::MAXDAMAGE, 20);
+        area.st.units[0].set(cstat::ITEM_THROW_MINDAMAGE, 50);
+        area.st.units[0].set(cstat::ITEM_THROW_MAXDAMAGE, 80);
+
+        let mut skills = vec![SkillRow::default(); 5];
+        skills[1].itypea1 = ITYPE_THROWING_AXE;
+        skills[3].itypea1 = ITYPE_WEAPON;
+        area.st.combat.rules = Some(CombatRules { skills: skills.into(), ..Default::default() });
+
+        let mut loot_data = LootData::new(ItemTables::synthetic(Vec::new(), Vec::new(), Vec::new()));
+        loot_data.skill_rules = vec![SkillRule::default(); 6];
+        loot_data.skill_rules[1].itypea = [ITYPE_THROWING_AXE as i16, 0, 0];
+        loot_data.skill_rules[2].itypea = [0, ITYPE_THROWING_AXE as i16, 0];
+        loot_data.skill_rules[3].itypea = [ITYPE_WEAPON as i16, 0, 0];
+        loot_data.skill_rules[5].itypea = [ITYPE_WEAPON as i16, 0, 0];
+        loot_data.skill_rules[5].etypea = [ITYPE_MELEE_WEAPON as i16, 0];
+        area.st.loot = Some(Loot::new(std::sync::Arc::new(loot_data), 1));
+
+        let row = MissileRow { src_damage: 128, skill: -1, ..Default::default() };
+        let (offhand_a1, _) = area.with_ctx(|ctx| ctx.evaluate_for(0, &row, 1, 1));
+        assert_eq!((offhand_a1.min, offhand_a1.max, offhand_a1.dmg_pct), (50 << 8, 80 << 8, 150));
+
+        let (offhand_a2, _) = area.with_ctx(|ctx| ctx.evaluate_for(0, &row, 2, 1));
+        assert_eq!((offhand_a2.min, offhand_a2.max, offhand_a2.dmg_pct), (50 << 8, 80 << 8, 150));
+
+        let (mainhand_match, _) = area.with_ctx(|ctx| ctx.evaluate_for(0, &row, 3, 1));
+        assert_eq!((mainhand_match.min, mainhand_match.max, mainhand_match.dmg_pct), (10 << 8, 20 << 8, 100));
+
+        let (unrestricted, _) = area.with_ctx(|ctx| ctx.evaluate_for(0, &row, 4, 1));
+        assert_eq!((unrestricted.min, unrestricted.max, unrestricted.dmg_pct), (10 << 8, 20 << 8, 100));
+
+        let (excluded_mainhand, _) = area.with_ctx(|ctx| ctx.evaluate_for(0, &row, 5, 1));
+        assert_eq!((excluded_mainhand.min, excluded_mainhand.max, excluded_mainhand.dmg_pct), (50 << 8, 80 << 8, 150));
     }
 }

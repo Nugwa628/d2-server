@@ -281,6 +281,7 @@ pub struct Connection<S> {
     pub(crate) difficulty_scaling: bool,
     pub(crate) mod_protocol: bool,
     pub(crate) wide_states: bool,
+    pub(crate) missile_outcomes: bool,
     /// The mod channels of a 1.14d seat; `None` for every other client.
     pub(crate) mod_channels: Option<Vec<u16>>,
     pub(crate) verified_login: Option<crate::realm_proof::VerifiedLogin>,
@@ -311,6 +312,7 @@ impl<S: Read + Write> Connection<S> {
             difficulty_scaling: false,
             mod_protocol: false,
             wide_states: false,
+            missile_outcomes: false,
             mod_channels: None,
             verified_login: None,
             _session_guard: None,

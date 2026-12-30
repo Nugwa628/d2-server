@@ -88,6 +88,8 @@ pub struct Client {
     pub data_profile: DataProfile,
     /// The peer accepted the wide state messages (`d2_gs::d2r::WIDE_STATES`).
     pub wide_states: bool,
+    /// The peer accepted missile outcome events (`d2_gs::d2r::MISSILE_OUTCOMES`).
+    pub missile_outcomes: bool,
     /// The seat plays with the 1.14d client.
     pub classic: bool,
     /// The position reports of a 1.14d seat.
@@ -197,6 +199,9 @@ impl Client {
 
     pub fn queue_packet(&mut self, bytes: &[u8]) {
         if !self.wide_states && d2_gs::unit_states::wide_state_header(bytes).is_some() {
+            return;
+        }
+        if !self.missile_outcomes && d2_gs::missile_outcomes::is_missile_outcomes_frame(bytes) {
             return;
         }
         self.queue.queue(bytes);

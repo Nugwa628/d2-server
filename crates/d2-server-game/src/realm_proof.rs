@@ -1000,15 +1000,14 @@ fn canonical_mod_digest<'a>(mut mods: Vec<(&'a str, &'a str)>) -> [u8; 32] {
     hasher.finalize().into()
 }
 
-/// The canonical digest of the mods a client reported (`entry.version`); empty (vanilla) equals an empty manifest's.
-/// The wide state answer is no mod, so the digest still equals the one the gateway signed.
+/// Canonical digest of the client's reported mods, excluding built-in core handshake entries so gateway-signed tickets stay compatible.
 #[cfg(feature = "quic")]
 pub fn canonical_mod_handshake_digest(handshake: &ModHandshake) -> [u8; 32] {
     canonical_mod_digest(
         handshake
             .mods
             .iter()
-            .filter(|entry| entry.mod_id != d2_gs::d2r::WIDE_STATES)
+            .filter(|entry| !d2_gs::d2r::is_core_handshake_mod(&entry.mod_id))
             .map(|entry| (entry.mod_id.as_str(), entry.version.as_str()))
             .collect(),
     )
@@ -1512,5 +1511,33 @@ mod tests {
         let reacquired = caps.try_acquire("HEROACCOUNT").unwrap();
         drop((other, reacquired));
         assert_eq!(caps.total(), 0);
+    }
+
+    #[cfg(feature = "quic")]
+    #[test]
+    fn core_handshake_mods_do_not_change_canonical_digest() {
+        let entry = |id: &str, version: &str| d2_gs::d2r::ClientModEntry {
+            mod_id: id.to_owned(),
+            version: version.to_owned(),
+        };
+        let base = ModHandshake { mods: vec![entry("example-mod", "1.0.0")], refusal_reason: None };
+        let with_missile_outcomes = ModHandshake {
+            mods: vec![
+                entry("example-mod", "1.0.0"),
+                entry(d2_gs::d2r::MISSILE_OUTCOMES, d2_gs::d2r::MISSILE_OUTCOMES_VERSION),
+            ],
+            refusal_reason: None,
+        };
+        let with_both = ModHandshake {
+            mods: vec![
+                entry(d2_gs::d2r::WIDE_STATES, d2_gs::d2r::WIDE_STATES_VERSION),
+                entry("example-mod", "1.0.0"),
+                entry(d2_gs::d2r::MISSILE_OUTCOMES, d2_gs::d2r::MISSILE_OUTCOMES_VERSION),
+            ],
+            refusal_reason: None,
+        };
+        let base_digest = canonical_mod_handshake_digest(&base);
+        assert_eq!(canonical_mod_handshake_digest(&with_missile_outcomes), base_digest);
+        assert_eq!(canonical_mod_handshake_digest(&with_both), base_digest);
     }
 }

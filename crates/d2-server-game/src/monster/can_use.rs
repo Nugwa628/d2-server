@@ -116,8 +116,9 @@ impl Ctx<'_> {
     /// Blood Mana checks life before the ordinary cast mana requirement.
     fn has_enough_mana_for_skill(&self, unit: UnitId, row: &SkillRow, level: i32) -> bool {
         let steps = (level - 1).max(0);
-        let cost = (i32::from(row.lvlmana).wrapping_mul(steps).wrapping_add(i32::from(row.mana)) as u32)
-            .wrapping_shl(row.manashift as u32 & 31) as i32;
+        let cost = ((i32::from(row.lvlmana).wrapping_mul(steps).wrapping_add(i32::from(row.mana)) as u32)
+            .wrapping_shl(row.manashift as u32 & 31) as i32)
+            .max(i32::from(row.minmana) * 256);
         let u = self.u(unit);
         if u.state(STATE_BLOOD_MANA) {
             return u.stat(STAT_HITPOINTS) >= cost;
@@ -204,5 +205,49 @@ impl Ctx<'_> {
         if let Some(client) = self.u(player).client {
             self.st.combat.direct.push((client, not_enough_mana_message()));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::monster::live_tests::kill_award_area;
+
+    #[test]
+    fn negative_lvlmana_clamps_usability_cost_to_minmana() {
+        const PLAYER: UnitId = 0;
+        const SKILL: i32 = 7;
+        let mut area = kill_award_area();
+        area.st.rules.states.flags.resize(160, 0);
+        let mut skills = vec![SkillRow::default(); SKILL as usize + 1];
+        skills[SKILL as usize] = SkillRow {
+            flags: 0x400,
+            mana: 8,
+            lvlmana: -2,
+            manashift: 8,
+            minmana: 5,
+            delay: -1,
+            global_delay: -1,
+            srvmissile: [-1; 4],
+            ..Default::default()
+        };
+        area.st.combat.rules = Some(CombatRules { skills: skills.into(), ..Default::default() });
+        area.st.combat.set_player_skill(PLAYER, SKILL, 4);
+
+        area.with_ctx(|ctx| {
+            let row = ctx.skill_row(SKILL);
+            ctx.um(PLAYER).set(cstat::MANA, 4 << 8);
+            assert_eq!(ctx.can_use_skill(PLAYER, SKILL), CANUSE_MANA);
+            assert!(!ctx.check_mana_for_cast(PLAYER, SKILL, &row, 4));
+            ctx.um(PLAYER).set(cstat::MANA, 5 << 8);
+            assert_eq!(ctx.can_use_skill(PLAYER, SKILL), CANUSE_OK);
+            assert!(ctx.check_mana_for_cast(PLAYER, SKILL, &row, 4));
+
+            ctx.set_state(PLAYER, STATE_BLOOD_MANA, true);
+            ctx.um(PLAYER).set(STAT_HITPOINTS, 4 << 8);
+            assert_eq!(ctx.can_use_skill(PLAYER, SKILL), CANUSE_MANA);
+            ctx.um(PLAYER).set(STAT_HITPOINTS, 5 << 8);
+            assert_eq!(ctx.can_use_skill(PLAYER, SKILL), CANUSE_OK);
+        });
     }
 }
