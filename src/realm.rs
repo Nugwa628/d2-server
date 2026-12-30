@@ -3272,56 +3272,17 @@ impl MultiPeerApplication for RealmApplication<'_> {
         client: crate::egress::frame::Client,
         bootstrap: &[ServerMessage],
         priming_at: Option<usize>,
-        queue_load: &dyn Fn(
-            &mut crate::egress::frame::Client,
-            &[ServerMessage],
-            Option<usize>,
-        ) -> io::Result<()>,
-    ) -> io::Result<()> {
-        let character = self.character(peer)?;
-        let unit_id = character
-            .unit_id
-            .ok_or_else(|| io::Error::other("live world admitted an unloaded character"))?;
-        let player = character.application.live_player(unit_id)?;
-        let native = matches!(character.application, Admission::Native(_));
-        let stash = character.application.stash().map(|s| s.value.clone());
-        let live = self
-            .live
-            .as_mut()
-            .ok_or_else(|| io::Error::other("realm game has no live world"))?;
-        // The host parks JoinAct until the build finished (`join_act_pending`), so this
-        // waits only for a caller that skipped that check.
-        let (enabled, creator) = live.zones.choice();
-        let world = live.install(&self.next_unit_id)?;
-        if native {
-            world.configure_terror_zones(enabled, creator);
-        }
-        world.admit(peer, client, &player, bootstrap, priming_at, queue_load)?;
-        if let Some(stash) = stash && let Err(error) = world.validate_shared_stash(peer, &stash) {
+        queue_load: multi_peer::QueueLoad<'_>,
+    ) -> Result<(), multi_peer::AdmitError> {
+        let entered = self.enter(peer, client, bootstrap, priming_at, queue_load);
+        if let Err(multi_peer::AdmitError::Rejected(_)) = &entered {
+            // A linked seat departs in `link_retire` with the image the hub already has.
             self.character_mut(peer)?.saves = None;
-            self.live_remove(peer, multi_peer::LiveDeparture::Dropped);
-            return Err(error);
-        }
-        if native {
-            let original = world.save_state(peer);
-            #[cfg(feature = "quic")]
-            {
-                let (level, xp, gold) = original.audit_vitals();
-                let stash_gold = self
-                    .character(peer)
-                    .ok()
-                    .and_then(|character| character.application.stash())
-                    .map_or(0, |stash| link_mode::shared_stash_total_gold(&stash.value));
-                self.link_seed_audit_baseline(peer, level, xp, gold, stash_gold);
-            }
-            if let Err(error) = self.character_mut(peer)?.application.establish_baseline(original) {
-                self.live_remove(peer, multi_peer::LiveDeparture::Dropped);
-                return Err(error);
+            if let Some(world) = self.live.as_mut().and_then(LiveRealm::installed) {
+                world.turn_away(peer);
             }
         }
-        #[cfg(feature = "quic")]
-        self.link_seat_live(peer, true);
-        Ok(())
+        entered
     }
 
     fn live_eof_reason(&self, peer: Peer) -> Option<u8> {
@@ -3582,6 +3543,58 @@ impl MultiPeerApplication for RealmApplication<'_> {
 }
 
 impl RealmApplication<'_> {
+    fn enter(
+        &mut self,
+        peer: Peer,
+        client: crate::egress::frame::Client,
+        bootstrap: &[ServerMessage],
+        priming_at: Option<usize>,
+        queue_load: multi_peer::QueueLoad<'_>,
+    ) -> Result<(), multi_peer::AdmitError> {
+        let character = self.character(peer)?;
+        let unit_id = character
+            .unit_id
+            .ok_or_else(|| io::Error::other("live world admitted an unloaded character"))?;
+        let player = character.application.live_player(unit_id).map_err(multi_peer::AdmitError::Rejected)?;
+        let native = matches!(character.application, Admission::Native(_));
+        let stash = character.application.stash().map(|s| s.value.clone());
+        let live = self
+            .live
+            .as_mut()
+            .ok_or_else(|| io::Error::other("realm game has no live world"))?;
+        // The host parks JoinAct until the build finished (`join_act_pending`), so this
+        // waits only for a caller that skipped that check.
+        let (enabled, creator) = live.zones.choice();
+        let world = live.install(&self.next_unit_id)?;
+        if native {
+            world.configure_terror_zones(enabled, creator);
+        }
+        world.admit(peer, client, &player, bootstrap, priming_at, queue_load)?;
+        if let Some(stash) = stash {
+            world.validate_shared_stash(peer, &stash).map_err(multi_peer::AdmitError::Rejected)?;
+        }
+        if native {
+            let original = world.save_state(peer);
+            #[cfg(feature = "quic")]
+            {
+                let (level, xp, gold) = original.audit_vitals();
+                let stash_gold = self
+                    .character(peer)
+                    .ok()
+                    .and_then(|character| character.application.stash())
+                    .map_or(0, |stash| link_mode::shared_stash_total_gold(&stash.value));
+                self.link_seed_audit_baseline(peer, level, xp, gold, stash_gold);
+            }
+            self.character_mut(peer)?
+                .application
+                .establish_baseline(original)
+                .map_err(multi_peer::AdmitError::Rejected)?;
+        }
+        #[cfg(feature = "quic")]
+        self.link_seat_live(peer, true);
+        Ok(())
+    }
+
     /// Whether the hub link owns this seat's saves.
     fn linked(&self, peer: Peer) -> bool {
         #[cfg(feature = "quic")]

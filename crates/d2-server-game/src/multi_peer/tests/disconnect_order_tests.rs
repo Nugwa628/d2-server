@@ -53,7 +53,7 @@ impl MultiPeerApplication for World {
         _: &[ServerMessage],
         _: Option<usize>,
         _: &dyn Fn(&mut Client, &[ServerMessage], Option<usize>) -> io::Result<()>,
-    ) -> io::Result<()> {
+    ) -> Result<(), AdmitError> {
         Ok(())
     }
 

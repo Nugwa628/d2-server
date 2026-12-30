@@ -290,9 +290,22 @@ pub(super) fn join_late(
     lease: u64,
     attach: impl FnOnce(&mut Fixture, u64, &str, Vec<u8>, Vec<u8>),
 ) -> (Peer, Vec<u8>) {
+    join_late_as(rig, lease, attach, |_| {})
+}
+
+/// Like `join_late`, with the character changed by `edit` first.
+fn join_late_as(
+    rig: &mut Rig<'_>,
+    lease: u64,
+    attach: impl FnOnce(&mut Fixture, u64, &str, Vec<u8>, Vec<u8>),
+    edit: impl FnOnce(&mut D2rSave),
+) -> (Peer, Vec<u8>) {
     let stash = Stash::empty_bytes();
     let mut source = DataRoot::native_d2r(std::env::var_os("D2_SERVER_TEST_DATA_D2R").unwrap()).open(true).unwrap();
     let bytes = native_starter::create_for_edition(&mut source, "Late", 4, 3, false, false, 1, 1).unwrap();
+    let mut save = D2rSave::parse_native(&bytes, rig.tables.save_tables()).unwrap();
+    edit(&mut save);
+    let bytes = save.encode_native(rig.tables.save_tables()).unwrap();
     attach(&mut rig.f, lease, "Late", bytes.clone(), stash.clone());
     let mut seat = seat_state(lease, &bytes);
     seat.last_stash = Some(stash);
@@ -335,38 +348,96 @@ fn a_player_still_in_the_world_is_never_saved_with_an_older_image() {
 /// A joiner whose connection ends before their character loads: the peer loop only retires them.
 #[test]
 fn a_joiner_who_drops_before_loading_does_not_stop_the_saves_of_the_others() {
-    const LATE: u64 = 3;
     with_two_players(|rig| {
-        // The seat of the player who drops must keep the hub's image byte for byte.
         let (late, bytes) = join_late(rig, LATE, attach_native);
-        rig.progress(0, 0x30);
-        rig.progress(1, 0x50);
+        late_leaves_unchanged_and_the_others_play_on(rig, late, &bytes);
+    });
+}
 
-        rig.app.retire(late).unwrap();
-        assert!(!rig.halted(), "the game was given up");
-        let group = next_group_with_stash(&mut rig.f, |_| Ok(true));
-        receipt_for(&mut rig.f, group.group_id);
-        assert_eq!(group.reason, SaveReason::Leave);
-        let own = group.seats.iter().find(|seat| seat.lease_id == LATE).expect("the seat of the joiner");
-        assert_eq!(own.char_image, bytes);
-        assert_eq!(group.seats.len(), 3);
+const LATE: u64 = 3;
 
-        for round in 0..3 {
-            rig.step();
-            rig.progress(0, 0x60 + round);
-            rig.progress(1, 0x70 + round);
-            rig.periodic();
-            let saved = rig.saved();
-            assert_eq!(saved.len(), 2);
-            assert_eq!((word(&saved[&HERO]), word(&saved[&MATE])), (0x60 + round, 0x70 + round));
-        }
-        let [hero, mate] = rig.peers;
-        for (peer, lease, word_saved) in [(hero, HERO, 0x62), (mate, MATE, 0x72)] {
-            rig.app.live_remove(peer, multi_peer::LiveDeparture::Left);
-            rig.app.save_on_cleanup(peer).unwrap();
-            assert_eq!(word(&rig.saved()[&lease]), word_saved);
-            rig.app.retire(peer).unwrap();
-        }
-        assert!(!rig.app.link.as_ref().unwrap().shared.is_aborted());
+fn late_leaves_unchanged_and_the_others_play_on(rig: &mut Rig<'_>, late: Peer, bytes: &[u8]) {
+    rig.progress(0, 0x30);
+    rig.progress(1, 0x50);
+
+    rig.app.retire(late).unwrap();
+    assert!(!rig.halted(), "the game was given up");
+    let group = next_group_with_stash(&mut rig.f, |_| Ok(true));
+    receipt_for(&mut rig.f, group.group_id);
+    assert_eq!(group.reason, SaveReason::Leave);
+    let own = group.seats.iter().find(|seat| seat.lease_id == LATE).expect("the seat of the joiner");
+    assert_eq!(own.char_image, bytes);
+    assert_eq!(group.seats.len(), 3);
+
+    for round in 0..3 {
+        rig.step();
+        rig.progress(0, 0x60 + round);
+        rig.progress(1, 0x70 + round);
+        rig.periodic();
+        let saved = rig.saved();
+        assert_eq!(saved.len(), 2);
+        assert_eq!((word(&saved[&HERO]), word(&saved[&MATE])), (0x60 + round, 0x70 + round));
+    }
+    let [hero, mate] = rig.peers;
+    for (peer, lease, word_saved) in [(hero, HERO, 0x62), (mate, MATE, 0x72)] {
+        rig.app.live_remove(peer, multi_peer::LiveDeparture::Left);
+        rig.app.save_on_cleanup(peer).unwrap();
+        assert_eq!(word(&rig.saved()[&lease]), word_saved);
+        rig.app.retire(peer).unwrap();
+    }
+    assert!(!rig.app.link.as_ref().unwrap().shared.is_aborted());
+}
+
+/// The order of the peer loop for a joiner whose save cannot enter the world: refused, then retired without a save.
+fn a_late_joiner_is_rejected(rig: &mut Rig<'_>, late: Peer, bytes: &[u8], queue_load: multi_peer::QueueLoad<'_>) {
+    let ApplicationLoad::ReadyGrouped(load) = rig.app.load(late).unwrap() else { panic!("native load") };
+    let (client, priming) = rig.app.egress_client(late).unwrap();
+    let entered = rig.app.live_admit(late, client, &load, priming, queue_load);
+    assert!(matches!(entered, Err(multi_peer::AdmitError::Rejected(_))), "{entered:?}");
+    assert!(rig.world().carried_units(late).is_empty(), "the rejected player is still in the world");
+    // A frame and a save of the others can pass before the connection ends.
+    rig.step();
+    rig.progress(0, 0x20);
+    rig.periodic();
+    let group = next_group_with_stash(&mut rig.f, |_| Ok(true));
+    receipt_for(&mut rig.f, group.group_id);
+    assert_eq!(group.seats.iter().find(|seat| seat.lease_id == LATE).unwrap().char_image, bytes);
+    late_leaves_unchanged_and_the_others_play_on(rig, late, bytes);
+}
+
+#[test]
+fn a_joiner_whose_items_overlap_departs_once_with_the_stored_image() {
+    with_two_players(|rig| {
+        let (late, bytes) = join_late_as(rig, LATE, attach_native, |save| {
+            let twin = save.items.player.items.iter().find(|r| r.item.stored.is_some()).unwrap().clone();
+            save.items.player.items.push(twin);
+            save.items.player.count += 1;
+        });
+        a_late_joiner_is_rejected(rig, late, &bytes, &queue_load_into);
+    });
+}
+
+#[test]
+fn a_joiner_refused_with_the_items_already_restored_departs_once_with_the_stored_image() {
+    with_two_players(|rig| {
+        let (late, bytes) = join_late(rig, LATE, attach_native);
+        a_late_joiner_is_rejected(rig, late, &bytes, &|_, _, _| Err(io::Error::other("no such stat")));
+    });
+}
+
+#[test]
+fn a_joiner_whose_stash_overlaps_departs_once_with_the_stored_image() {
+    with_two_players(|rig| {
+        let (late, bytes) = join_late(rig, LATE, attach_native);
+        let save = D2rSave::parse_native(&bytes, rig.tables.save_tables()).unwrap();
+        let mut item = save.items.player.items.into_iter().find(|r| r.item.stored.is_some()).unwrap();
+        item.item.mode = 0;
+        let stored = item.item.stored.as_mut().unwrap();
+        (stored.page, stored.x, stored.y) = (5, 0, 0);
+        let mut stash = Stash::empty();
+        stash.pages[0].items = vec![item.clone(), item];
+        let stash = stash.encode_native(rig.tables.save_tables()).unwrap();
+        rig.app.character_mut(late).unwrap().application.attach_stash(stash, Some(1)).unwrap();
+        a_late_joiner_is_rejected(rig, late, &bytes, &queue_load_into);
     });
 }
