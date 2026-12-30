@@ -313,7 +313,7 @@ impl LiveWorld {
     }
 
     /// Queue a transaction reply (0x2A) with the player's current gold balance.
-    fn npc_transaction(&mut self, index: usize, result: u8, unit: i32, trade_type: u8) {
+    pub(super) fn npc_transaction(&mut self, index: usize, result: u8, unit: i32, trade_type: u8) {
         let gold = self.npc_gold(index);
         self.npc_reply(index, &packets::transaction(result, gold, unit, trade_type));
     }
@@ -956,7 +956,8 @@ impl LiveWorld {
         let held = match buy_mode {
             price::BUY => npc.items.iter().find(|i| i.guid == item_guid).cloned(),
             price::GAMBLE => npc.proxy(player).and_then(|p| p.items.iter().find(|i| i.guid == item_guid).cloned()),
-            _ => npc.items.iter().chain(npc.proxies.iter().flat_map(|p| &p.items)).find(|i| i.guid == item_guid).cloned(),
+            // Any other type names no stock: neither another player's gamble items nor a free price.
+            _ => None,
         };
         let Some(store_item) = held else {
             return self.npc_transaction(index, result::ITEM_GONE, item_guid as i32, 0);
@@ -1893,7 +1894,8 @@ impl LiveWorld {
             (Some(npc), Some(with)) if with.guid == npc.guid && RESURRECT_CLASSES.contains(&npc.class) => {}
             _ => return self.npc_transaction(index, result::BAD_NPC, -1, 0),
         }
-        let Some((merc, level, _)) = self.area.npc_hireling(index) else {
+        // Only a dead hireling can be revived; a live one would be replaced and lose its items.
+        let Some((merc, level, true)) = self.area.npc_hireling(index) else {
             return self.npc_transaction(index, result::BAD_NPC, -1, 0);
         };
         let Some(who) = self.npc_who(index) else { return };

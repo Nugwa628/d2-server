@@ -786,6 +786,7 @@ fn mutates_hub(frame: &ControlFrame) -> bool {
         ControlFrame::GameOpen(_)
             | ControlFrame::SeatClaim { .. }
             | ControlFrame::SeatTake { .. }
+            | ControlFrame::SeatTakeDevice(_)
             | ControlFrame::Events { .. }
             | ControlFrame::Reply(_)
             | ControlFrame::Entitlements { .. }

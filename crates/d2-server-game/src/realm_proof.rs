@@ -40,6 +40,11 @@ use d2_gs::d2r::{
     CAP_REALM_PROOF, ModHandshake, ModManifest, Profile, ProofChallenge, ProofResult, ProofStatus,
     negotiate_server_with_proof_and_mods,
 };
+#[cfg(feature = "quic")]
+use d2_gs::{
+    d2r::negotiate_server_with_seat_proof_and_mods,
+    seat_proof::SeatChallenge,
+};
 use d2_realm_tls::{
     build_tls_server_config, export_server_channel_binding, load_pem_certs, load_pem_private_key,
 };
@@ -181,13 +186,82 @@ impl RealmProofVerifier for EmbeddedVmVerifier {
     }
 }
 
+/// What a test build calls itself; `None` in every other build.
+#[cfg(feature = "rig-proof")]
+pub const TEST_BUILD: Option<&str> = Some(d2_tickets::rig::NOTICE);
+#[cfg(not(feature = "rig-proof"))]
+pub const TEST_BUILD: Option<&str> = None;
+
+/// The verifier of every gate that the programs build.
+#[cfg(not(feature = "rig-proof"))]
+type GateVerifier = EmbeddedVmVerifier;
+#[cfg(feature = "rig-proof")]
+type GateVerifier = RigVerifier;
+
+/// TEST ONLY: takes made-up owner proofs (`d2_tickets::rig`) and no real one.
+#[cfg(feature = "rig-proof")]
+pub struct RigVerifier;
+
+#[cfg(feature = "rig-proof")]
+impl RigVerifier {
+    /// Takes the limit of the real verifier and ignores it.
+    pub fn new(_login_limit: Option<NonZeroUsize>) -> io::Result<Self> {
+        Ok(Self)
+    }
+}
+
+#[cfg(feature = "rig-proof")]
+impl RealmProofVerifier for RigVerifier {
+    fn run_challenge(
+        &self,
+        exporter: [u8; 32],
+        ttl: Duration,
+        exchange: &mut dyn FnMut(
+            [u8; 32],
+            &mut dyn FnMut(&[u8], &[u8], &[u8]) -> Result<VerifiedLogin, u32>,
+        ) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let mut nonce = [0; 32];
+        for half in nonce.chunks_exact_mut(16) {
+            half.copy_from_slice(&d2_tickets::generate_nonce().map_err(io::Error::other)?);
+        }
+        let deadline = Instant::now() + ttl;
+        let mut consumed = false;
+        let mut authorize = |proof: &[u8], token: &[u8], machine_hash: &[u8]| {
+            if std::mem::replace(&mut consumed, true) {
+                return Err(bnet_crypt_vm::STATUS_INVALID);
+            }
+            if Instant::now() >= deadline {
+                return Err(bnet_crypt_vm::STATUS_EXPIRED);
+            }
+            d2_tickets::rig::verify(&nonce, &exporter, proof, token, machine_hash)
+                .map(|login| VerifiedLogin {
+                    entitlements: login.entitlements,
+                    user_hash: login.user_hash,
+                })
+                .ok_or(bnet_crypt_vm::STATUS_INVALID_SIGNATURE)
+        };
+        exchange(nonce, &mut authorize)
+    }
+}
+
 /// Tracks active verified sessions by `user_hash`.
 ///
 /// Policy: at most one active D2GS session per `user_hash`; newcomers arriving while an active
 /// session exists are rejected with [`ProofStatus::DuplicateIdentity`].
+///
+/// With the `quic` feature the ticket's `identity_ref` counts too: a 1.14d seat has no `user_hash`, and it must not
+/// play beside a D2R client of the same account.
 #[derive(Default)]
 pub struct SessionRegistry {
-    active: Mutex<HashSet<[u8; 32]>>,
+    active: Mutex<ActiveIdentities>,
+}
+
+#[derive(Default)]
+struct ActiveIdentities {
+    user_hashes: HashSet<[u8; 32]>,
+    #[cfg(feature = "quic")]
+    identity_refs: HashSet<[u8; 16]>,
 }
 
 impl SessionRegistry {
@@ -198,10 +272,18 @@ impl SessionRegistry {
     /// Atomically claim the active-session slot for `user_hash`. Returns `None` if already active.
     pub fn try_acquire(self: &Arc<Self>, user_hash: [u8; 32]) -> Option<ActiveSessionGuard> {
         let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
-        if active.insert(user_hash) {
+        #[cfg(feature = "quic")]
+        let identity_ref = d2_tickets::identity_ref_from_user_hash(&user_hash);
+        #[cfg(feature = "quic")]
+        if !active.identity_refs.insert(identity_ref) {
+            return None;
+        }
+        if active.user_hashes.insert(user_hash) {
             Some(ActiveSessionGuard {
                 registry: Arc::clone(self),
-                user_hash,
+                user_hash: Some(user_hash),
+                #[cfg(feature = "quic")]
+                identity_ref,
                 _slot: None,
             })
         } else {
@@ -209,29 +291,49 @@ impl SessionRegistry {
         }
     }
 
+    /// [`Self::try_acquire`] for a seat that proved a session key, which has no `user_hash`.
+    #[cfg(feature = "quic")]
+    pub fn try_acquire_identity(self: &Arc<Self>, identity_ref: [u8; 16]) -> Option<ActiveSessionGuard> {
+        let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        active.identity_refs.insert(identity_ref).then(|| ActiveSessionGuard {
+            registry: Arc::clone(self),
+            user_hash: None,
+            identity_ref,
+            _slot: None,
+        })
+    }
+
     pub fn is_active(&self, user_hash: &[u8; 32]) -> bool {
         self.active
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+            .user_hashes
             .contains(user_hash)
     }
 
     pub fn active_count(&self) -> usize {
-        self.active.lock().unwrap_or_else(|e| e.into_inner()).len()
+        let active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        #[cfg(feature = "quic")]
+        return active.identity_refs.len();
+        #[cfg(not(feature = "quic"))]
+        active.user_hashes.len()
     }
 }
 
 /// RAII lease releasing a `user_hash` from [`SessionRegistry`] when its D2GS connection drops.
 pub struct ActiveSessionGuard {
     registry: Arc<SessionRegistry>,
-    user_hash: [u8; 32],
+    /// `None` for a seat that proved a session key.
+    user_hash: Option<[u8; 32]>,
+    #[cfg(feature = "quic")]
+    identity_ref: [u8; 16],
     // Released with the session so a QUIC connection holds its source-prefix slot for its whole life.
     _slot: Option<ConnectionSlot>,
 }
 
 impl ActiveSessionGuard {
-    pub const fn user_hash(&self) -> &[u8; 32] {
-        &self.user_hash
+    pub const fn user_hash(&self) -> Option<&[u8; 32]> {
+        self.user_hash.as_ref()
     }
 
     #[cfg(feature = "quic")]
@@ -244,7 +346,11 @@ impl ActiveSessionGuard {
 impl Drop for ActiveSessionGuard {
     fn drop(&mut self) {
         let mut active = self.registry.active.lock().unwrap_or_else(|e| e.into_inner());
-        active.remove(&self.user_hash);
+        if let Some(user_hash) = &self.user_hash {
+            active.user_hashes.remove(user_hash);
+        }
+        #[cfg(feature = "quic")]
+        active.identity_refs.remove(&self.identity_ref);
     }
 }
 
@@ -454,6 +560,16 @@ impl BanList {
             .contains(user_hash)
     }
 
+    /// Whether a banned account's `identity_ref` is `identity_ref`: the ban of a seat without a `user_hash`.
+    #[cfg(feature = "quic")]
+    pub fn is_identity_banned(&self, identity_ref: &[u8; 16]) -> bool {
+        self.banned
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|user_hash| d2_tickets::identity_ref_from_user_hash(user_hash) == *identity_ref)
+    }
+
     pub fn len(&self) -> usize {
         self.banned.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
@@ -502,7 +618,7 @@ impl RealmProofGate {
             .map_err(|msg| io::Error::new(ErrorKind::InvalidInput, msg))?;
         let tls_config = build_tls_server_config(certs, key)
             .map_err(|msg| io::Error::new(ErrorKind::InvalidInput, msg))?;
-        let verifier = Arc::new(EmbeddedVmVerifier::new(login_limit)?);
+        let verifier = Arc::new(GateVerifier::new(login_limit)?);
         let bans = match bans_path {
             Some(path) => Arc::new(BanList::from_file(path)?),
             None => Arc::new(BanList::new()),
@@ -548,7 +664,7 @@ impl RealmProofGate {
         login_limit: NonZeroUsize,
         require_rotw_dlc: bool,
     ) -> Self {
-        let verifier = EmbeddedVmVerifier::new(Some(login_limit)).expect("the bundled bnet-crypt-vm image loads");
+        let verifier = GateVerifier::new(Some(login_limit)).expect("the bundled bnet-crypt-vm image loads");
         Self::quic_with_verifier(
             Arc::new(verifier),
             Arc::new(SessionRegistry::new()),
@@ -755,17 +871,12 @@ impl RealmProofGate {
                 stop,
                 deadline,
             };
-            negotiate_server_with_proof_and_mods(
-                &mut io_stream,
-                profile,
-                &challenge,
-                |pres| {
-                    let authorized = authorize(&pres.proof, &pres.token, &pres.machine_hash);
-                    self.verdict(authorized, &mut admitted)
-                },
-                manifest,
-            )
-            .map(|(_, handshake)| negotiated = Some(handshake))
+            let verify = |pres: &d2_gs::d2r::ProofPresentation| {
+                let authorized = authorize(&pres.proof, &pres.token, &pres.machine_hash);
+                self.verdict(authorized, &mut admitted)
+            };
+            negotiate_server_with_proof_and_mods(&mut io_stream, profile, &challenge, verify, manifest)
+                .map(|(_, handshake)| negotiated = Some(handshake))
         });
         if let Err(err) = negotiation {
             drain_rejection(stream, &err, deadline);
@@ -781,22 +892,85 @@ impl RealmProofGate {
         stream.set_write_timeout(None)?;
         let manifest_digest = canonical_mod_handshake_digest(&mod_handshake);
         Ok(QuicAdmission {
-            login,
+            login: Some(login),
             session_guard,
             mod_handshake,
             manifest_digest,
         })
     }
+
+    /// Authenticates the 1.14d seat of a verified `ticket` that names `session_key`: one signature over a fresh nonce,
+    /// this connection's exporter and the whole ticket. The bans and the one-session rule apply by `identity_ref`.
+    #[cfg(feature = "quic")]
+    #[expect(clippy::too_many_arguments, reason = "the inputs of one negotiation")]
+    pub(crate) fn authenticate_classic_seat(
+        &self,
+        stream: &mut PeerStream,
+        conn: &d2_transport::quic::QuicConn,
+        profile: Profile,
+        manifest: &ModManifest,
+        (ticket, session_key, identity_ref): (&[u8], &[u8; 32], [u8; 16]),
+        stop: &StopHandle,
+        deadline: Instant,
+    ) -> io::Result<QuicAdmission> {
+        let mut binding = d2_tickets::ProofBinding { exporter: conn.channel_binding()?, nonce: [0; 32] };
+        for half in binding.nonce.as_chunks_mut::<16>().0 {
+            *half = d2_tickets::generate_nonce().map_err(io::Error::other)?;
+        }
+        let previous_read = stream.read_timeout()?;
+        let challenge = SeatChallenge { ttl_secs: self.ttl_secs, nonce: binding.nonce };
+        let expires = Instant::now() + Duration::from_secs(u64::from(self.ttl_secs));
+        let mut admitted = None;
+        let negotiation = negotiate_server_with_seat_proof_and_mods(
+            &mut PeerDeadline { stream: &mut *stream, stop, deadline: deadline.min(expires) },
+            profile,
+            &challenge,
+            |proof| {
+                if d2_tickets::verify_seat_proof(session_key, &proof.signature, &binding, ticket).is_err() {
+                    return ProofResult::rejected(ProofStatus::InvalidProof, "the seat proof does not fit the ticket");
+                }
+                if self.bans.is_identity_banned(&identity_ref) {
+                    return ProofResult::rejected(ProofStatus::InvalidProof, "account is banned from this realm");
+                }
+                match self.sessions.try_acquire_identity(identity_ref) {
+                    Some(guard) => {
+                        admitted = Some(guard);
+                        ProofResult::accepted()
+                    }
+                    None => ProofResult::rejected(
+                        ProofStatus::DuplicateIdentity,
+                        "account already has an active session",
+                    ),
+                }
+            },
+            manifest,
+        );
+        let mod_handshake = match negotiation {
+            Ok(handshake) => handshake,
+            Err(err) => {
+                drain_rejection(stream, &err, deadline);
+                return Err(err);
+            }
+        };
+        let session_guard =
+            admitted.ok_or_else(|| io::Error::new(ErrorKind::PermissionDenied, "seat proof accepted without a session"))?;
+        stream.set_read_timeout(previous_read)?;
+        stream.set_write_timeout(None)?;
+        let manifest_digest = canonical_mod_handshake_digest(&mod_handshake);
+        Ok(QuicAdmission { login: None, session_guard, mod_handshake, manifest_digest })
+    }
 }
 
-/// A QUIC peer that passed the native proof: its login, the session lease, and the negotiated mods.
+/// A QUIC peer that passed the proof its ticket asks for: its login, the session lease, and the negotiated mods.
 #[cfg(feature = "quic")]
 pub struct QuicAdmission {
-    pub login: VerifiedLogin,
+    /// `None` when the peer proved the session key of its ticket.
+    pub login: Option<VerifiedLogin>,
     /// Held on the connection for the whole session, never dropped at the end of admission.
     pub session_guard: ActiveSessionGuard,
     pub mod_handshake: ModHandshake,
-    /// [`canonical_mod_handshake_digest`] of `mod_handshake`.
+    /// [`canonical_mod_handshake_digest`] of `mod_handshake`; for a 1.14d seat, which is offered only part of the mods,
+    /// the digest of the node's whole manifest.
     pub manifest_digest: [u8; 32],
 }
 
@@ -1181,6 +1355,7 @@ fn pump_tls_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sha2::{Digest, Sha256};
 
     fn caps(limit: usize) -> Arc<ConnectionCaps> {
         Arc::new(ConnectionCaps::new(NonZeroUsize::new(limit).unwrap()))
@@ -1232,6 +1407,51 @@ mod tests {
         assert_eq!(caps.count(ip("192.0.2.2")), 1);
         drop(other);
         assert_eq!(caps.total(), 0);
+    }
+
+    /// Runs one challenge of the verifier that real gates get and answers it `attempts` times with a made-up owner.
+    fn made_up_owner(attempts: usize, exporter_seen_by_client: [u8; 32]) -> Vec<Result<VerifiedLogin, u32>> {
+        let mut results = Vec::new();
+        GateVerifier::new(None)
+            .unwrap()
+            .run_challenge([1; 32], Duration::from_secs(30), &mut |nonce, authorize| {
+                let token = [&b"RIGP\x01"[..], &5u32.to_le_bytes(), b"\x07rig-one"].concat();
+                let machine_hash = [0x52; 20];
+                // Written out, so that a build without the feature is asked with a proof the test build would take.
+                let mut made = Sha256::new();
+                made.update(b"d2-rig-proof/v1\0");
+                made.update(nonce);
+                made.update(exporter_seen_by_client);
+                made.update(Sha256::digest(&token));
+                made.update(machine_hash);
+                let mut proof = made.finalize().to_vec();
+                proof.resize(4125, 0);
+                #[cfg(feature = "rig-proof")]
+                {
+                    let same = d2_tickets::rig::present("rig-one", 5, &nonce, &exporter_seen_by_client).unwrap();
+                    assert_eq!((&same.token, same.machine_hash, &same.proof), (&token, machine_hash, &proof));
+                }
+                for _ in 0..attempts {
+                    results.push(authorize(&proof, &token, &machine_hash));
+                }
+                Ok(())
+            })
+            .unwrap();
+        results
+    }
+
+    #[test]
+    fn only_a_test_build_takes_a_made_up_owner_and_only_once_and_on_its_own_connection() {
+        let results = made_up_owner(2, [1; 32]);
+        assert_eq!(results[0].is_ok(), cfg!(feature = "rig-proof"));
+        assert!(results[1].is_err());
+        assert!(made_up_owner(1, [2; 32])[0].is_err());
+        #[cfg(feature = "rig-proof")]
+        assert_eq!(
+            results[0],
+            Ok(VerifiedLogin { entitlements: 5, user_hash: d2_tickets::rig::user_hash("rig-one") })
+        );
+        assert_eq!(TEST_BUILD.is_some(), cfg!(feature = "rig-proof"));
     }
 
     #[test]

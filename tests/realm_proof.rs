@@ -462,6 +462,12 @@ fn ban_list_by_user_hash_rejects_banned_and_allows_unbanned() {
     writeln!(tmp.as_file(), "# Banned realm accounts\n\n{hex}  # abuse\n").unwrap();
     let bans = Arc::new(BanList::from_file(tmp.path()).unwrap());
     assert!(bans.is_banned(&user_hash));
+    #[cfg(feature = "quic")]
+    {
+        use d2_tickets::{identity_ref_from_classic, identity_ref_from_user_hash};
+        assert!(bans.is_identity_banned(&identity_ref_from_user_hash(&user_hash)));
+        assert!(!bans.is_identity_banned(&identity_ref_from_classic("somebody")));
+    }
 
     let server = TestServer::start(
         ScriptedVerifier::fixed(Ok(VerifiedLogin {

@@ -282,6 +282,8 @@ pub struct Connection<S> {
     pub(crate) mod_protocol: bool,
     pub(crate) wide_states: bool,
     pub(crate) missile_outcomes: bool,
+    /// The mod channels of a 1.14d seat; `None` for every other client.
+    pub(crate) mod_channels: Option<Vec<u16>>,
     pub(crate) verified_login: Option<crate::realm_proof::VerifiedLogin>,
     pub(crate) _session_guard: Option<crate::realm_proof::ActiveSessionGuard>,
     pub(crate) _connection_slot: Option<crate::realm_proof::ConnectionSlot>,
@@ -311,6 +313,7 @@ impl<S: Read + Write> Connection<S> {
             mod_protocol: false,
             wide_states: false,
             missile_outcomes: false,
+            mod_channels: None,
             verified_login: None,
             _session_guard: None,
             _connection_slot: None,
@@ -493,7 +496,7 @@ impl<S: Read + Write> Connection<S> {
             Some(CONTROL) if self.before_load != 0 => return Err(io::Error::new(
                 io::ErrorKind::InvalidData, "stash request buffered before load",
             )),
-            Some(CHUNK | CONTROL) if self.shared_stash => {
+            Some(CHUNK | CONTROL) if self.shared_stash && self.mod_channels.is_none() => {
                 let Some(size) = frame_len(&self.input)? else { return Ok(None) };
                 self.frame.clear();
                 self.frame.extend(self.input.drain(..size));

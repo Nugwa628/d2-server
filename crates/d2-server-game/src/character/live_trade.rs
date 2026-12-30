@@ -22,9 +22,12 @@ use crate::{
         paired_trade::{DEFAULT_TICK_ORIGIN, PairedTrade, TradeItems, Trader},
     },
     item::{
+        cube::PAGE_CUBE,
+        generate::mode,
         ground::Loot,
         pickable::{Pickable, check_if_pickable},
         pickup::Picker,
+        save::PAGE_STASH,
         trade::{TradeGate, TradeRequest},
     },
     monster::live::{Area, stat},
@@ -296,6 +299,46 @@ impl LiveWorld {
                 .and_then(|loot| loot.inventories.iter().find(|inventory| inventory.client == index))
                 .and_then(|inventory| inventory.interact)
         })
+    }
+
+    /// Whether an item request reaches into the stash or the cube while that one is closed. The player opens them by
+    /// interacting with the stash or the cube, and the client offers those pages only then.
+    pub(super) fn reaches_closed_storage(&self, index: usize, packet: &[u8]) -> bool {
+        let Some(inventory) = self.area.st.loot.as_ref().and_then(|loot| loot.inventories.iter().find(|i| i.client == index)) else {
+            return false;
+        };
+        let stash = self.stash_open(index);
+        let closed = |page: u8| match page {
+            PAGE_STASH => !stash,
+            PAGE_CUBE => !(stash && inventory_has_horadric_cube(inventory) || cube_open(inventory, stash)),
+            _ => false,
+        };
+        let word = |at: usize| packet.get(at..at + 4).map(|bytes| u32::from_le_bytes(bytes.try_into().expect("four bytes")));
+        let stored = |at: usize| {
+            word(at).is_some_and(|guid| {
+                inventory.items.iter().any(|item| item.guid == guid && item.mode == mode::CONTAINER && closed(item.page))
+            })
+        };
+        // Only the fields that name an item: a cell, slot or NPC can have the same number.
+        match packet[0] {
+            0x18 => word(13).and_then(|page| u8::try_from(page).ok()).is_some_and(closed),
+            0x19 | 0x20 | 0x4C => stored(1),
+            0x1F | 0x33 => stored(5),
+            // A repair of everything worn names no item.
+            0x35 => word(13).is_none_or(|flags| flags & 0x8000_0000 == 0) && stored(5),
+            0x21 | 0x27..=0x2A => stored(1) || stored(5),
+            _ => false,
+        }
+    }
+
+    /// Whether the player has the stash open, in town.
+    fn stash_open(&self, index: usize) -> bool {
+        let Some(act) = self.acts[usize::from(self.client_act(index))].as_ref() else { return false };
+        let (world, map) = (&act.world, &self.area.st.map);
+        world.interact_info(index).and_then(|guid| world.object(guid)).is_some_and(|object| object.class == STASH_CLASS)
+            && self.area.st.units.iter().find(|unit| unit.client == Some(index)).is_some_and(|unit| {
+                unit.room.is_some_and(|room| map.room_in_town(map.room_at_near(Some(room as usize), unit.pos.0, unit.pos.1)))
+            })
     }
 
     fn stash_cube_ready(&self, index: usize, guid: u32) -> bool {
@@ -723,6 +766,14 @@ enum ButtonAction {
 
 fn inventory_has_horadric_cube(inventory: &crate::item::pickup::Inventory) -> bool {
     inventory.items.iter().any(|item| item.code == CUBE_CODE)
+}
+
+/// Whether the cube the player opened is one they carry. One that lies in the stash closes with it.
+fn cube_open(inventory: &crate::item::pickup::Inventory, stash_open: bool) -> bool {
+    matches!(inventory.interact, Some((UNIT_ITEM, guid)) if inventory
+        .items
+        .iter()
+        .any(|item| item.guid == guid && item.code == CUBE_CODE && (stash_open || item.page != PAGE_STASH)))
 }
 
 fn allow_stash_cube_transmute(object_class: Option<i32>, has_cube: bool) -> bool {

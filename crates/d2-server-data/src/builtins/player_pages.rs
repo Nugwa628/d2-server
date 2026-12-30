@@ -10,7 +10,6 @@
 //! The sending player is the session's sender id and never a field of a message. The client only asks to move an item
 //! it owns to a cell; the server checks page, ownership and bounds and then routes through `ModWorldBridge::move_item`.
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -26,6 +25,7 @@ use d2_mod::{
 use serde::Deserialize;
 
 use super::BuiltinConfigStore;
+use crate::mods::{active_mod_session, ModSessionKey};
 
 pub const PLAYER_PAGES_NAME: &str = "player-pages";
 
@@ -35,8 +35,6 @@ const BACKPACK_EDGE: u8 = 16;
 const EXTRA_PAGE_IDS: std::ops::RangeInclusive<u8> = 5..=6;
 const MAX_RECTS: usize = 16;
 const MAX_NAME: usize = 16;
-
-const MAX_PEERS: usize = 256;
 
 /// Counters of frames the channel ignored or refused, per channel.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -83,24 +81,40 @@ pub(super) struct Peer<T> {
     pub(super) extra: T,
 }
 
-/// Per-sender state; a sender is a live player unit id, so players never share an entry.
-pub(super) struct Peers<T>(BTreeMap<u32, Peer<T>>);
+/// The player a frame comes from: its unit in its own game, and the session its channel state belongs to.
+#[derive(Clone, Debug)]
+pub struct Sender {
+    pub unit_id: u32,
+    pub session: ModSessionKey,
+}
+
+impl Sender {
+    /// The sender of the message being handled; the host binds its session.
+    pub(super) fn active(unit_id: u32) -> ModResult<Self> {
+        let session = active_mod_session().ok_or_else(|| ModError::Plugin("no player session is bound".to_owned()))?;
+        Ok(Self { unit_id, session })
+    }
+}
+
+/// Per-session state; an entry is dropped once its player has left the game.
+pub(super) struct Peers<T>(Vec<(ModSessionKey, Peer<T>)>);
 
 impl<T: Default> Peers<T> {
     pub(super) fn new() -> Self {
-        Self(BTreeMap::new())
+        Self(Vec::new())
     }
 
-    /// `None` when the table is full of other senders.
-    pub(super) fn get(&mut self, sender: u32) -> Option<&mut Peer<T>> {
-        if !self.0.contains_key(&sender) && self.0.len() >= MAX_PEERS {
-            return None;
-        }
-        Some(self.0.entry(sender).or_insert_with(|| Peer { welcomed: false, limiter: RateLimiter::new(8, 8), extra: T::default() }))
+    pub(super) fn get(&mut self, sender: &Sender) -> &mut Peer<T> {
+        self.0.retain(|(session, _)| !session.ended());
+        let at = self.0.iter().position(|(session, _)| *session == sender.session).unwrap_or_else(|| {
+            self.0.push((sender.session.clone(), Peer { welcomed: false, limiter: RateLimiter::new(8, 8), extra: T::default() }));
+            self.0.len() - 1
+        });
+        &mut self.0[at].1
     }
 
-    pub(super) fn find(&self, sender: u32) -> Option<&Peer<T>> {
-        self.0.get(&sender)
+    pub(super) fn find(&self, sender: &Sender) -> Option<&Peer<T>> {
+        self.0.iter().find(|(session, _)| *session == sender.session).map(|(_, peer)| peer)
     }
 }
 
@@ -218,12 +232,12 @@ impl PagesChannel {
     }
 
     /// Whether `sender` completed an accepted handshake.
-    pub fn is_welcomed(&self, sender: u32) -> bool {
+    pub fn is_welcomed(&self, sender: &Sender) -> bool {
         self.peers.find(sender).is_some_and(|p| p.welcomed)
     }
 
     /// Handles one inbound frame from `sender` and returns the frames to send back to that sender only.
-    pub fn handle(&mut self, bridge: Option<&dyn ModWorldBridge>, sender: u32, payload: &[u8], now_ms: u64) -> Vec<Vec<u8>> {
+    pub fn handle(&mut self, bridge: Option<&dyn ModWorldBridge>, sender: &Sender, payload: &[u8], now_ms: u64) -> Vec<Vec<u8>> {
         let request = match decode_request(payload) {
             Decoded::Request(request) => request,
             Decoded::Unknown => {
@@ -235,10 +249,7 @@ impl PagesChannel {
                 return Vec::new();
             }
         };
-        let Some(peer) = self.peers.get(sender) else {
-            self.stats.rate_limited += 1;
-            return Vec::new();
-        };
+        let peer = self.peers.get(sender);
         let allowed = peer.limiter.allow(now_ms);
         match request {
             Request::Hello(_) if !allowed => {
@@ -265,7 +276,7 @@ impl PagesChannel {
                 } else if !welcomed {
                     MoveResult::NotWelcome
                 } else {
-                    self.place(bridge, sender, &msg)
+                    self.place(bridge, sender.unit_id, &msg)
                 };
                 match result {
                     MoveResult::Moved | MoveResult::Swapped => self.stats.moves_done += 1,
@@ -340,7 +351,7 @@ impl ModPlugin for PlayerPagesPlugin {
         let Some(channel) = self.channel.as_mut() else { return Ok(()) };
         let now_ms = self.started.elapsed().as_millis() as u64;
         let bridge = ctx.world_bridge().map(|b| &**b);
-        for frame in channel.handle(bridge, sender_id, payload, now_ms) {
+        for frame in channel.handle(bridge, &Sender::active(sender_id)?, payload, now_ms) {
             ctx.send_mod_message(ModNetTarget::Player(sender_id), &frame)?;
         }
         Ok(())
@@ -356,6 +367,15 @@ pub(super) mod test_support {
         BridgeError, BridgeItem, ItemLocation, ModNetSender, ModNetTarget, ModWorldBridge, MoveItemOutcome, MoveItemRequest,
         SessionPolicy, StashPageInfo, WorldUnitSnapshot,
     };
+
+    thread_local! {
+        static SESSIONS: [crate::mods::ModSession; 3] = Default::default();
+    }
+
+    /// Unit `unit_id` (0 to 2) in a session that lasts as long as the test.
+    pub(in crate::builtins) fn player(unit_id: u32) -> super::Sender {
+        super::Sender { unit_id, session: SESSIONS.with(|all| all[unit_id as usize].key()) }
+    }
 
     pub(in crate::builtins) fn item(unit_id: u32, w: u8, h: u8) -> BridgeItem {
         BridgeItem {
@@ -468,8 +488,9 @@ mod tests {
     };
     use d2_mod::{HookRegistry, ModManifest, PluginId};
 
-    use super::test_support::{item, MockWorld, RecordingSender, SilentLogger};
+    use super::test_support::{item, player, MockWorld, RecordingSender, SilentLogger};
     use super::*;
+    use crate::mods::{with_mod_session, ModSession};
 
     fn hello(protocol: u16, version: &str) -> Vec<u8> {
         let mut out = MSG_HELLO.to_le_bytes().to_vec();
@@ -495,7 +516,7 @@ mod tests {
     }
 
     fn welcome(c: &mut PagesChannel, w: &MockWorld, who: u32, now: u64) -> Vec<Vec<u8>> {
-        c.handle(Some(w), who, &hello(PROTOCOL, "1.0.0"), now)
+        c.handle(Some(w), &player(who), &hello(PROTOCOL, "1.0.0"), now)
     }
 
     fn done(frame: &[u8]) -> (u32, u32, u8, u8, u8, u8) {
@@ -534,9 +555,9 @@ mod tests {
         let page5 = [&[5, 10, 4, 6][..], b"Page 5", &[1, 0, 0, 4, 2]].concat();
         let page6 = [&[6, 6, 6, 6][..], b"Page 6", &[0]].concat();
         assert_eq!(out[1], [&[103, 0, 0, 1, 2][..], &page5, &page6].concat());
-        let reply = c.handle(Some(&world), 1, &encode_move(&MoveMsg { seq: 2, guid: 10, slot: 0, x: 1, y: 1 }), 0);
+        let reply = c.handle(Some(&world), &player(1), &encode_move(&MoveMsg { seq: 2, guid: 10, slot: 0, x: 1, y: 1 }), 0);
         assert_eq!(reply, [vec![102, 0, 2, 0, 0, 0, 10, 0, 0, 0, 0, 0, 1, 1]]);
-        let refused = c.handle(Some(&world), 1, &encode_move(&MoveMsg { seq: 3, guid: 99, slot: 0, x: 0, y: 0 }), 0);
+        let refused = c.handle(Some(&world), &player(1), &encode_move(&MoveMsg { seq: 3, guid: 99, slot: 0, x: 0, y: 0 }), 0);
         assert_eq!(refused, [vec![102, 0, 3, 0, 0, 0, 99, 0, 0, 0, MoveResult::NotFound as u8, 0, 0, 0]]);
     }
 
@@ -577,14 +598,14 @@ mod tests {
         let mut c = channel();
         let out = welcome(&mut c, &world, 1, 0);
         assert_eq!((out.len(), out[0][4], out[0][5]), (2, 0, 1));
-        assert!(c.is_welcomed(1));
+        assert!(c.is_welcomed(&player(1)));
         let layout = &out[1];
         assert_eq!(u16::from_le_bytes([layout[0], layout[1]]), MSG_LAYOUT);
         assert_eq!(&layout[2..5], &[0, 1, 2]);
         assert_eq!(&layout[5..], &[encode_page(&c.pages[0]), encode_page(&c.pages[1])].concat()[..]);
-        let bad = c.handle(Some(&world), 2, &hello(PROTOCOL + 1, "9"), 0);
+        let bad = c.handle(Some(&world), &player(2), &hello(PROTOCOL + 1, "9"), 0);
         assert_eq!((bad.len(), bad[0][4]), (1, Verdict::ProtocolMismatch as u8));
-        assert!(!c.is_welcomed(2));
+        assert!(!c.is_welcomed(&player(2)));
         assert_eq!(c.stats().rejected_hellos, 1);
     }
 
@@ -602,7 +623,7 @@ mod tests {
     fn moves_are_server_validated_and_routed_through_the_bridge() {
         let world = MockWorld::new(&[(1, vec![item(10, 1, 3), item(11, 1, 1)])]);
         let mut c = channel();
-        let reply = |c: &mut PagesChannel, frame: Vec<u8>, now| done(&c.handle(Some(&world), 1, &frame, now)[0]);
+        let reply = |c: &mut PagesChannel, frame: Vec<u8>, now| done(&c.handle(Some(&world), &player(1), &frame, now)[0]);
         assert_eq!(reply(&mut c, mv(1, 10, 0, 1, 1), 0).2, MoveResult::NotWelcome as u8);
         welcome(&mut c, &world, 1, 0);
         assert_eq!(reply(&mut c, mv(2, 10, 0, 1, 1), 0), (2, 10, MoveResult::Moved as u8, 0, 1, 1));
@@ -622,22 +643,22 @@ mod tests {
         assert_eq!(c.stats().moves_refused, 5);
         let denied = MockWorld { deny: true, ..MockWorld::new(&[(1, vec![item(10, 1, 1)])]) };
         welcome(&mut c, &denied, 1, 1_000);
-        assert_eq!(done(&c.handle(Some(&denied), 1, &mv(8, 10, 0, 0, 0), 1_000)[0]).2, MoveResult::Denied as u8);
-        assert_eq!(done(&c.handle(None, 1, &mv(9, 10, 0, 0, 0), 2_000)[0]).2, MoveResult::Unsupported as u8);
+        assert_eq!(done(&c.handle(Some(&denied), &player(1), &mv(8, 10, 0, 0, 0), 1_000)[0]).2, MoveResult::Denied as u8);
+        assert_eq!(done(&c.handle(None, &player(1), &mv(9, 10, 0, 0, 0), 2_000)[0]).2, MoveResult::Unsupported as u8);
     }
 
     #[test]
     fn malformed_unknown_and_oversized_frames_are_ignored_and_counted() {
         let world = MockWorld::new(&[(1, vec![])]);
         let mut c = channel();
-        assert!(c.handle(Some(&world), 1, &[], 0).is_empty());
-        assert!(c.handle(Some(&world), 1, &[2, 0, 1], 0).is_empty());
-        assert!(c.handle(Some(&world), 1, &[0xFF, 0x7F, 0, 0], 0).is_empty());
-        assert!(c.handle(Some(&world), 1, &[0; MAX_PAYLOAD + 1], 0).is_empty());
-        assert!(c.handle(Some(&world), 1, &[&hello(PROTOCOL, "x")[..], &[0]].concat(), 0).is_empty());
+        assert!(c.handle(Some(&world), &player(1), &[], 0).is_empty());
+        assert!(c.handle(Some(&world), &player(1), &[2, 0, 1], 0).is_empty());
+        assert!(c.handle(Some(&world), &player(1), &[0xFF, 0x7F, 0, 0], 0).is_empty());
+        assert!(c.handle(Some(&world), &player(1), &[0; MAX_PAYLOAD + 1], 0).is_empty());
+        assert!(c.handle(Some(&world), &player(1), &[&hello(PROTOCOL, "x")[..], &[0]].concat(), 0).is_empty());
         let stats = c.stats();
         assert_eq!((stats.malformed, stats.unknown), (4, 1));
-        assert!(!c.is_welcomed(1));
+        assert!(!c.is_welcomed(&player(1)));
     }
 
     #[test]
@@ -646,9 +667,9 @@ mod tests {
         let mut c = channel();
         welcome(&mut c, &world, 1, 0);
         welcome(&mut c, &world, 2, 0);
-        let results: Vec<u8> = (0..10).map(|i| done(&c.handle(Some(&world), 1, &mv(i, 10, 0, 0, 0), 0)[0]).2).collect();
+        let results: Vec<u8> = (0..10).map(|i| done(&c.handle(Some(&world), &player(1), &mv(i, 10, 0, 0, 0), 0)[0]).2).collect();
         assert_eq!(results.iter().filter(|&&r| r == MoveResult::RateLimited as u8).count(), 3);
-        assert_eq!(done(&c.handle(Some(&world), 2, &mv(1, 20, 0, 0, 0), 0)[0]).2, MoveResult::Moved as u8);
+        assert_eq!(done(&c.handle(Some(&world), &player(2), &mv(1, 20, 0, 0, 0), 0)[0]).2, MoveResult::Moved as u8);
         assert!(c.stats().rate_limited >= 3);
     }
 
@@ -658,12 +679,12 @@ mod tests {
         assert!(world.session_policy().is_player_owned());
         let mut c = channel();
         assert!(!welcome(&mut c, &world, 1, 0).is_empty());
-        assert!(c.handle(Some(&world), 2, &mv(1, 20, 0, 0, 0), 0).iter().all(|f| done(f).2 == MoveResult::NotWelcome as u8));
-        assert!(!c.is_welcomed(2));
+        assert!(c.handle(Some(&world), &player(2), &mv(1, 20, 0, 0, 0), 0).iter().all(|f| done(f).2 == MoveResult::NotWelcome as u8));
+        assert!(!c.is_welcomed(&player(2)));
         welcome(&mut c, &world, 2, 0);
-        assert_eq!(done(&c.handle(Some(&world), 1, &mv(2, 20, 0, 0, 0), 0)[0]).2, MoveResult::NotFound as u8);
-        assert_eq!(done(&c.handle(Some(&world), 2, &mv(3, 10, 0, 0, 0), 0)[0]).2, MoveResult::NotFound as u8);
-        assert_eq!(done(&c.handle(Some(&world), 2, &mv(4, 20, 0, 3, 3), 0)[0]).2, MoveResult::Moved as u8);
+        assert_eq!(done(&c.handle(Some(&world), &player(1), &mv(2, 20, 0, 0, 0), 0)[0]).2, MoveResult::NotFound as u8);
+        assert_eq!(done(&c.handle(Some(&world), &player(2), &mv(3, 10, 0, 0, 0), 0)[0]).2, MoveResult::NotFound as u8);
+        assert_eq!(done(&c.handle(Some(&world), &player(2), &mv(4, 20, 0, 3, 3), 0)[0]).2, MoveResult::Moved as u8);
         assert_eq!(world.logged_moves().iter().map(|m| m.player_unit_id).collect::<Vec<_>>(), vec![2]);
         assert_eq!(world.player_items(1).unwrap()[0].x, 0);
     }
@@ -698,8 +719,8 @@ mod tests {
         let on = "id = 'pages'\nname = 'P'\n[config.player-pages]\nenabled = true\n[[config.player-pages.pages]]\npage_id = 5\ncols = 8\nrows = 4\ncharm_rects = [[0, 0, 2, 2]]";
         let (mut plugin, mut ctx, sent) = enabled_plugin(on);
         plugin.on_enable(&mut ctx).unwrap();
-        plugin.on_net_message(&mut ctx, 1, 7, &hello(PROTOCOL, "1.0.0")).unwrap();
-        plugin.on_net_message(&mut ctx, 1, 7, &mv(1, 10, 0, 2, 2)).unwrap();
+        with_mod_session(player(1).session, || plugin.on_net_message(&mut ctx, 1, 7, &hello(PROTOCOL, "1.0.0"))).unwrap();
+        with_mod_session(player(1).session, || plugin.on_net_message(&mut ctx, 1, 7, &mv(1, 10, 0, 2, 2))).unwrap();
         let sent = sent.0.lock().unwrap();
         assert_eq!(sent.len(), 3);
         assert!(sent.iter().all(|(t, ch, p)| *t == ModNetTarget::Player(1) && *ch == 7 && p.len() <= MAX_PAYLOAD));
@@ -708,11 +729,59 @@ mod tests {
         let off = "id = 'pages'\nname = 'P'\n[config.player-pages]\nenabled = false";
         let (mut plugin, mut ctx, sent) = enabled_plugin(off);
         plugin.on_enable(&mut ctx).unwrap();
-        plugin.on_net_message(&mut ctx, 1, 7, &hello(PROTOCOL, "1.0.0")).unwrap();
+        with_mod_session(player(1).session, || plugin.on_net_message(&mut ctx, 1, 7, &hello(PROTOCOL, "1.0.0"))).unwrap();
         assert!(sent.0.lock().unwrap().is_empty());
 
         let bad = "id = 'pages'\nname = 'P'\n[config.player-pages]\nenabled = true\n[[config.player-pages.pages]]\npage_id = 9\ncols = 8\nrows = 4";
         let (mut plugin, mut ctx, _) = enabled_plugin(bad);
         assert!(plugin.on_enable(&mut ctx).is_err());
+    }
+
+    /// Sends one frame of unit 1 in `session` and returns the replies.
+    fn say(plugin: &mut dyn ModPlugin, ctx: &mut ModContext, sent: &RecordingSender, session: &ModSession, frame: &[u8]) -> Vec<Vec<u8>> {
+        with_mod_session(session.key(), || plugin.on_net_message(ctx, 1, 7, frame)).unwrap();
+        sent.0.lock().unwrap().drain(..).map(|(_, _, payload)| payload).collect()
+    }
+
+    const ENABLED: &str = "id = 'pages'\nname = 'P'\n[config.player-pages]\nenabled = true";
+
+    #[test]
+    fn the_next_player_with_the_same_unit_id_must_say_hello_first() {
+        let (mut plugin, mut ctx, sent) = enabled_plugin(ENABLED);
+        plugin.on_enable(&mut ctx).unwrap();
+        let first = ModSession::default();
+        say(&mut *plugin, &mut ctx, &sent, &first, &hello(PROTOCOL, "1.0.0"));
+        assert_eq!(done(&say(&mut *plugin, &mut ctx, &sent, &first, &mv(1, 10, 0, 2, 2))[0]).2, MoveResult::Moved as u8);
+        drop(first);
+        let next = ModSession::default();
+        assert_eq!(done(&say(&mut *plugin, &mut ctx, &sent, &next, &mv(1, 10, 0, 3, 3))[0]).2, MoveResult::NotWelcome as u8);
+        say(&mut *plugin, &mut ctx, &sent, &next, &hello(PROTOCOL, "1.0.0"));
+        assert_eq!(done(&say(&mut *plugin, &mut ctx, &sent, &next, &mv(2, 10, 0, 3, 3))[0]).2, MoveResult::Moved as u8);
+    }
+
+    #[test]
+    fn the_next_player_with_the_same_unit_id_has_a_full_budget() {
+        let (mut plugin, mut ctx, sent) = enabled_plugin(ENABLED);
+        plugin.on_enable(&mut ctx).unwrap();
+        let first = ModSession::default();
+        let last = (0..40).map(|n| done(&say(&mut *plugin, &mut ctx, &sent, &first, &mv(n, 10, 0, 0, 0))[0]).2).last();
+        assert_eq!(last, Some(MoveResult::RateLimited as u8));
+        drop(first);
+        let next = ModSession::default();
+        assert!(!say(&mut *plugin, &mut ctx, &sent, &next, &hello(PROTOCOL, "1.0.0")).is_empty(), "the Hello was rate limited");
+        assert_eq!(done(&say(&mut *plugin, &mut ctx, &sent, &next, &mv(1, 10, 0, 0, 0))[0]).2, MoveResult::Moved as u8);
+    }
+
+    #[test]
+    fn players_with_the_same_unit_id_in_two_games_share_nothing() {
+        let (mut plugin, mut ctx, sent) = enabled_plugin(ENABLED);
+        plugin.on_enable(&mut ctx).unwrap();
+        let (one, other) = (ModSession::default(), ModSession::default());
+        say(&mut *plugin, &mut ctx, &sent, &one, &hello(PROTOCOL, "1.0.0"));
+        assert_eq!(done(&say(&mut *plugin, &mut ctx, &sent, &other, &mv(1, 10, 0, 0, 0))[0]).2, MoveResult::NotWelcome as u8);
+        for n in 0..40 {
+            say(&mut *plugin, &mut ctx, &sent, &one, &mv(n, 10, 0, 0, 0));
+        }
+        assert!(!say(&mut *plugin, &mut ctx, &sent, &other, &hello(PROTOCOL, "1.0.0")).is_empty(), "the Hello was rate limited");
     }
 }

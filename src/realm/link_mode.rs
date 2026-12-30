@@ -17,13 +17,13 @@ use d2_transport::ServerTrust;
 use sha2::{Digest, Sha256};
 
 use super::link_backend::{
-    self as lb, AdmissionError, ExitReason, GameError, LinkBackend, LinkConfig, LinkSignal, LinkTarget, SeatImage,
-    StageBError, TargetGame,
+    self as lb, AdmissionError, ExitReason, GameError, LinkBackend, LinkConfig, LinkSignal, LinkTarget, SeatIdentity,
+    SeatImage, StageBError, TargetGame,
 };
 use super::*;
 use crate::{
     character::live_world::{AuditDrain, AuditItemDrop},
-    multi_peer::{ClaimedSeat, LeaseRef, TakenLease, TicketAdmissionGate, TicketReject},
+    multi_peer::{ClaimedSeat, LeaseRef, TakenLease, TicketAdmissionGate, TicketReject, seat_allows_edition},
     realm_proof::{QuicAdmission, VerifiedLogin},
     shared_stash::StashImage,
 };
@@ -324,6 +324,7 @@ impl LinkHost {
         endpoint: Arc<d2_transport::quic::QuicEndpoint>,
         endpoint_record: &[u8],
         data_hash: [u8; 32],
+        classic_seats: bool,
     ) -> io::Result<Self> {
         let bundle = LinkBundle::load_file(bundle_path).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
         let Transport::QuicOnly(quic) = transport else {
@@ -344,7 +345,7 @@ impl LinkHost {
             protocol: u32::from(d2_link::LINK_PROTOCOL_VERSION),
             data_hash,
             manifest,
-            edition_mask: EDITION_MASK_NATIVE,
+            edition_mask: EDITION_MASK_NATIVE | if classic_seats { d2_link::EDITION_MASK_CLASSIC_SEATS } else { 0 },
             max_seats,
             endpoint: d2_realm::decode_gs_endpoint(endpoint_record)?,
             boot_id: d2_link::random_boot_id().map_err(|e| io::Error::other(e.to_string()))?,
@@ -556,6 +557,12 @@ impl LinkHost {
                 SignalEffect::None
             }
             LinkSignal::SeatLost { lease_id, .. } => SignalEffect::LoseSeat(lease_id),
+            LinkSignal::SeatEnd { game_uid, lease_id } => {
+                if let Some(shared) = self.receipt_books.get(&game_uid) {
+                    shared.end_seat(lease_id);
+                }
+                SignalEffect::None
+            }
             LinkSignal::SaveCommitted { game_uid, group_id } => {
                 if let Some(shared) = self.receipt_books.get(&game_uid) {
                     shared.on_save_committed(group_id);
@@ -829,6 +836,8 @@ pub(super) struct LinkGameShared {
     aborted: AtomicBool,
     /// Leases the hub revoked; the frame thread disconnects their seats.
     lost: Mutex<Vec<u64>>,
+    /// Leases whose player the hub wants gone, kept until the seat has departed.
+    ending: Mutex<BTreeSet<u64>>,
     receipts: Mutex<ReceiptBook>,
     /// The lease of the first seat that attached, which enrolls the game in the Stone of Jordan ledger.
     soj_seat: Mutex<Option<(u64, u64)>>,
@@ -844,6 +853,26 @@ impl LinkGameShared {
         if let Ok(mut lost) = self.lost.lock() {
             lost.push(lease_id);
         }
+    }
+
+    /// The frame thread lets this one player leave with a final save. The hub repeats the request, so it may be known.
+    pub(super) fn end_seat(&self, lease_id: u64) {
+        if let Ok(mut ending) = self.ending.lock() {
+            ending.insert(lease_id);
+        }
+    }
+
+    fn is_ending(&self) -> bool {
+        self.ending.lock().is_ok_and(|ending| !ending.is_empty())
+    }
+
+    /// Forgets the ending leases whose seat is no longer `attached` and returns the others.
+    fn retain_ending(&self, attached: impl Fn(u64) -> bool) -> Vec<u64> {
+        let Ok(mut ending) = self.ending.lock() else {
+            return Vec::new();
+        };
+        ending.retain(|&lease_id| attached(lease_id));
+        ending.iter().copied().collect()
     }
 
     fn is_aborted(&self) -> bool {
@@ -960,13 +989,38 @@ fn names_character(client_name: &[u8], character: &str) -> bool {
     !character.is_empty() && client_name[..end].eq_ignore_ascii_case(character.as_bytes())
 }
 
+/// What the connection proved, for the hub: the realm proof's login, or the session key that the ticket names.
+fn seat_identity(claim: &ClaimedSeat, login: Option<&VerifiedLogin>) -> Result<SeatIdentity, TicketReject> {
+    match (login, claim.grant.as_ref()) {
+        (Some(login), None) => {
+            Ok(SeatIdentity::Owner { user_hash: login.user_hash, entitlements: login.entitlements })
+        }
+        (None, Some(grant)) => Ok(SeatIdentity::Classic { session_key: *grant.session_key() }),
+        _ => Err(TicketReject::IdentityMismatch),
+    }
+}
+
+/// Whether the 1.14d client can play the hero of this save. It has the first seven classes and five acts, and a hero
+/// always enters in the town of a saved act, so never in an area that client lacks.
+fn classic_client_plays(char_image: &[u8]) -> bool {
+    use d2_save::layout::d2r_head::{D2rHead, Params, Reader};
+
+    const CLASSES: u8 = 7;
+    const ACTS: u8 = 5;
+    D2rHead::read(&mut Reader::new(char_image), &Params {})
+        .is_ok_and(|head| head.header.class < CLASSES && head.header.town.iter().all(|town| town & 0x7F < ACTS))
+}
+
 impl TicketAdmissionGate for LinkTicketGate {
     fn stage_a_claim(&self, raw_ticket: &[u8]) -> Result<ClaimedSeat, TicketReject> {
         if !self.link.fence_guard() {
             return Err(TicketReject::Lost);
         }
-        let decoded = d2_tickets::DecodedTicket::decode(raw_ticket).map_err(|_| TicketReject::Invalid)?;
-        let game_uid = decoded.body.game_uid;
+        // Only to find the game: `claim_ticket` checks the signature, and refuses a 1.14d seat unless this node takes them.
+        let game_uid = d2_tickets::DecodedTicket::decode(raw_ticket)
+            .map(|ticket| ticket.body.game_uid)
+            .or_else(|_| d2_tickets::SeatTicketBody::decode_unverified(raw_ticket).map(|seat| seat.ticket.game_uid))
+            .map_err(|_| TicketReject::Invalid)?;
         let meta = self
             .games
             .lock()
@@ -989,31 +1043,40 @@ impl TicketAdmissionGate for LinkTicketGate {
             ladder: meta.ladder,
             mod_manifest_sha256: grant.mod_manifest_sha256,
             identity_ref: grant.identity_ref,
-            dev_menu: grant.dev_menu,
+            // Never for a 1.14d seat, whoever plays it.
+            dev_menu: grant.dev_menu && grant.grant.is_none(),
+            grant: grant.grant,
         })
     }
 
     fn stage_b_verify(&self, claim: &ClaimedSeat, admission: &QuicAdmission) -> Result<(), TicketReject> {
-        if !admission.login.allows_native_edition(claim.edition) {
+        let login = admission.login.as_ref();
+        if !seat_allows_edition(claim.grant.as_ref(), login, claim.edition) {
             return Err(TicketReject::EntitlementMissing);
         }
+        let identity = seat_identity(claim, login)?;
         self.link
-            .verify_stage_b(
-                claim.lease_id,
-                claim.lease_epoch,
-                admission.manifest_digest,
-                admission.login.user_hash,
-                admission.login.entitlements,
-                0,
-            )
-            .map_err(|error| reject_of_stage_b(&error))
+            .verify_stage_b(claim.lease_id, claim.lease_epoch, admission.manifest_digest, identity, 0)
+            .map_err(|error| reject_of_stage_b(&error))?;
+        // The server's own save, before the take: a refusal here writes nothing and leaves the character free.
+        if claim.grant.is_some() {
+            let record = self
+                .link
+                .admission_seat(&claim.account, &claim.character)
+                .filter(|record| record.lease_id == claim.lease_id)
+                .ok_or(TicketReject::Lost)?;
+            if !classic_client_plays(&record.char_image) {
+                return Err(TicketReject::ClassicUnsupported);
+            }
+        }
+        Ok(())
     }
 
     fn take_seat(
         &self,
         claim: &ClaimedSeat,
         request: &JoinGame,
-        login: &VerifiedLogin,
+        login: Option<&VerifiedLogin>,
         manifest_digest: [u8; 32],
     ) -> Result<LeaseRef, TicketReject> {
         if !names_character(&request.client_name, &claim.character) {
@@ -1023,7 +1086,7 @@ impl TicketAdmissionGate for LinkTicketGate {
             return Err(TicketReject::WrongGame);
         }
         self.link
-            .take_seat(claim.lease_id, claim.lease_epoch, login.user_hash, login.entitlements, manifest_digest)
+            .take_seat(claim.lease_id, claim.lease_epoch, seat_identity(claim, login)?, manifest_digest)
             .map_err(reject_of_admission)?;
         Ok(LeaseRef {
             lease_id: claim.lease_id,
@@ -1035,6 +1098,7 @@ impl TicketAdmissionGate for LinkTicketGate {
             account: claim.account.clone(),
             negotiated_manifest: manifest_digest,
             dev_menu: claim.dev_menu,
+            grant: claim.grant,
         })
     }
 
@@ -1053,7 +1117,7 @@ pub(super) struct LinkSeat {
     last_char: Vec<u8>,
     checksum: u32,
     last_stash: Option<Vec<u8>>,
-    /// The world has admitted the player, so its state can be sealed.
+    /// The world has admitted the player and the hub has not taken its final image, so its state can be sealed.
     live: bool,
     /// The live state could not be sealed: the seat keeps its last image to the end and its player is disconnected.
     held: bool,
@@ -1468,9 +1532,12 @@ impl LinkBarrier {
                     event.detail = format!("bytes:{stash_len}").into_bytes();
                     audit_events.push(event);
                 }
-                if capture.depart == Some(seat.lease_id) && !seat.leave_audited {
-                    seat.leave_audited = true;
-                    audit_events.push(seat.audit_event(self.game_uid, AuditEventKind::SeatLeave));
+                if capture.depart == Some(seat.lease_id) {
+                    seat.live = false;
+                    if !seat.leave_audited {
+                        seat.leave_audited = true;
+                        audit_events.push(seat.audit_event(self.game_uid, AuditEventKind::SeatLeave));
+                    }
                 }
             }
             receipts.extend(s.stash_handle.map(Receipt::Stash));
@@ -1543,10 +1610,13 @@ impl RealmApplication<'_> {
         let Some(game) = self.link.as_ref() else {
             return Ok(RealmClaim::Rejected);
         };
-        let (Some(login), Some(taken)) = (login, lease.as_ref()) else {
+        let Some(taken) = lease.as_ref() else {
             return Ok(RealmClaim::Rejected);
         };
         let seat = taken.lease();
+        if login.is_some() == seat.grant.is_some() {
+            return Ok(RealmClaim::Rejected);
+        }
         let lease_epoch = seat.lease_epoch;
         if request.game_id != self.game_id
             || self.promotion.is_sealed()
@@ -1556,7 +1626,7 @@ impl RealmApplication<'_> {
             || seat.game_uid != game.game_uid
             || seat.local_game_id != self.game_id
             || !names_character(&request.client_name, &seat.character)
-            || !login.allows_native_edition(self.game_edition)
+            || !seat_allows_edition(seat.grant.as_ref(), login, self.game_edition)
         {
             return Ok(RealmClaim::Rejected);
         }
@@ -1593,6 +1663,8 @@ impl RealmApplication<'_> {
             eprintln!("realm stash refused: {error}");
             return Ok(RealmClaim::Rejected);
         }
+        // The offer of an account without a stash is empty, and the hub takes no empty image back.
+        let last_stash = application.stash().map(|stash| stash.image().bytes.to_vec());
         let ticket = match ticket.with_game_name(game.settings.name.as_bytes()) {
             Ok(ticket) => ticket,
             Err(error) => {
@@ -1660,7 +1732,7 @@ impl RealmApplication<'_> {
             character: character_name,
             last_char: record.char_image,
             checksum,
-            last_stash: record.stash.map(|(_, _, bytes)| bytes),
+            last_stash,
             live: false,
             held: false,
             join_audited: false,
@@ -1670,7 +1742,7 @@ impl RealmApplication<'_> {
             last_gold: 0,
             last_stash_gold: 0,
         };
-        let verified_entitlements = Some(login.entitlements);
+        let verified_entitlements = login.map(|login| login.entitlements);
         let claimed = match self.install_claim(index, connection, claim, verified_entitlements, now, account_slot, unit_id, dev_menu) {
             Ok(claimed) => claimed,
             Err(error) => {
@@ -1747,10 +1819,36 @@ impl RealmApplication<'_> {
         }
     }
 
+    /// Frees the seat. One the hub still counts as attached departs first with its last image, as when its player
+    /// drops before entering the world: without that no later capture of the others is complete. A player still in the
+    /// world has newer items than that image, so theirs is never saved beside the others' newer ones.
     pub(super) fn link_retire(&mut self, peer: Peer) {
-        if let Ok(index) = seat_index(peer.identity)
-            && let Some(game) = self.link.as_mut()
+        let Ok(index) = seat_index(peer.identity) else {
+            return;
+        };
+        let undeparted = self.link.as_ref().and_then(|game| {
+            let seat = game.seats[index].as_ref().filter(|seat| !seat.live || seat.held)?;
+            let view = game.link.game_view(game.game_uid)?;
+            view.seats.iter().any(|s| s.lease_id == seat.lease_id && s.pending_final.is_none()).then(|| Sealed::unchanged(seat))
+        });
+        if let Some(own) = undeparted
+            && !self.link_halted()
         {
+            let lease_id = own.lease_id;
+            let reason = if self.stop.is_requested() { SaveReason::Shutdown } else { SaveReason::Leave };
+            let _ = match self.link_seal_others(Some(index)) {
+                Ok(mut sealed) => {
+                    sealed.push(own);
+                    self.link_submit(reason, sealed, Some(lease_id), false)
+                }
+                Err(error) => {
+                    eprintln!("realm link departure capture failed: {error}");
+                    self.link_abort_game("departure capture failed");
+                    Ok(())
+                }
+            };
+        }
+        if let Some(game) = self.link.as_mut() {
             game.seats[index] = None;
         }
     }
@@ -1773,7 +1871,12 @@ impl RealmApplication<'_> {
             return Vec::new();
         };
         let lost = game.shared.take_lost();
-        let mut peers = Vec::new();
+        // A seat that the hub ends leaves like a player who quits: announced, with one final save.
+        let mut peers: Vec<_> =
+            self.link_ending_peers().into_iter().map(|peer| (peer, multi_peer::DISCONNECT_LEFT)).collect();
+        let Some(game) = self.link.as_mut() else {
+            return peers;
+        };
         for lease_id in lost {
             let Some(index) = game.seats.iter().position(|s| s.as_ref().is_some_and(|s| s.lease_id == lease_id)) else {
                 continue;
@@ -1783,6 +1886,25 @@ impl RealmApplication<'_> {
             }
         }
         peers
+    }
+
+    /// The players whose seat the hub ends, again in every frame until the seat departs.
+    pub(super) fn link_ending_peers(&mut self) -> Vec<Peer> {
+        let Some(game) = self.link.as_ref() else {
+            return Vec::new();
+        };
+        let Some(view) = game.shared.is_ending().then(|| game.link.game_view(game.game_uid)).flatten() else {
+            return Vec::new();
+        };
+        let attached = |lease_id| view.seats.iter().any(|seat| seat.lease_id == lease_id && seat.pending_final.is_none());
+        game.shared
+            .retain_ending(attached)
+            .into_iter()
+            .filter_map(|lease_id| {
+                let index = game.seats.iter().position(|seat| seat.as_ref().is_some_and(|seat| seat.lease_id == lease_id))?;
+                Some(self.attached[index].as_ref()?.peer)
+            })
+            .collect()
     }
 
     /// Seals one seat. A seat whose live state cannot be sealed keeps its last image, so the others still save.
@@ -2091,11 +2213,13 @@ pub(super) mod tests {
     use d2_transport::quic::{Identity, LINK_SUPERSEDED_ERROR_CODE};
 
     use super::super::link_backend::live_tests::{
-        GAME, Hub, HubConn, MANIFEST, USER_HASH, WAIT, hub_for, sha, signer, start_node, unix_ms, wait_unfenced,
+        GAME, Hub, HubConn, MANIFEST, USER_HASH, WAIT, hub_for, sha, signer, start_node, start_node_for, unix_ms, wait_unfenced,
     };
     use super::*;
 
+    mod first_stash;
     mod save_isolation;
+    mod seat_end;
 
     struct Fixture {
         _hub: Hub,
@@ -2104,6 +2228,17 @@ pub(super) mod tests {
         identity: Identity,
         gate: LinkTicketGate,
         games: HostedGames,
+    }
+
+    impl Fixture {
+        /// The hub loses the link and takes the node back with every seat it held.
+        fn reconnect(&mut self, gen_: u64) {
+            self.conn.conn.close(u32::from_be_bytes(*b"LBYE"), b"bye");
+            let (mut conn, hello) = HubConn::accept(&self._hub);
+            conn.welcome(&hello, gen_);
+            assert!(matches!(conn.next_raw(), ControlFrame::GamesSnapshot { .. }));
+            self.conn = conn;
+        }
     }
 
     fn open_message(game_uid: u64, local_id: u16) -> GameOpen {
@@ -2121,9 +2256,13 @@ pub(super) mod tests {
     }
 
     fn linked() -> Fixture {
+        linked_for(1)
+    }
+
+    fn linked_for(edition_mask: u16) -> Fixture {
         let identity = Identity::generate_self_signed(&["node.test".to_owned()]).unwrap();
         let hub = hub_for(&identity);
-        let node = start_node(&hub, &identity);
+        let node = start_node_for(&hub, &identity, edition_mask);
         let (mut conn, hello) = HubConn::accept(&hub);
         conn.welcome(&hello, 1);
         assert!(matches!(conn.next_raw(), ControlFrame::GamesSnapshot { games } if games.is_empty()));
@@ -2158,6 +2297,22 @@ pub(super) mod tests {
         dev_menu: bool,
         stash: Option<Vec<u8>>,
     ) -> Vec<u8> {
+        let image = vec![lease as u8; 32];
+        let record = SeatRecord {
+            lease_id: lease,
+            lease_epoch: 1,
+            game_uid,
+            char_rev: 10,
+            char_sha256: sha(&image),
+            char_image: image,
+            stash: stash.map(|bytes| (1, sha(&bytes), bytes)),
+        };
+        offer_record(f, character, edition, dev_menu, record)
+    }
+
+    /// The hub offers the seat of `record` to `character` and signs the ticket for `edition`.
+    fn offer_record(f: &mut Fixture, character: &str, edition: u8, dev_menu: bool, record: SeatRecord) -> Vec<u8> {
+        let (lease, game_uid) = (record.lease_id, record.game_uid);
         let hub_now = unix_ms();
         let nonce = [lease as u8; 16];
         let identity_ref = identity_ref_from_user_hash(&USER_HASH);
@@ -2195,19 +2350,9 @@ pub(super) mod tests {
             character: character.into(),
             edition,
             mode_flags: 0,
-            requires_stash: stash.is_some(),
+            requires_stash: record.stash.is_some(),
             ticket_nonce_hash: nonce_hash(&nonce),
         }));
-        let image = vec![lease as u8; 32];
-        let record = SeatRecord {
-            lease_id: lease,
-            lease_epoch: 1,
-            game_uid,
-            char_rev: 10,
-            char_sha256: sha(&image),
-            char_image: image,
-            stash: stash.map(|bytes| (1, sha(&bytes), bytes)),
-        };
         f.conn.send_uni(&record.encode().unwrap());
         assert!(matches!(f.conn.next(), ControlFrame::SeatOfferAck { ok: true, .. }));
         ticket
@@ -2232,7 +2377,7 @@ pub(super) mod tests {
     fn admission(user_hash: [u8; 32], entitlements: u32, manifest: [u8; 32]) -> QuicAdmission {
         let registry = Arc::new(crate::realm_proof::SessionRegistry::new());
         QuicAdmission {
-            login: VerifiedLogin { entitlements, user_hash },
+            login: Some(VerifiedLogin { entitlements, user_hash }),
             session_guard: registry.try_acquire(user_hash).unwrap(),
             mod_handshake: Default::default(),
             manifest_digest: manifest,
@@ -2266,11 +2411,18 @@ pub(super) mod tests {
 
     /// Stage A to the attach of a signed `ticket`; returns the claim and the lease the take produced.
     fn attach_ticket(f: &mut Fixture, lease: u64, character: &str, ticket: Vec<u8>) -> (ClaimedSeat, LeaseRef) {
+        let seat = take_ticket(f, character, ticket);
+        f.node.attach_seat(GAME, lease, 1).unwrap();
+        seat
+    }
+
+    /// Stage A to the take of a signed `ticket`; the world has not attached the seat.
+    fn take_ticket(f: &mut Fixture, character: &str, ticket: Vec<u8>) -> (ClaimedSeat, LeaseRef) {
         let claimed = claim(f, ticket);
         f.gate.stage_b_verify(&claimed, &admission(USER_HASH, 0, MANIFEST)).unwrap();
         let gate = LinkTicketGate::new(f.node.clone(), Arc::clone(&f.games));
         let (taken, request) = (claimed.clone(), join(character, 1));
-        let taking = std::thread::spawn(move || gate.take_seat(&taken, &request, &login(), MANIFEST));
+        let taking = std::thread::spawn(move || gate.take_seat(&taken, &request, Some(&login()), MANIFEST));
         let ControlFrame::SeatTake { lease_id, lease_epoch, attempt_id, .. } = f.conn.next() else {
             panic!("no take")
         };
@@ -2281,7 +2433,6 @@ pub(super) mod tests {
             verdict: SeatTakeVerdict::Active,
         });
         let taken = taking.join().unwrap().unwrap();
-        f.node.attach_seat(GAME, lease, 1).unwrap();
         (claimed, taken)
     }
 
@@ -2336,16 +2487,16 @@ pub(super) mod tests {
 
         // The take: another character (R3(e)) or game is refused before any `SeatTake`.
         assert_eq!(
-            f.gate.take_seat(&claimed, &join("Other", 1), &login(), MANIFEST),
+            f.gate.take_seat(&claimed, &join("Other", 1), Some(&login()), MANIFEST),
             Err(TicketReject::WrongCharacter)
         );
         assert_eq!(
-            f.gate.take_seat(&claimed, &join("hero", 2), &login(), MANIFEST),
+            f.gate.take_seat(&claimed, &join("hero", 2), Some(&login()), MANIFEST),
             Err(TicketReject::WrongGame)
         );
         let gate = LinkTicketGate::new(f.node.clone(), Arc::clone(&f.games));
         let (taken, request) = (claimed.clone(), join("hero", 1));
-        let taking = std::thread::spawn(move || gate.take_seat(&taken, &request, &login(), MANIFEST));
+        let taking = std::thread::spawn(move || gate.take_seat(&taken, &request, Some(&login()), MANIFEST));
         let ControlFrame::SeatTake { lease_id, lease_epoch, attempt_id, user_hash, negotiated_manifest, .. } =
             f.conn.next()
         else {
@@ -3374,6 +3525,7 @@ pub(super) mod tests {
             exit_after: None,
             exit_on_input_end: false,
             exit_on_drain: false,
+            classic_seats: false,
             seats: 1,
             game_slots: 1,
             compression: Compression::Raw,
@@ -3426,7 +3578,7 @@ pub(super) mod tests {
                 .unwrap();
             let gate = LinkTicketGate::new(inner.node.clone(), Arc::clone(&inner.games));
             let request = join("Hero", local_id);
-            let taking = std::thread::spawn(move || gate.take_seat(&claimed, &request, &login(), MANIFEST));
+            let taking = std::thread::spawn(move || gate.take_seat(&claimed, &request, Some(&login()), MANIFEST));
             let ControlFrame::SeatTake { lease_id, lease_epoch, attempt_id, .. } = inner.conn.next() else {
                 panic!("no take")
             };

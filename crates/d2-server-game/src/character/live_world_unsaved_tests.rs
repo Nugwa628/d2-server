@@ -24,12 +24,12 @@ use crate::{
 const AXE: [u8; 4] = *b"hax ";
 const SHIELD: [u8; 4] = *b"buc ";
 
-struct Pair {
-    world: LiveWorld,
-    peers: [Peer; 2],
-    admissions: Vec<NativeAdmission>,
+pub(super) struct Pair {
+    pub(super) world: LiveWorld,
+    pub(super) peers: [Peer; 2],
+    pub(super) admissions: Vec<NativeAdmission>,
     originals: Vec<LiveSave>,
-    tables: NativeTables,
+    pub(super) tables: NativeTables,
 }
 
 impl Pair {
@@ -57,7 +57,7 @@ impl Pair {
         save
     }
 
-    fn step(&mut self, frames: u32) {
+    pub(super) fn step(&mut self, frames: u32) {
         for _ in 0..frames {
             let next = self.world.game.frame + 1;
             self.world.frame(next, BTreeMap::new()).unwrap();
@@ -66,7 +66,7 @@ impl Pair {
 }
 
 /// Two native characters who own their starting items, in one world per installation.
-fn pairs() -> impl Iterator<Item = Pair> {
+pub(super) fn pairs() -> impl Iterator<Item = Pair> {
     native_paths().into_iter().map(|path| {
         let root = DataRoot::native_d2r(path);
         root.share_reads();

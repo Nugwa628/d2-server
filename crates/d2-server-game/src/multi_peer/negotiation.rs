@@ -23,6 +23,58 @@ pub(super) fn offered_manifest(profile: Profile) -> ModManifest {
     manifest
 }
 
+/// What a 1.14d seat is offered of the same manifest, from the mod channels its ticket grants. `Err` names the package
+/// without which it cannot play, and which its ticket does not grant.
+#[cfg(feature = "quic")]
+pub(super) fn classic_manifest(profile: Profile, limits: d2_tickets::SeatCapabilities) -> Result<ModManifest, String> {
+    filter_classic(offered_manifest(profile), &crate::mods::active_mod_builtins(), limits)
+}
+
+/// Conveniences of the D2R client's own panels. A 1.14d seat plays without them, also where the realm requires them.
+/// NOTE(follow-up): `dev-menu` is also exempted here so 1.14d seats can join realms that enable `median-xl-2012-dev-menu`
+/// (`required = true` by default for D2R) while 1.14d stays without `dev-menu` (`allows_channel("dev-menu") == false`,
+/// `dev_menu = false`). Backport `dev-menu` support to the 1.14d client later (with full server-side authorization).
+#[cfg(feature = "quic")]
+const D2R_ONLY: [&str; 6] = [
+    crate::builtins::stash_send::STASH_SEND_NAME,
+    crate::builtins::stash_tabs::STASH_TABS_NAME,
+    crate::builtins::vendor_refresh::VENDOR_REFRESH_NAME,
+    crate::builtins::belt_refill::BELT_REFILL_NAME,
+    crate::builtins::combat_telemetry::COMBAT_TELEMETRY_NAME,
+    crate::builtins::dev_menu::DEV_MENU_NAME,
+];
+
+#[cfg(feature = "quic")]
+fn filter_classic(
+    mut manifest: ModManifest,
+    builtins: &std::collections::BTreeMap<String, String>,
+    limits: d2_tickets::SeatCapabilities,
+) -> Result<ModManifest, String> {
+    use d2_gs::d2r::{BAG_ROWS, MISSILE_OUTCOMES, WIDE_STATES};
+
+    let mut missing = None;
+    manifest.mods.retain(|entry| {
+        let builtin = builtins.get(&entry.mod_id).map(String::as_str);
+        let offered = match (entry.mod_id.as_str(), builtin) {
+            (BAG_ROWS | MISSILE_OUTCOMES, _) => return false,
+            (WIDE_STATES, _) => return limits.allows_channel(WIDE_STATES),
+            (_, Some(builtin)) => limits.allows_channel(builtin),
+            (_, None) => return entry.required,
+        };
+        // Without the page mod's channel the client could neither show nor keep page 6.
+        let needed = match builtin {
+            Some(crate::builtins::player_pages::PLAYER_PAGES_NAME) => true,
+            Some(name) if D2R_ONLY.contains(&name) => false,
+            _ => entry.required,
+        };
+        if !offered && needed {
+            missing.get_or_insert_with(|| entry.mod_id.clone());
+        }
+        offered
+    });
+    missing.map_or(Ok(manifest), Err)
+}
+
 pub(super) fn negotiate(
     socket: &mut PeerStream,
     profile: Profile,
@@ -103,5 +155,111 @@ mod tests {
             offered_manifest(Profile::new(1, EXTENDED_CAPABILITIES)),
             mods.offering_wide_states().offering_bag_rows().offering_missile_outcomes()
         );
+    }
+}
+
+#[cfg(all(test, feature = "quic"))]
+mod classic_tests {
+    use d2_gs::d2r::{BAG_ROWS, ModManifest, ModManifestEntry, WIDE_STATES};
+    use d2_tickets::{SEAT_CAP_CLASSIC_114D, SEAT_CHANNELS, SEAT_CHANNELS_KNOWN, SeatCapabilities, seat_channel_bit};
+
+    use super::filter_classic;
+    use crate::builtins::player_pages::PLAYER_PAGES_NAME;
+
+    /// The mod ids left for a seat with the channels of `granted`; each entry is a mod id, its built-in and `required`.
+    fn left(mods: &[(&str, Option<&str>, bool)], granted: u32) -> Result<Vec<String>, String> {
+        let manifest = ModManifest {
+            mods: mods
+                .iter()
+                .zip(1u16..)
+                .map(|(&(id, _, required), channel_id)| ModManifestEntry {
+                    channel_id,
+                    mod_id: id.into(),
+                    min_version: "1.0.0".into(),
+                    required,
+                })
+                .collect(),
+        };
+        let builtins = mods.iter().filter_map(|&(id, builtin, _)| Some((id.into(), builtin?.into()))).collect();
+        let limits = SeatCapabilities { flags: SEAT_CAP_CLASSIC_114D, mod_channels: granted };
+        filter_classic(manifest, &builtins, limits).map(|manifest| manifest.mods.into_iter().map(|entry| entry.mod_id).collect())
+    }
+
+    #[test]
+    fn a_seat_is_offered_only_the_channels_of_its_ticket() {
+        let pages = seat_channel_bit(PLAYER_PAGES_NAME).unwrap();
+        for name in SEAT_CHANNELS.into_iter().filter(|name| *name != PLAYER_PAGES_NAME && *name != WIDE_STATES) {
+            let mods = [("some-mod", Some(name), false)];
+            assert_eq!(left(&mods, seat_channel_bit(name).unwrap()).unwrap(), ["some-mod"], "{name}");
+            assert!(left(&mods, SEAT_CHANNELS_KNOWN & !seat_channel_bit(name).unwrap()).unwrap().is_empty(), "{name}");
+            // These are for the D2R client alone: a realm that requires them of it still takes a 1.14d seat.
+            let required = [("some-mod", Some(name), true)];
+            assert!(left(&required, 0).unwrap().is_empty(), "{name}");
+        }
+        assert_eq!(left(&[("pages-mod", Some(PLAYER_PAGES_NAME), false)], pages).unwrap(), ["pages-mod"]);
+        // Without that channel the client would lose sight of page 6.
+        assert_eq!(left(&[("pages-mod", Some(PLAYER_PAGES_NAME), false)], SEAT_CHANNELS_KNOWN & !pages), Err("pages-mod".into()));
+        assert_eq!(left(&[(WIDE_STATES, None, false)], seat_channel_bit(WIDE_STATES).unwrap()).unwrap(), [WIDE_STATES]);
+        assert!(left(&[(WIDE_STATES, None, false)], 0).unwrap().is_empty());
+    }
+
+    #[test]
+    fn only_a_d2r_seat_is_offered_missile_outcomes() {
+        use d2_gs::d2r::{EXTENDED_CAPABILITIES, MISSILE_OUTCOMES, MISSILE_OUTCOMES_CHANNEL, Profile};
+
+        let profile = Profile::new(1, EXTENDED_CAPABILITIES);
+        assert!(super::offered_manifest(profile).offers_missile_outcomes(), "a D2R seat");
+        for granted in [0, classic_client(), SEAT_CHANNELS_KNOWN, u32::MAX] {
+            let limits = SeatCapabilities { flags: SEAT_CAP_CLASSIC_114D, mod_channels: granted };
+            let offer = super::classic_manifest(profile, limits).unwrap();
+            assert!(offer.mods.iter().all(|entry| entry.mod_id != MISSILE_OUTCOMES && entry.channel_id != MISSILE_OUTCOMES_CHANNEL));
+            // A 1.14d client must answer every entry it is offered, so not even a required one may reach it.
+            assert!(left(&[(MISSILE_OUTCOMES, None, true)], granted).unwrap().is_empty(), "{granted:#x}");
+        }
+    }
+
+    #[test]
+    fn no_grant_brings_the_developer_menu_or_the_bag_rows() {
+        let menu = crate::builtins::dev_menu::DEV_MENU_NAME;
+        // A 1.14d seat is never offered `dev-menu` (even when `required = true` for D2R), nor `bag-rows`.
+        assert_eq!(left(&[("menu", Some(menu), false), (BAG_ROWS, None, true)], u32::MAX).unwrap(), Vec::<String>::new());
+        assert_eq!(left(&[("menu", Some(menu), true)], u32::MAX).unwrap(), Vec::<String>::new());
+        // Plain data is named only when everybody must have it.
+        let data = [("data", None, true), ("cosmetic", None, false)];
+        assert_eq!(left(&data, 0).unwrap(), ["data"]);
+    }
+
+    /// The packages of the live Median XL realm (all 8 server mods, including `dev-menu` which defaults to `required = true`).
+    const MEDIAN_XL: [(&str, Option<&str>, bool); 9] = [
+        ("data", None, true),
+        ("pages", Some("player-pages"), true),
+        ("send", Some("stash-send"), true),
+        ("tabs", Some("stash-tabs"), true),
+        ("vendor", Some("vendor-refresh"), true),
+        ("belt", Some("belt-refill"), true),
+        ("telemetry", Some("combat-telemetry"), true),
+        ("dev-menu", Some("dev-menu"), true),
+        (WIDE_STATES, None, false),
+    ];
+
+    fn classic_client() -> u32 {
+        seat_channel_bit(WIDE_STATES).unwrap() | seat_channel_bit(PLAYER_PAGES_NAME).unwrap()
+    }
+
+    #[test]
+    fn the_median_xl_realm_takes_a_seat_with_only_wide_states_and_pages() {
+        assert_eq!(left(&MEDIAN_XL, classic_client()).unwrap(), ["data", "pages", WIDE_STATES]);
+    }
+
+    #[test]
+    fn what_a_seat_cannot_do_without_still_refuses_it() {
+        let wide = seat_channel_bit(WIDE_STATES).unwrap();
+        assert_eq!(left(&MEDIAN_XL, wide), Err("pages".into()));
+        for name in ["ragdoll-physics", "not-known-yet"] {
+            let mods = [&MEDIAN_XL[..], &[("extra", Some(name), true)]].concat();
+            for granted in [classic_client(), u32::MAX] {
+                assert_eq!(left(&mods, granted), Err("extra".into()), "{name}");
+            }
+        }
     }
 }

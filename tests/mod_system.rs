@@ -713,9 +713,9 @@ number = 1
             }],
         )
         .unwrap();
-        assert_eq!(manifest.mods.len(), 1);
+        let offered: Vec<_> = manifest.mods.iter().map(|entry| entry.mod_id.as_str()).collect();
+        assert_eq!(offered, ["echo-net", d2r::MISSILE_OUTCOMES]);
         let ch = manifest.mods[0].channel_id;
-        assert_eq!(manifest.mods[0].mod_id, "echo-net");
         assert_ne!(ch, 0);
 
         let mut stream = Inbound::new(tcp);

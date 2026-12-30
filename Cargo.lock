@@ -708,6 +708,7 @@ name = "d2-transport"
 version = "0.1.0"
 dependencies = [
  "bytes",
+ "libc",
  "quinn",
  "rcgen",
  "ring",
@@ -717,6 +718,7 @@ dependencies = [
  "sha2 0.10.9",
  "socket2",
  "tokio",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

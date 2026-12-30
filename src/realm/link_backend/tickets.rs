@@ -4,13 +4,16 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use d2_link::control::{
     ControlFrame, HeartbeatSeat, HeldLease, LocalSeatState, SeatClaimVerdict, SeatOffer,
-    SeatTakeVerdict, SnapshotSeat,
+    SeatTakeDevice, SeatTakeVerdict, SnapshotSeat,
 };
-use d2_link::{ADMITTING_TTL_MS, FenceClock, SeatRecord, TAKE_ACK_DEADLINE_MS, ZERO_GROUP_ID};
+use d2_link::{
+    ADMITTING_TTL_MS, EDITION_MASK_CLASSIC_SEATS, FenceClock, SeatRecord, TAKE_ACK_DEADLINE_MS,
+    ZERO_GROUP_ID,
+};
 use d2_tickets::{
-    DecodedTicket, KeyState, PublicKeyEntry, ReplayCache, ReplayError, TicketError, VerifierKeys,
-    VerifyContext, encode_character_name, encode_node_id, identity_ref_from_user_hash, nonce_hash,
-    verify_ticket,
+    AnyTicket, KeyState, PublicKeyEntry, ReplayCache, ReplayError, SeatGrant, TicketError,
+    VerifierKeys, VerifyContext, encode_character_name, encode_node_id,
+    identity_ref_from_user_hash, nonce_hash, verify_any_ticket, verify_ticket,
 };
 
 use super::fsm::{LinkConfig, LinkCore, LinkSignal, SeatLostReason, SeatOutcome};
@@ -26,6 +29,17 @@ pub(crate) mod abort_reason {
     pub const DISCONNECT: u8 = 3;
     pub const MANIFEST: u8 = 4;
     pub const IDENTITY: u8 = 5;
+    /// The hub asked for the seat's end.
+    pub const ENDED: u8 = 6;
+}
+
+/// Who the client proved to be on this connection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SeatIdentity {
+    /// The realm proof.
+    Owner { user_hash: [u8; 32], entitlements: u32 },
+    /// A signature with the session key that a 1.14d seat's ticket names.
+    Classic { session_key: [u8; 32] },
 }
 
 /// The game a ticket is presented to: stage A checks the ticket against these flags before any proof.
@@ -94,6 +108,8 @@ pub(crate) struct ClaimGrant {
     pub identity_ref: [u8; 16],
     /// The Ed25519-verified ticket's developer-menu claim.
     pub dev_menu: bool,
+    /// The signed limits of a 1.14d seat.
+    pub grant: Option<SeatGrant>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -112,6 +128,7 @@ pub(crate) enum TakeStatus {
 
 #[derive(Clone, Copy, Debug)]
 struct Facts {
+    grant: Option<SeatGrant>,
     edition: u8,
     mod_manifest_sha256: [u8; 32],
     identity_ref: [u8; 16],
@@ -167,6 +184,8 @@ impl Stage {
 
 struct PendingSeat {
     offer: SeatOffer,
+    /// The limits of a 1.14d seat; `None` for a native one.
+    grant: Option<SeatGrant>,
     record: Option<SeatRecord>,
     facts: Option<Facts>,
     stage: Stage,
@@ -190,6 +209,8 @@ pub(super) struct TicketState {
     node_cert_sha256: [u8; 32],
     gsid: u32,
     max_pending: usize,
+    /// The node announced that it takes 1.14d seats.
+    classic_seats: bool,
 }
 
 impl TicketState {
@@ -206,6 +227,7 @@ impl TicketState {
             node_cert_sha256: cfg.endpoint.node_cert_sha256,
             gsid: cfg.gsid,
             max_pending: usize::from(cfg.max_seats) * 2 + 4,
+            classic_seats: cfg.edition_mask & EDITION_MASK_CLASSIC_SEATS != 0,
         })
     }
 
@@ -243,6 +265,10 @@ impl TicketState {
 
     pub(super) fn compromised_keys(&self) -> &BTreeSet<u8> {
         &self.compromised
+    }
+
+    pub(super) fn takes_classic_seats(&self) -> bool {
+        self.classic_seats
     }
 
     pub(super) fn pending_count(&self) -> usize {
@@ -419,8 +445,8 @@ impl TicketState {
         deadline_ms: u64,
         attempt_id: [u8; 16],
     ) -> Result<(ClaimHandle, [u8; 16]), TicketReject> {
-        let decoded = DecodedTicket::decode(raw_ticket).map_err(TicketReject::Ticket)?;
-        if self.compromised.contains(&decoded.key_id) {
+        // Both versions carry the key id behind the version byte, and nothing else is read before the signature check.
+        if raw_ticket.get(1).is_some_and(|key_id| self.compromised.contains(key_id)) {
             return Err(TicketReject::Ticket(TicketError::KeyCompromised));
         }
         let mut ctx = VerifyContext::new(
@@ -434,7 +460,12 @@ impl TicketState {
         ctx.expected_hardcore = Some(target.hardcore);
         ctx.expected_ladder = Some(target.ladder);
         ctx.expected_game_uid = Some(target.game_uid);
-        let verified = verify_ticket(raw_ticket, &self.keys, &ctx).map_err(TicketReject::Ticket)?;
+        let verified = if self.classic_seats {
+            verify_any_ticket(raw_ticket, &self.keys, &ctx)
+        } else {
+            verify_ticket(raw_ticket, &self.keys, &ctx).map(AnyTicket::Native)
+        }
+        .map_err(TicketReject::Ticket)?;
         let body = verified.body();
         let key = (body.lease_id, body.lease_epoch);
         let seat = self
@@ -456,17 +487,19 @@ impl TicketState {
             && offer.account_ref == body.account_ref
             && offer.identity_ref == body.identity_ref
             && character_matches
+            && seat.grant.as_ref() == verified.grant()
             && offer.ticket_nonce_hash == nonce_hash(&body.nonce);
         if !matches {
             return Err(TicketReject::NoMatchingOffer);
         }
         self.replay
-            .admit(&verified, hub_now_ms)
+            .admit_any(&verified, hub_now_ms)
             .map_err(|e| match e {
                 ReplayError::Replayed => TicketReject::Replayed,
                 ReplayError::Busy => TicketReject::ReplayBusy,
             })?;
         seat.facts = Some(Facts {
+            grant: verified.grant().copied(),
             edition: body.edition,
             mod_manifest_sha256: body.mod_manifest_sha256,
             identity_ref: body.identity_ref,
@@ -497,7 +530,7 @@ impl<C: FenceClock> LinkCore<C> {
         self.tickets.pending_count()
     }
 
-    pub(super) fn on_seat_offer(&mut self, offer: SeatOffer) {
+    pub(super) fn on_seat_offer(&mut self, offer: SeatOffer, grant: Option<SeatGrant>) {
         let key = (offer.lease_id, offer.lease_epoch);
         let acceptable = self.fence_guard()
             && !self.tickets.seats.contains_key(&key)
@@ -515,6 +548,7 @@ impl<C: FenceClock> LinkCore<C> {
             key,
             PendingSeat {
                 offer,
+                grant,
                 record: None,
                 facts: None,
                 stage: Stage::Offered,
@@ -615,6 +649,7 @@ impl<C: FenceClock> LinkCore<C> {
                             mod_manifest_sha256: facts.mod_manifest_sha256,
                             identity_ref: facts.identity_ref,
                             dev_menu: facts.dev_menu,
+                            grant: facts.grant,
                         })
                     }
                     _ => ClaimStatus::Failed(self.seat_outcome(key.0, key.1)),
@@ -670,8 +705,7 @@ impl<C: FenceClock> LinkCore<C> {
         lease_id: u64,
         lease_epoch: u64,
         manifest_digest: [u8; 32],
-        user_hash: [u8; 32],
-        entitlements: u32,
+        identity: SeatIdentity,
         required_entitlements: u32,
     ) -> Result<(), StageBError> {
         let seat = self
@@ -686,7 +720,16 @@ impl<C: FenceClock> LinkCore<C> {
         if manifest_digest != facts.mod_manifest_sha256 {
             return Err(StageBError::Manifest);
         }
-        if identity_ref_from_user_hash(&user_hash) != facts.identity_ref {
+        let (proven, entitlements) = match identity {
+            SeatIdentity::Owner { user_hash, entitlements } => {
+                (facts.grant.is_none() && identity_ref_from_user_hash(&user_hash) == facts.identity_ref, entitlements)
+            }
+            // The key signed this connection; the ticket ties it to the identity. It brings no entitlements.
+            SeatIdentity::Classic { session_key } => {
+                (facts.grant.is_some_and(|grant| *grant.session_key() == session_key), 0)
+            }
+        };
+        if !proven {
             return Err(StageBError::Identity);
         }
         if entitlements & required_entitlements != required_entitlements {
@@ -696,13 +739,13 @@ impl<C: FenceClock> LinkCore<C> {
         Ok(())
     }
 
-    /// Marks the seat `taking` and sends `SeatTake`; the hub must answer within the 6 s take-ack deadline.
+    /// Marks the seat `taking` and sends `SeatTake`, or `SeatTakeDevice` for a 1.14d seat; the hub must answer within
+    /// the 6 s take-ack deadline.
     pub(crate) fn take_seat(
         &mut self,
         lease_id: u64,
         lease_epoch: u64,
-        user_hash: [u8; 32],
-        entitlements: u32,
+        identity: SeatIdentity,
         negotiated_manifest: [u8; 32],
     ) -> Result<(), SeatError> {
         self.enforce_deadlines();
@@ -739,13 +782,24 @@ impl<C: FenceClock> LinkCore<C> {
             Stage::TakeActive { .. } => return Ok(()),
             _ => return Err(SeatError::NotAdmitting),
         };
-        self.send(ControlFrame::SeatTake {
-            lease_id,
-            lease_epoch,
-            attempt_id,
-            user_hash,
-            entitlements,
-            negotiated_manifest,
+        let identity_ref = seat.offer.identity_ref;
+        self.send(match identity {
+            SeatIdentity::Owner { user_hash, entitlements } => ControlFrame::SeatTake {
+                lease_id,
+                lease_epoch,
+                attempt_id,
+                user_hash,
+                entitlements,
+                negotiated_manifest,
+            },
+            SeatIdentity::Classic { session_key } => ControlFrame::SeatTakeDevice(SeatTakeDevice {
+                lease_id,
+                lease_epoch,
+                attempt_id,
+                identity_ref,
+                device_key: session_key,
+                negotiated_manifest,
+            }),
         });
         Ok(())
     }
@@ -929,6 +983,32 @@ impl<C: FenceClock> LinkCore<C> {
                     lease_epoch,
                     reason: why,
                 });
+            }
+        }
+    }
+
+    /// The hub ends a 1.14d seat that is not attached yet: today's abort of a pending seat. An
+    /// offer nobody claimed has no attempt; the hub takes the zero id for it.
+    pub(super) fn end_ticket_seat(&mut self, lease_id: u64, lease_epoch: u64) {
+        let key = (lease_id, lease_epoch);
+        let Some(seat) = self.tickets.seats.get(&key).filter(|seat| seat.grant.is_some()) else {
+            return;
+        };
+        match seat.stage {
+            Stage::Offered => {
+                self.tickets.seats.remove(&key);
+                self.send(ControlFrame::SeatAbort {
+                    lease_id,
+                    lease_epoch,
+                    attempt_id: [0; 16],
+                    reason: abort_reason::ENDED,
+                });
+            }
+            // The abort already waits for the link.
+            Stage::Aborting { .. } => {}
+            _ => {
+                self.abort_pending(lease_id, lease_epoch, abort_reason::ENDED, SeatOutcome::Revoked);
+                self.emit(LinkSignal::SeatLost { lease_id, lease_epoch, reason: SeatLostReason::Revoked });
             }
         }
     }

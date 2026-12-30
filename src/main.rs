@@ -37,6 +37,7 @@ mod realm_character;
 
 const USAGE: &str = "\
 Usage:
+  d2-server --version
   d2-server check-data [--data-dir PATH] [--data legacy|d2r] [--mod-dir PATH] [--d2r-unverified-build]
       [--classic] --d2r-report
   d2-server check-data [--data-dir PATH] [--data legacy|d2r] [--mod-dir PATH] [--d2r-unverified-build]
@@ -118,7 +119,7 @@ Usage:
       [--exit-on-input-end] [--live-world | --admission-probe] [--game-seed SEED]
       [--periodic-save-frames N] [--dev-menu-accounts LIST]...
       [--quic-only --quic-identity BASE [--quic-threads N] [--quic-cc cubic|bbr] [--realm-proof]
-       [--advertise ADDR|IP]... (at most 4) [--link-bundle PATH [--exit-on-drain]]]
+       [--advertise ADDR|IP]... (at most 4) [--link-bundle PATH [--exit-on-drain] [--classic-seats]]]
   d2-server serve-tcpip -ip ADDR[:PORT] [--d2r] [--shared-stash] [--data-dir PATH] [--data legacy|d2r] [--mod-dir PATH]
       [--realm-proof-cert PATH --realm-proof-key PATH [--realm-proof-bans PATH] [--realm-proof-ttl SECONDS]
        [--realm-proof-login-limit N]]
@@ -344,6 +345,8 @@ whole games through the hub. It needs --quic-only, --quic-identity BASE, --realm
 hub's enrollment and creates the identity if absent. When the hub supersedes this node, does not welcome it or refuses
 its version, the process exits with status 75, 76 or 78 after every game has stopped. Add --exit-on-drain with
 --link-bundle to exit cleanly with status 0 once the hub sends Drain and active games drop to 0.
+Add --classic-seats with --link-bundle to tell the hub that this node takes seats of 1.14d clients. Without it the node
+refuses their tickets.
 Use --dev-menu-accounts LIST (repeatable, comma-separated; also D2_SERVER_DEV_MENU_ACCOUNTS, which is unioned in) to
 allow the developer menu for gateway-vouched account names on a --store realm. Names are trimmed, lowercased and must
 match [a-z0-9_-]{1,31}; the default is empty, so no seat gets the menu. A --link-bundle node refuses both: it takes
@@ -442,8 +445,22 @@ fn apply_runtime_profile(
     Ok(profile)
 }
 
+fn version() -> String {
+    let version = concat!("d2-server ", env!("CARGO_PKG_VERSION"));
+    d2_server::realm_proof::TEST_BUILD.map_or_else(|| version.into(), |notice| format!("{version} {notice}"))
+}
+
 fn main() -> ExitCode {
     let raw_args: Vec<OsString> = env::args_os().skip(1).collect();
+    if raw_args.first().is_some_and(|mode| mode == "--version") {
+        println!("{}", version());
+        return ExitCode::SUCCESS;
+    }
+    let takes_proofs = ["serve-realm", "serve-tcpip", "serve-control"];
+    let hosts = raw_args.iter().any(|arg| takes_proofs.iter().any(|mode| arg == mode));
+    if hosts && d2_server::realm_proof::TEST_BUILD.is_some() {
+        eprintln!("WARNING: {}", version());
+    }
     let is_control = raw_args.first().is_some_and(|mode| mode == "serve-control");
     let (overrides, raw_args) = match extract_profile_flags(raw_args.into_iter()) {
         Ok(parsed) => parsed,
@@ -1426,6 +1443,7 @@ impl RealmProofCliOptions {
 
 fn serve_tcpip(args: impl Iterator<Item = OsString>, runtime_profile: RuntimeProfile) -> Result<(), Box<dyn Error>> {
     let (config, exit_on_input_end, shared_stash, realm_proof_opts) = parse_tcpip_config(args)?;
+    d2_transport::udp::check_bind_addr(config.listen)?;
     let config = apply_tcpip_runtime_profile(config, runtime_profile)?;
     let realm_proof = realm_proof_opts.build(false)?;
     let stop = d2_server::host::StopHandle::default();
@@ -1891,6 +1909,7 @@ fn prepare_realm(
     runtime_profile: RuntimeProfile,
 ) -> Result<(realm::Config, bool, Option<std::sync::Arc<d2_server::realm_proof::RealmProofGate>>), Box<dyn Error>> {
     let (mut config, shared_stash, realm_proof_opts) = parse_realm_options(args)?;
+    d2_transport::udp::check_bind_addr(config.listen)?;
     union_dev_menu_env(
         &mut config.dev_menu_accounts,
         config.link_bundle.is_some(),
@@ -1978,6 +1997,7 @@ fn parse_realm_options(
     let mut exit_after = None;
     let mut exit_on_input_end = false;
     let mut exit_on_drain = false;
+    let mut classic_seats = false;
     let mut live_world = false;
     let mut admission_probe = false;
     let mut game_seed = None;
@@ -2037,6 +2057,10 @@ fn parse_realm_options(
         }
         if arg == "--exit-on-input-end" {
             exit_on_input_end = true;
+            continue;
+        }
+        if arg == "--classic-seats" {
+            classic_seats = true;
             continue;
         }
         if arg == "--exit-on-drain" {
@@ -2163,6 +2187,8 @@ fn parse_realm_options(
         write_saves = true;
     } else if exit_on_drain {
         return Err("--exit-on-drain requires --link-bundle".into());
+    } else if classic_seats {
+        return Err("--classic-seats requires --link-bundle".into());
     }
     if shared_stash && !native {
         return Err("--shared-stash requires --d2r".into());
@@ -2246,6 +2272,7 @@ fn parse_realm_options(
         exit_after,
         exit_on_input_end,
         exit_on_drain,
+        classic_seats,
         live_world,
         game_seed,
         periodic_save_frames: periodic_save_frames.unwrap_or(if link_bundle.is_some() {

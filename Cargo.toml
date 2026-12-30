@@ -110,6 +110,8 @@ sha1 = { workspace = true }
 [features]
 # QUIC realm transport; off by default, so the default build links no quinn or ring.
 quic = ["d2-server-game/quic", "d2-transport/quic", "d2-gs/quic", "d2-bnet/quic", "dep:d2-link", "d2-link?/quic", "dep:d2-tickets", "dep:sha2"]
+# TEST ONLY: takes made-up owner proofs instead of Battle.net's and listens on loopback only.
+rig-proof = ["d2-server-game/rig-proof"]
 
 # Iteration builds: release code generation with incremental compilation and many codegen
 # units, so a one-file edit rebuilds in seconds. `release` stays the profile of the checks.

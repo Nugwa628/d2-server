@@ -15,6 +15,48 @@ pub(crate) const EXTRA_PAGE_MAX_EDGE: u8 = 16;
 /// Pages 0 through 4 are the vanilla grids. The saved page field holds `page + 1` in three bits.
 pub(crate) const EXTRA_PAGE_IDS: RangeInclusive<u8> = 5..=6;
 
+/// The cells an item covers on a grid page. A client picks the position, so the edges are exact for every `i32`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Footprint {
+    x: i64,
+    y: i64,
+    right: i64,
+    bottom: i64,
+}
+
+impl Footprint {
+    pub(crate) fn new((x, y): (i32, i32), (w, h): (i32, i32)) -> Self {
+        let (x, y) = (i64::from(x), i64::from(y));
+        Self { x, y, right: x + i64::from(w), bottom: y + i64::from(h) }
+    }
+
+    fn is_empty(self) -> bool {
+        self.right <= self.x || self.bottom <= self.y
+    }
+
+    /// Not empty and wholly inside a grid of `cols` by `rows` cells.
+    pub(crate) fn fits(self, (cols, rows): (u8, u8)) -> bool {
+        self.inside(Self::new((0, 0), (cols.into(), rows.into())))
+    }
+
+    /// Not empty and wholly inside `outer`.
+    fn inside(self, outer: Self) -> bool {
+        !self.is_empty() && self.x >= outer.x && self.y >= outer.y && self.right <= outer.right && self.bottom <= outer.bottom
+    }
+
+    /// The two footprints share at least one cell.
+    pub(crate) fn overlaps(self, other: Self) -> bool {
+        !self.is_empty() && !other.is_empty() && self.x < other.right && other.x < self.right && self.y < other.bottom && other.y < self.bottom
+    }
+
+    /// The covered cells that lie on a grid of `width` by `height` cells.
+    pub(crate) fn cells(self, width: usize, height: usize) -> impl Iterator<Item = (usize, usize)> {
+        let clip = |from: i64, to: i64, len: usize| from.clamp(0, len as i64) as usize..to.clamp(0, len as i64) as usize;
+        let columns = clip(self.x, self.right, width);
+        clip(self.y, self.bottom, height).flat_map(move |y| columns.clone().map(move |x| (x, y)))
+    }
+}
+
 /// A cell rectangle on an extra page. A zero width or height is unplaced and contains nothing.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct GridRect {
@@ -29,20 +71,18 @@ impl GridRect {
         Self { x, y, w, h }
     }
 
-    const fn placed(self) -> bool {
-        self.w > 0 && self.h > 0
+    fn footprint(self) -> Footprint {
+        Footprint::new((self.x.into(), self.y.into()), (self.w.into(), self.h.into()))
     }
 
     /// The `w` by `h` footprint at `(x, y)` lies wholly inside the rectangle.
     pub(crate) fn contains(self, x: i32, y: i32, w: i32, h: i32) -> bool {
-        let (rx, ry) = (i32::from(self.x), i32::from(self.y));
-        self.placed() && x >= rx && y >= ry && x + w <= rx + i32::from(self.w) && y + h <= ry + i32::from(self.h)
+        Footprint::new((x, y), (w, h)).inside(self.footprint())
     }
 
     /// The footprint shares at least one cell with the rectangle.
     pub(crate) fn overlaps(self, x: i32, y: i32, w: i32, h: i32) -> bool {
-        let (rx, ry) = (i32::from(self.x), i32::from(self.y));
-        self.placed() && w > 0 && h > 0 && x < rx + i32::from(self.w) && rx < x + w && y < ry + i32::from(self.h) && ry < y + h
+        Footprint::new((x, y), (w, h)).overlaps(self.footprint())
     }
 
     fn overlaps_rect(self, other: Self) -> bool {
@@ -93,7 +133,7 @@ impl ExtraPage {
         }
         let page = Self { page_id, cols, rows, charm_rects };
         for (index, rect) in page.charm_rects.iter().enumerate() {
-            if !rect.placed() || !GridRect::new(0, 0, cols, rows).contains(rect.x.into(), rect.y.into(), rect.w.into(), rect.h.into()) {
+            if !rect.footprint().fits((cols, rows)) {
                 return Err(ExtraPageError::BadCharmRect { page: page_id, index });
             }
             if page.charm_rects[..index].iter().any(|earlier| earlier.overlaps_rect(*rect)) {
@@ -115,6 +155,18 @@ impl ExtraPage {
         &self.charm_rects
     }
 
+    /// The part of the page the client shows: the bounding box of the charm rects, or the whole page without any.
+    pub(crate) fn visible(&self) -> GridRect {
+        self.charm_rects
+            .iter()
+            .copied()
+            .reduce(|a, b| {
+                let (x, y) = (a.x.min(b.x), a.y.min(b.y));
+                GridRect::new(x, y, (a.x + a.w).max(b.x + b.w) - x, (a.y + a.h).max(b.y + b.h) - y)
+            })
+            .unwrap_or(GridRect::new(0, 0, self.cols, self.rows))
+    }
+
     /// The index of the charm rect holding the whole `w` by `h` footprint at `(x, y)`.
     pub(crate) fn charm_rect_containing(&self, x: i32, y: i32, w: i32, h: i32) -> Option<usize> {
         self.charm_rects.iter().position(|rect| rect.contains(x, y, w, h))
@@ -122,7 +174,7 @@ impl ExtraPage {
 
     /// In the grid, never straddling a charm rect, and only a charm inside one.
     pub(crate) fn placement_allowed(&self, x: i32, y: i32, w: i32, h: i32, charm: bool) -> bool {
-        if w <= 0 || h <= 0 || x < 0 || y < 0 || x + w > i32::from(self.cols) || y + h > i32::from(self.rows) {
+        if !Footprint::new((x, y), (w, h)).fits(self.dimensions()) {
             return false;
         }
         if self.charm_rects.iter().all(|rect| !rect.overlaps(x, y, w, h)) {
@@ -475,14 +527,53 @@ pub(crate) mod extra_page_tests {
 
     #[test]
     fn pickup_overflows_to_extra_pages_in_configured_order() {
-        let mut loot = extra_loot(extra_config());
+        let mut loot = extra_loot(vec![ExtraPage::new(5, 8, 4, Vec::new()).unwrap(), ExtraPage::new(6, 16, 16, Vec::new()).unwrap()]);
         fill_page(&mut loot, 1000, 0, 10, 4);
         assert_eq!(pick(&mut loot, 1, PLAIN), (5, (0, 0)));
         fill_page(&mut loot, 2000, 5, 8, 3);
-        assert_eq!(pick(&mut loot, 2, BIG), (6, (10, 0)));
+        assert_eq!(pick(&mut loot, 2, BIG), (6, (0, 0)));
         assert_eq!(pick(&mut loot, 3, PLAIN), (5, (0, 3)));
-        assert_eq!(pick(&mut loot, 4, BIG), (6, (12, 0)));
+        assert_eq!(pick(&mut loot, 4, BIG), (6, (2, 0)));
         assert!(loot.unported.is_empty(), "{:?}", loot.unported);
+    }
+
+    /// The client draws only the charm rect of a page that has one: a pickup elsewhere on it would be out of reach.
+    #[test]
+    fn a_pickup_never_lands_outside_the_charm_rect_of_a_page() {
+        let refused = |loot: &mut Loot, guid, code: &[u8; 4]| {
+            let before = loot.inventory(0).items.len();
+            let mut map = crate::item::drop_spot::open_area(1, (0, 0), 8);
+            let mut item = make_item(&loot.data.tables, guid, code, mode::GROUND, PAGE_NONE, 0);
+            item.pos = (2, 2);
+            loot.items.push(GroundItem::new(item, Some(1)));
+            let mut picker = crate::item::pickup_tests::picker();
+            picker.class_id = 7;
+            loot.pick_to_inventory(&mut map, 0, &picker, guid);
+            loot.items.iter().any(|ground| ground.item.guid == guid && ground.item.mode == mode::GROUND)
+                && loot.inventory(0).items.len() == before
+        };
+        let mut loot = extra_loot(vec![ExtraPage::new(6, 16, 16, vec![GridRect::new(0, 0, 10, 6)]).unwrap()]);
+        // An item stored outside the rect earlier stays where it is.
+        store(&mut loot, 1, PLAIN, 6, (12, 9));
+        fill_page(&mut loot, 1000, 0, 10, 4);
+        for (guid, code) in [(2, PLAIN), (3, BIG)] {
+            assert!(refused(&mut loot, guid, code), "item {guid} left the ground");
+        }
+        assert_eq!(pick(&mut loot, 4, CHARM), (6, (0, 0)));
+        loot.inventory(0).items.retain(|item| item.guid != 4);
+        for n in 0..60 {
+            store(&mut loot, 3000 + n, CHARM, 6, (n as i32 % 10, n as i32 / 10));
+        }
+        assert!(refused(&mut loot, 5, CHARM), "a charm left the ground with the charm rect full");
+        let kept = loot.inventory(0).items.iter().find(|item| item.guid == 1).unwrap();
+        assert_eq!((kept.page, kept.pos), (6, (12, 9)));
+
+        // Between two rects the client shows the page too.
+        let rects = vec![GridRect::new(0, 0, 2, 2), GridRect::new(4, 0, 2, 2)];
+        let mut loot = extra_loot(vec![ExtraPage::new(6, 16, 16, rects).unwrap()]);
+        fill_page(&mut loot, 1000, 0, 10, 4);
+        assert_eq!(pick(&mut loot, 2, BIG), (6, (2, 0)));
+        assert!(refused(&mut loot, 3, BIG));
     }
 
     #[test]
@@ -534,6 +625,78 @@ pub(crate) mod extra_page_tests {
         cursor(&mut loot, 23, BIG);
         assert_eq!(swap(&mut loot, 23, 12, (0, 0)), Status::Ok);
         assert!(loot.unported.is_empty(), "{:?}", loot.unported);
+    }
+
+    const FAR_CELLS: [(i32, i32); 6] =
+        [(i32::MAX, 0), (0, i32::MAX), (i32::MAX, i32::MAX), (i32::MAX - 1, 0), (0, i32::MAX - 1), (i32::MAX - 1, i32::MAX - 1)];
+
+    fn far_loot() -> Loot {
+        let mut loot = extra_loot(extra_config());
+        store(&mut loot, 10, PLAIN, 0, (3, 3));
+        store(&mut loot, 11, CHARM, 6, (2, 2));
+        let item = make_item(&loot.data.tables, 20, BIG, mode::CURSOR, PAGE_NONE, 0);
+        loot.inventory(0).items.push(item);
+        loot
+    }
+
+    fn places(loot: &mut Loot) -> Vec<(u32, u8, u8, (i32, i32))> {
+        loot.inventory(0).items.iter().map(|i| (i.guid, i.mode, i.page, i.pos)).collect()
+    }
+
+    #[test]
+    fn a_far_cell_never_fits_a_grid() {
+        let mut loot = far_loot();
+        let data = Arc::clone(&loot.data);
+        let item = loot.inventory(0).items.last().unwrap().clone();
+        for at in FAR_CELLS {
+            assert!(!loot.inventory(0).grid_fits(&data.tables, (10, 4), &item, at), "{at:?}");
+        }
+    }
+
+    #[test]
+    fn a_far_cell_is_outside_every_rect_and_page() {
+        let grids = extra_grids(extra_config());
+        for (x, y) in FAR_CELLS {
+            assert!(!GridRect::new(0, 0, 10, 6).contains(x, y, 2, 2), "{x} {y}");
+            assert!(!GridRect::new(0, 0, 10, 6).overlaps(x, y, 2, 2), "{x} {y}");
+            assert!(!grids.extra_placement_allowed(6, x, y, 2, 2, true), "{x} {y}");
+        }
+    }
+
+    #[test]
+    fn a_far_cell_is_refused_by_the_bridge() {
+        let mut loot = far_loot();
+        let data = Arc::clone(&loot.data);
+        let class_id = loot.inventory(0).items.last().unwrap().class_id;
+        for at in FAR_CELLS {
+            assert!(loot.inventory(0).check_grid_placement(&data.tables, 0, class_id, None, at).is_err(), "{at:?}");
+        }
+    }
+
+    #[test]
+    fn a_store_command_with_a_far_cell_leaves_the_item_on_the_cursor() {
+        for (x, y) in FAR_CELLS {
+            let mut loot = far_loot();
+            let before = places(&mut loot);
+            let mut packet = vec![0x18];
+            for word in [20, x as u32, y as u32, 0] {
+                packet.extend_from_slice(&word.to_le_bytes());
+            }
+            assert_eq!(loot.item_to_inventory(0, 1, 7, &packet, true), Status::BadParams, "{x} {y}");
+            assert_eq!(places(&mut loot), before, "{x} {y}");
+        }
+    }
+
+    #[test]
+    fn a_swap_command_with_a_far_cell_moves_neither_item() {
+        for at in FAR_CELLS {
+            for grid in [10, 11] {
+                let mut loot = far_loot();
+                let before = places(&mut loot);
+                assert_eq!(swap(&mut loot, 20, grid, at), Status::BadParams, "{at:?}");
+                assert_eq!(places(&mut loot), before, "{at:?}");
+            }
+        }
     }
 
     #[test]

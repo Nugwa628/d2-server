@@ -33,7 +33,7 @@ pub(crate) use fsm::{
 pub(crate) use groups::{GameError, GameView, SeatImage, SeatView};
 #[allow(unused_imports)]
 pub(crate) use tickets::{
-    ClaimGrant, ClaimHandle, ClaimStatus, SeatError, StageBError, TakeStatus, TargetGame,
+    ClaimGrant, ClaimHandle, ClaimStatus, SeatError, SeatIdentity, StageBError, TakeStatus, TargetGame,
     TicketReject, abort_reason,
 };
 pub(crate) use transport::LinkTarget;
@@ -268,8 +268,7 @@ impl LinkBackend {
         lease_id: u64,
         lease_epoch: u64,
         manifest_digest: [u8; 32],
-        user_hash: [u8; 32],
-        entitlements: u32,
+        identity: SeatIdentity,
         required_entitlements: u32,
     ) -> Result<(), StageBError> {
         self.shared().with_core(|core| {
@@ -277,8 +276,7 @@ impl LinkBackend {
                 lease_id,
                 lease_epoch,
                 manifest_digest,
-                user_hash,
-                entitlements,
+                identity,
                 required_entitlements,
             )
         })
@@ -289,8 +287,7 @@ impl LinkBackend {
         &self,
         lease_id: u64,
         lease_epoch: u64,
-        user_hash: [u8; 32],
-        entitlements: u32,
+        identity: SeatIdentity,
         negotiated_manifest: [u8; 32],
     ) -> Result<(), AdmissionError> {
         self.shared()
@@ -298,8 +295,7 @@ impl LinkBackend {
                 core.take_seat(
                     lease_id,
                     lease_epoch,
-                    user_hash,
-                    entitlements,
+                    identity,
                     negotiated_manifest,
                 )
             })

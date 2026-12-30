@@ -131,6 +131,20 @@ fn exit_on_drain_enables_clean_shutdown_with_link_bundle_and_rejects_repeats() {
     assert_eq!(refused(&twice), "serve-realm accepts --exit-on-drain only once");
 }
 
+#[test]
+fn classic_seats_are_off_by_default_and_need_a_link_bundle() {
+    assert!(!parse_realm_config(realm_args(&["--store", "127.0.0.1:1"])).unwrap().classic_seats);
+    assert_eq!(
+        refused(&["--store", "127.0.0.1:1", "--classic-seats"]),
+        "--classic-seats requires --link-bundle"
+    );
+    #[cfg(feature = "quic")]
+    {
+        assert!(!parse_realm_config(realm_args(&LINK)).unwrap().classic_seats);
+        assert!(parse_realm_config(realm_args(&[&LINK[..], &["--classic-seats"]].concat())).unwrap().classic_seats);
+    }
+}
+
 #[cfg(feature = "quic")]
 #[test]
 fn the_node_fingerprint_is_stable_lowercase_hex_and_the_options_are_checked() {

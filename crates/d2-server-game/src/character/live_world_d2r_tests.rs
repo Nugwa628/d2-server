@@ -57,6 +57,14 @@ const DWELL: u32 = 12;
 mod monster_status;
 #[path = "live_world_mosaic_tests.rs"]
 mod mosaic;
+#[path = "live_world_classic_guard_tests.rs"]
+mod classic_guard;
+#[path = "live_world_classic_play_tests.rs"]
+mod classic_play;
+#[path = "live_world_npc_guard_tests.rs"]
+mod npc_guard;
+#[path = "live_world_storage_guard_tests.rs"]
+mod storage_guard;
 
 /// Compare each converted build separately with the same classic archives.
 fn for_each_converted_build(check: impl Fn(&DataRoot, &DataRoot)) {
@@ -1008,7 +1016,7 @@ fn tour(root: &DataRoot, seed: u32, difficulty: u8, trace: &mut Trace) {
     };
     world.act_builds.in_loop = true;
     if let Err(error) = world.admit(peer, client, &player, &[], None, &|_, _, _| Ok(())) {
-        trace.push(&label, format!("not admitted: {error}"));
+        trace.push(&label, format!("not admitted: {error:?}"));
         return;
     }
     world.game.clients[0].connection_state = STATE_IN_GAME;

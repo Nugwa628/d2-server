@@ -16,7 +16,7 @@ pub use quic_admission::{
 };
 #[cfg(feature = "quic")]
 pub use quic_admission::{
-    ClaimedSeat, LeaseRef, SEAT_ABORT_CHARACTER, SEAT_ABORT_DISCONNECT, SEAT_ABORT_PROOF,
+    ClaimedSeat, seat_allows_edition, LeaseRef, SEAT_ABORT_CHARACTER, SEAT_ABORT_DISCONNECT, SEAT_ABORT_PROOF,
     SEAT_ABORT_STAGE_B, SEAT_ABORT_TAKE, SEAT_ABORT_UNATTACHED, TakenLease, TicketAdmissionGate,
     TicketReject,
 };
@@ -218,6 +218,8 @@ pub enum LiveDeparture {
 /// The disconnect reason of a timed-out client and of one whose sends keep failing: the
 /// "timed out" event.
 pub const DISCONNECT_TIMED_OUT: u8 = 0;
+/// The departure event of a player who left.
+pub const DISCONNECT_LEFT: u8 = 3;
 
 /// Quest requests can supply several complete snapshots of one peer in the same frame.
 pub enum NativeSaveDelivery {
@@ -237,6 +239,25 @@ pub enum InputBatch {
 impl InputBatch {
     fn ends_batch(self, message: &ClientMessage) -> bool {
         self == Self::ThroughSale && matches!(message, ClientMessage::NpcSell(_))
+    }
+}
+
+/// Queues a load bootstrap on a client, with its initial vitals at the given position.
+pub type QueueLoad<'a> =
+    &'a dyn Fn(&mut crate::egress::frame::Client, &[ServerMessage], Option<usize>) -> io::Result<()>;
+
+/// Why a loaded player could not enter the world.
+#[derive(Debug)]
+pub enum AdmitError {
+    /// The player's own save cannot be placed. The application has undone the entry; only this session ends.
+    Rejected(io::Error),
+    /// The host itself failed.
+    Host(io::Error),
+}
+
+impl From<io::Error> for AdmitError {
+    fn from(error: io::Error) -> Self {
+        Self::Host(error)
     }
 }
 
@@ -434,6 +455,12 @@ pub trait MultiPeerApplication {
         Vec::new()
     }
 
+    /// Joining players whose seat the realm took back. They never reached the world, so there is nothing to announce or
+    /// to save, only a connection to close.
+    fn take_ended_joiners(&mut self) -> Vec<Peer> {
+        Vec::new()
+    }
+
     /// The departure of this peer ends the open game for every other client.
     fn departure_ends_game(&self, _peer: Peer) -> bool {
         false
@@ -550,8 +577,8 @@ pub trait MultiPeerApplication {
         _bootstrap: &[ServerMessage],
         _priming_at: Option<usize>,
         _queue_load: &dyn Fn(&mut crate::egress::frame::Client, &[ServerMessage], Option<usize>) -> io::Result<()>,
-    ) -> io::Result<()> {
-        Err(io::Error::other("the application owns no egress game"))
+    ) -> Result<(), AdmitError> {
+        Err(io::Error::other("the application owns no egress game").into())
     }
     /// A service may force a disconnect on read EOF for an admitted live client.
     fn live_eof_reason(&self, _peer: Peer) -> Option<u8> {
@@ -2098,6 +2125,7 @@ fn run_loop<'scope, 'env: 'scope>(
             }
         }
         let service = crate::stall_profile::span("session service");
+        close_ended_joiners(&mut sessions, application);
         for session in sessions.values_mut() {
             // Retiring another player may have checkpointed this seat.
             if session.active() && application.native_save_failed(session.peer) {
@@ -2335,6 +2363,7 @@ fn admit_stream(
     let mut ticket = None;
     let mut wide_states = false;
     let mut missile_outcomes = false;
+    let mut mod_channels = None;
     let (socket, verified_login, session_guard, connection_slot) = if socket.is_quic() {
         let Some((socket, established)) =
             quic_admission::admit_quic(socket, quic, slot, profile, stop, deadline, catalogue)
@@ -2347,6 +2376,7 @@ fn admit_stream(
         }
         wide_states = established.wide_states;
         missile_outcomes = established.missile_outcomes;
+        mod_channels = established.mod_channels;
         (socket, established.login, established.guard, established.slot)
     } else if let Some(gate) = catalogue.realm_proof.as_deref() {
         let Some(profile) = profile else {
@@ -2393,6 +2423,7 @@ fn admit_stream(
         profile.is_some_and(|p| p.supports(d2_gs::d2r::CAP_MOD_PROTOCOL));
     connection.wide_states = wide_states;
     connection.missile_outcomes = missile_outcomes;
+    connection.mod_channels = mod_channels;
     while Instant::now() < deadline {
         if stop.is_requested() {
             return Admission::Stopped(connection);
@@ -2704,7 +2735,9 @@ impl Session<'_> {
             return Some(Vec::new());
         }
         match application.stash_output(self.peer, true) {
-            Ok(batch) if !batch.is_empty() => return Some(vec![Frame::Stash(batch)]),
+            Ok(batch) if !batch.is_empty() => {
+                return Some(if self.io.takes_stash_frames() { vec![Frame::Stash(batch)] } else { Vec::new() });
+            }
             Ok(_) => eprintln!("peer {:?}: missing final shared checkpoint", self.peer.connection),
             Err(error) => eprintln!("peer {:?}: final shared checkpoint failed: {error}", self.peer.connection),
         }
@@ -2853,6 +2886,7 @@ impl Session<'_> {
             client.registration = self.registration;
             client.wide_states = self.io.wide_states;
             client.missile_outcomes = self.io.missile_outcomes;
+            client.classic = self.io.mod_channels.is_some();
             self.queue_active_pongs = application.queue_active_pongs(self.peer);
             let bootstrap = match bootstrap {
                 ApplicationLoad::Ready(packets)
@@ -3424,6 +3458,15 @@ fn poll_normal_dispatch(
     true
 }
 
+/// Before the sessions are served: a join that arrived together with the end must not bring the player into the world.
+fn close_ended_joiners(sessions: &mut BTreeMap<ConnectionId, Session<'_>>, application: &mut dyn MultiPeerApplication) {
+    for peer in application.take_ended_joiners() {
+        if let Some(session) = sessions.get_mut(&peer.connection).filter(|session| session.peer == peer && session.joining()) {
+            session.close(false);
+        }
+    }
+}
+
 fn advance_joining_frame(
     sessions: &mut BTreeMap<ConnectionId, Session<'_>>,
     elapsed_millis: &dyn Fn() -> u64,
@@ -3509,11 +3552,15 @@ fn sync_egress_game(
         });
         match game.admit(application, session.peer, *client, &bootstrap, priming_at) {
             Ok(()) => session.egress = Some(SessionEgress::Bootstrap),
-            Err(error) => {
+            Err(AdmitError::Rejected(error)) => {
+                eprintln!("live world: peer {:?} turned away: {error}", session.peer.connection);
+                // The player never entered, so the stored save stays as it is.
+                session.loaded = false;
                 session.close(false);
-                if !application.native_save_failed(session.peer) {
-                    drain.fail(error, stop);
-                }
+            }
+            Err(AdmitError::Host(error)) => {
+                session.close(false);
+                drain.fail(error, stop);
             }
         }
     }
@@ -3784,10 +3831,16 @@ fn advance_frame_with(
     let mut saturated = Vec::new();
     let advance = crate::stall_profile::span("advance");
     for session in sessions.values_mut().filter(|s| s.active() && s.loaded) {
-        if let Some(custom) = session.io.pending_difficulty_scaling.take() {
+        // A 1.14d seat does not set the difficulty of everybody.
+        if let Some(custom) = session.io.pending_difficulty_scaling.take()
+            && session.io.mod_channels.is_none()
+        {
             application.difficulty_scaling_request(session.peer, custom)?;
         }
         for (channel_id, payload) in session.io.pending_mod_messages.drain(..) {
+            if session.io.mod_channels.as_ref().is_some_and(|allowed| !allowed.contains(&channel_id)) {
+                continue;
+            }
             application.mod_message_request(session.peer, channel_id, payload)?;
         }
     }
@@ -3883,7 +3936,12 @@ fn advance_frame_with(
             {
                 game.set_departure(id, LiveDeparture::Disconnected(reason));
             }
-            let Some(mut frames) = session.final_stash(application) else { continue };
+            let frames = session.final_stash(application);
+            if let Some((game, _)) = egress.as_mut() {
+                // The final save follows the removal, as on a leave.
+                game.remove(application, id);
+            }
+            let Some(mut frames) = frames else { continue };
             frames.push(Frame::Packet(terminated()));
             if let Err(error) = session.save_on_cleanup(application) {
                 session.close_with_cause(false, DepartureCause::Disconnected(reason));
@@ -3967,7 +4025,11 @@ fn advance_frame_with(
             {
                 game.set_departure(id, LiveDeparture::Disconnected(DISCONNECT_TIMED_OUT));
             }
-            let Some(mut frames) = session.final_stash(application) else { continue };
+            let frames = session.final_stash(application);
+            if let Some((game, _)) = egress.as_mut() {
+                game.remove(application, id);
+            }
+            let Some(mut frames) = frames else { continue };
             frames.push(Frame::Packet(terminated()));
             if let Err(error) = session.save(application) {
                 session.close_with_cause(false, cause);
@@ -4167,7 +4229,11 @@ fn advance_frame_with(
     }
     for session in sessions.values_mut().filter(|s| s.active() && s.loaded) {
         if session.io.mod_protocol {
-            let batch = application.take_mod_messages(session.peer);
+            let mut batch = application.take_mod_messages(session.peer);
+            if let Some(allowed) = &session.io.mod_channels {
+                // `0xEC` and the channel.
+                batch.retain(|frame| frame.get(1..3).is_some_and(|id| allowed.contains(&u16::from_le_bytes([id[0], id[1]]))));
+            }
             if !batch.is_empty() && !session.io.send_mod_messages(batch) {
                 session.close(false);
                 continue;
@@ -4423,9 +4489,11 @@ mod tests {
     mod lockstep_pong_tests;
     mod native_realm_tests;
     mod resident_clear_position_tests;
+    mod disconnect_order_tests;
     mod open_flush_tests;
     mod open_leave_tests;
     mod open_stop_tests;
+    mod rejected_join_tests;
     #[cfg(feature = "quic")]
     mod quic_admission;
     use std::{

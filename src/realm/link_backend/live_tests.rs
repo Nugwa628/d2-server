@@ -7,7 +7,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use d2_link::control::{
     ControlFrame, GameOpen, HeartbeatAck, HeartbeatVerdict, HeartbeatVerdictKind, PunchHint,
     SaveOutcome, SaveReceipt, SaveRejectReason, SeatClaimVerdict, SeatOffer, SeatTakeVerdict,
-    Welcome,
+    Welcome, WelcomeVerdict, WelcomeVerdictKind,
 };
 use d2_link::streams::SaveReason;
 use d2_link::{
@@ -28,6 +28,7 @@ use d2_transport::quic::{
 use d2_transport::udp::canonical_addr;
 use sha2::{Digest, Sha256};
 
+use super::tests::owner;
 use super::{ExitReason, LinkBackend, LinkConfig, LinkSignal, LinkTarget, SeatImage, TargetGame};
 
 pub(in crate::realm) const WAIT: Duration = Duration::from_secs(10);
@@ -68,13 +69,18 @@ pub(in crate::realm) fn hub_for(node: &Identity) -> Hub {
 }
 
 pub(in crate::realm) fn start_node(hub: &Hub, node: &Identity) -> LinkBackend {
+    start_node_for(hub, node, 1)
+}
+
+/// A node that takes the client editions in `edition_mask`.
+pub(in crate::realm) fn start_node_for(hub: &Hub, node: &Identity, edition_mask: u16) -> LinkBackend {
     let cfg = LinkConfig {
         node_id: "node-a".into(),
         build: "live-test".into(),
         protocol: 1,
         data_hash: [1; 32],
         manifest: MANIFEST,
-        edition_mask: 1,
+        edition_mask,
         max_seats: 8,
         endpoint: d2_realm::GsEndpoint {
             player_hosted: false,
@@ -112,7 +118,9 @@ impl HubConn {
         write_control_frame(&mut self.control, frame).unwrap();
     }
 
+    /// Welcomes a node, and one that comes back with the seats it held.
     pub(in crate::realm) fn welcome(&mut self, hello: &d2_link::control::Hello, gen_: u64) {
+        let kept = |held: &d2_link::control::HeldLease| WelcomeVerdict { lease_id: held.lease_id, verdict: WelcomeVerdictKind::Kept };
         let welcome = Welcome {
             hello_nonce: hello.hello_nonce,
             attempt_no: hello.attempt_no,
@@ -123,7 +131,7 @@ impl HubConn {
             ttl_ms: 10_000,
             margin_ms: 2_000,
             keys: vec![signer().public_entry(KeyState::Active)],
-            verdicts: Vec::new(),
+            verdicts: hello.held.iter().map(kept).collect(),
             observed_addr: None,
         };
         let active_key_id = signer().public_entry(KeyState::Active).key_id;
@@ -161,6 +169,17 @@ impl HubConn {
             match read_control_frame(&mut self.control).unwrap() {
                 ControlFrame::Heartbeat(hb) => self.ack(&hb),
                 other => return other,
+            }
+        }
+    }
+
+    /// Why the node closed the connection; until then it sends nothing but heartbeats.
+    pub(in crate::realm) fn closed(&mut self) -> String {
+        loop {
+            match read_control_frame(&mut self.control) {
+                Ok(ControlFrame::Heartbeat(_)) => {}
+                Ok(other) => panic!("the node sent {other:?}"),
+                Err(error) => return error.to_string(),
             }
         }
     }
@@ -307,9 +326,9 @@ fn the_node_dials_over_mtls_links_heartbeats_and_runs_a_seat_from_offer_to_a_com
         let node = node.clone();
         std::thread::spawn(move || {
             let grant = node.claim_ticket(&ticket, target, WAIT).unwrap();
-            node.verify_stage_b(1, 1, MANIFEST, USER_HASH, 0, 0)
+            node.verify_stage_b(1, 1, MANIFEST, owner(USER_HASH, 0), 0)
                 .unwrap();
-            node.take_seat(1, 1, USER_HASH, 0, MANIFEST).unwrap();
+            node.take_seat(1, 1, owner(USER_HASH, 0), MANIFEST).unwrap();
             (grant, node.attach_seat(GAME, 1, 1).unwrap())
         })
     };
@@ -664,6 +683,7 @@ fn live_punch_hint_triggers_authenticated_d2pn_datagram_on_node_endpoint() {
 }
 
 #[test]
+#[cfg_attr(feature = "rig-proof", ignore = "binds the wildcard address")]
 fn live_punch_hint_ipv6_exchanges_verified_d2pn_datagrams_on_dual_stack_socket() {
     let Ok(peer_udp) = UdpSocket::bind("[::1]:0") else {
         return;

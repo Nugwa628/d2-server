@@ -10,7 +10,7 @@ use super::ground::Loot;
 use super::pickable::{Pickable, check_if_pickable};
 use super::serialize::{self, action};
 use super::stack::DEFAULT_ITEM_SKILLS;
-use super::inventory_grid::ExtraPage;
+use super::inventory_grid::{ExtraPage, Footprint};
 use super::tables::{ItemTables, item_type};
 use crate::monster::live::distance_between;
 use crate::path::CollisionMap;
@@ -168,6 +168,8 @@ pub(crate) struct Inventory {
     pub(crate) rotw: bool,
     /// Backup inventory and pending trade operations.
     pub(crate) trade: super::trade::TradeItems,
+    /// A 1.14d client: it never puts an item into a part of an extra page that no window shows.
+    pub(crate) shown_cells_only: bool,
     /// Pending cutscene status used by busy and item movement checks.
     pub(crate) cutscene_pending: bool,
 }
@@ -197,13 +199,9 @@ pub(crate) fn grid_cells(tables: &ItemTables, inv: &Inventory, width: usize, hei
 pub(crate) fn page_cells(tables: &ItemTables, inv: &Inventory, page: u8, width: usize, height: usize) -> Vec<bool> {
     let mut cells = vec![false; width * height];
     for item in inv.items.iter().filter(|i| i.mode == mode::CONTAINER && i.page == page) {
-        let Some(row) = tables.item(item.class_id) else { continue };
-        for y in item.pos.1..item.pos.1 + i32::from(row.inv_height()) {
-            for x in item.pos.0..item.pos.0 + i32::from(row.inv_width()) {
-                if (0..width as i32).contains(&x) && (0..height as i32).contains(&y) {
-                    cells[y as usize * width + x as usize] = true;
-                }
-            }
+        let Some(size) = item_footprint(tables, item.class_id) else { continue };
+        for (x, y) in Footprint::new(item.pos, size).cells(width, height) {
+            cells[y * width + x] = true;
         }
     }
     cells
@@ -248,6 +246,7 @@ pub(crate) fn item_footprint(tables: &ItemTables, class_id: i32) -> Option<(i32,
 }
 
 /// First row-major cell of an extra page the charm rect rules allow, inside a charm rect when asked.
+/// The footprint stays in the part of the page the client shows, so the player can always reach the item.
 pub(crate) fn find_extra_page_position(page: &ExtraPage, cells: &[bool], w: usize, h: usize, charm: bool, in_charm_rect: bool) -> Option<(usize, usize)> {
     let (cols, rows) = page.dimensions();
     let (cols, rows) = (usize::from(cols), usize::from(rows));
@@ -258,6 +257,7 @@ pub(crate) fn find_extra_page_position(page: &ExtraPage, cells: &[bool], w: usiz
         let (cx, cy, cw, ch) = (x as i32, y as i32, w as i32, h as i32);
         rect_empty(cells, cols, x, y, w, h)
             && page.placement_allowed(cx, cy, cw, ch, charm)
+            && page.visible().contains(cx, cy, cw, ch)
             && (!in_charm_rect || page.charm_rect_containing(cx, cy, cw, ch).is_some())
     })
 }
@@ -425,6 +425,13 @@ impl Inventory {
                 Some((extra.page_id(), (x as i32, y as i32)))
             })
         })
+    }
+
+    /// Whether the player may put an item of this size on these cells; only extra pages have rules of their own.
+    pub(crate) fn extra_cells_allowed(&self, tables: &ItemTables, page: u8, (x, y): (i32, i32), (w, h): (i32, i32), charm: bool) -> bool {
+        let grids = &tables.inventory_grids;
+        grids.extra_placement_allowed(page, x, y, w, h, charm)
+            && !(self.shown_cells_only && grids.extra_page(page).is_some_and(|extra| !extra.visible().contains(x, y, w, h)))
     }
 
     fn pickup_blocked(&self) -> bool {

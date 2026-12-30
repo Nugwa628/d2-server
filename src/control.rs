@@ -521,7 +521,7 @@ fn handle(
                 events.emit(failure(id, "busy", "a game is already hosted"));
                 return false;
             }
-            let listener = match TcpListener::bind(listen) {
+            let listener = match d2_transport::udp::check_bind_addr(listen).and_then(|()| TcpListener::bind(listen)) {
                 Ok(listener) => listener,
                 Err(fault) => {
                     events.emit(failure(id, "bind", format!("bind {listen}: {fault}")));
