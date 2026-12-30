@@ -31,13 +31,17 @@ pub(super) fn classic_manifest(profile: Profile, limits: d2_tickets::SeatCapabil
 }
 
 /// Conveniences of the D2R client's own panels. A 1.14d seat plays without them, also where the realm requires them.
+/// NOTE(follow-up): `dev-menu` is also exempted here so 1.14d seats can join realms that enable `median-xl-2012-dev-menu`
+/// (`required = true` by default for D2R) while 1.14d stays without `dev-menu` (`allows_channel("dev-menu") == false`,
+/// `dev_menu = false`). Backport `dev-menu` support to the 1.14d client later (with full server-side authorization).
 #[cfg(feature = "quic")]
-const D2R_ONLY: [&str; 5] = [
+const D2R_ONLY: [&str; 6] = [
     crate::builtins::stash_send::STASH_SEND_NAME,
     crate::builtins::stash_tabs::STASH_TABS_NAME,
     crate::builtins::vendor_refresh::VENDOR_REFRESH_NAME,
     crate::builtins::belt_refill::BELT_REFILL_NAME,
     crate::builtins::combat_telemetry::COMBAT_TELEMETRY_NAME,
+    crate::builtins::dev_menu::DEV_MENU_NAME,
 ];
 
 #[cfg(feature = "quic")]
@@ -217,15 +221,16 @@ mod classic_tests {
     #[test]
     fn no_grant_brings_the_developer_menu_or_the_bag_rows() {
         let menu = crate::builtins::dev_menu::DEV_MENU_NAME;
+        // A 1.14d seat is never offered `dev-menu` (even when `required = true` for D2R), nor `bag-rows`.
         assert_eq!(left(&[("menu", Some(menu), false), (BAG_ROWS, None, true)], u32::MAX).unwrap(), Vec::<String>::new());
-        assert_eq!(left(&[("menu", Some(menu), true)], u32::MAX), Err("menu".into()));
+        assert_eq!(left(&[("menu", Some(menu), true)], u32::MAX).unwrap(), Vec::<String>::new());
         // Plain data is named only when everybody must have it.
         let data = [("data", None, true), ("cosmetic", None, false)];
         assert_eq!(left(&data, 0).unwrap(), ["data"]);
     }
 
-    /// The packages of the Median XL realm. Six of them leave `required` out, which makes it true.
-    const MEDIAN_XL: [(&str, Option<&str>, bool); 8] = [
+    /// The packages of the live Median XL realm (all 8 server mods, including `dev-menu` which defaults to `required = true`).
+    const MEDIAN_XL: [(&str, Option<&str>, bool); 9] = [
         ("data", None, true),
         ("pages", Some("player-pages"), true),
         ("send", Some("stash-send"), true),
@@ -233,6 +238,7 @@ mod classic_tests {
         ("vendor", Some("vendor-refresh"), true),
         ("belt", Some("belt-refill"), true),
         ("telemetry", Some("combat-telemetry"), true),
+        ("dev-menu", Some("dev-menu"), true),
         (WIDE_STATES, None, false),
     ];
 
@@ -249,7 +255,7 @@ mod classic_tests {
     fn what_a_seat_cannot_do_without_still_refuses_it() {
         let wide = seat_channel_bit(WIDE_STATES).unwrap();
         assert_eq!(left(&MEDIAN_XL, wide), Err("pages".into()));
-        for name in ["dev-menu", "ragdoll-physics", "not-known-yet"] {
+        for name in ["ragdoll-physics", "not-known-yet"] {
             let mods = [&MEDIAN_XL[..], &[("extra", Some(name), true)]].concat();
             for granted in [classic_client(), u32::MAX] {
                 assert_eq!(left(&mods, granted), Err("extra".into()), "{name}");
