@@ -5,6 +5,7 @@ use super::{SkillRow, cstat};
 use crate::monster::hit::apply_percent;
 use crate::seed::Seed;
 use d2_tables::DataProfile;
+use d2_tables::calc::{STAT_PART_BASE, STAT_PART_MOD};
 
 /// The `tohit` parameter reads attack rate.
 const STAT_TOHIT: i32 = 19;
@@ -28,6 +29,10 @@ fn stat_bound(profile: DataProfile, native: bool) -> i32 {
 /// The unit side of the skill callbacks.
 pub(crate) trait SkillUnit {
     fn stat(&self, id: u32) -> i32;
+    /// The unit's own value without item or state bonuses (`stat('x'.base)`).
+    fn base_stat(&self, id: u32) -> i32 {
+        self.stat(id)
+    }
     /// Base rank, including zero for an equipment grant. Absent skills return None.
     fn base_level(&self, skill: i32) -> Option<i32>;
     /// Skill level with item bonuses, zero if absent.
@@ -110,6 +115,10 @@ impl<U: SkillUnit + ?Sized> CalcHost for Frame<'_, '_, U> {
                     0
                 } else if a == STAT_TOHIT {
                     self.calc.unit.attack_rate()
+                } else if b == STAT_PART_BASE {
+                    self.calc.unit.base_stat(a as u32)
+                } else if b == STAT_PART_MOD {
+                    self.calc.unit.stat(a as u32).wrapping_sub(self.calc.unit.base_stat(a as u32))
                 } else {
                     self.calc.unit.stat(a as u32)
                 }
@@ -215,7 +224,7 @@ impl<'a, U: SkillUnit + ?Sized> SkillCalc<'a, U> {
                     1 => (0x157, 0x15A),
                     _ => (0x158, 0x15B),
                 };
-                for i in 0..5 {
+                for i in 0..row.passivestat.len() {
                     if row.passivestat[i] == min_stat || row.passivestat[i] == max_stat {
                         return self.calc(row.passivecalc[i], skill, level);
                     }
@@ -476,6 +485,48 @@ mod stat_bound_tests {
         }
         fn is_player(&self) -> bool {
             true
+        }
+    }
+
+    struct PartUnit(crate::seed::Seed);
+
+    impl SkillUnit for PartUnit {
+        fn stat(&self, id: u32) -> i32 {
+            if id == 0 { 130 } else { 0 }
+        }
+        fn base_stat(&self, id: u32) -> i32 {
+            if id == 0 { 100 } else { 0 }
+        }
+        fn base_level(&self, _skill: i32) -> Option<i32> {
+            Some(1)
+        }
+        fn total_level(&self, _skill: i32) -> i32 {
+            1
+        }
+        fn seed(&mut self) -> &mut Seed {
+            &mut self.0
+        }
+        fn attack_rate(&self) -> i32 {
+            5
+        }
+        fn is_player(&self) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn stat_part_selectors_read_total_base_and_added_values() {
+        use d2_tables::calc::{CalcKind, MapResolver, compile};
+        let resolver = MapResolver::default().stat("strength", 0);
+        let rows = [SkillRow { native: true, ..Default::default() }];
+        for (text, value) in [
+            ("stat('strength'.accr)", 130),
+            ("stat('strength'.base)", 100),
+            ("stat('strength'.mod)", 30),
+        ] {
+            let code = compile(text.as_bytes(), CalcKind::Skills, &resolver).unwrap();
+            let mut unit = PartUnit(Seed::from_words(1, 2));
+            assert_eq!(SkillCalc::new(&rows, &code, &mut unit).calc(0, 0, 1), value, "{text}");
         }
     }
 

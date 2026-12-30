@@ -80,6 +80,9 @@ impl SkillUnit for UnitView<'_> {
     fn stat(&self, id: u32) -> i32 {
         self.st.units[self.unit as usize].stat(id)
     }
+    fn base_stat(&self, id: u32) -> i32 {
+        self.st.units[self.unit as usize].base_stats().get(&id).copied().unwrap_or(0)
+    }
     fn base_level(&self, skill: i32) -> Option<i32> {
         own_skill_base(self.st, &self.st.units[self.unit as usize], skill)
     }
@@ -205,12 +208,11 @@ pub(crate) fn update_passive_skill_stats(st: &mut State, unit: UnitId, skill_id:
         return;
     }
     let item_stats = st.rules.states.stats.len();
-    for k in 0..5 {
-        let id = row.passivestat[k];
+    for (&id, &code) in row.passivestat.iter().zip(&row.passivecalc) {
         if id < 0 || id as usize >= item_stats {
             break;
         }
-        let (value, missing) = with_calc(st, unit, |c| c.calc(row.passivecalc[k], skill_id, level));
+        let (value, missing) = with_calc(st, unit, |c| c.calc(code, skill_id, level));
         unported.extend(missing);
         let item_type = if row.passiveitype > 0 { row.passiveitype as u16 } else { 0 };
         st.units[unit as usize].states.lists[index].set_stat(id as u32, value, item_type);
@@ -668,6 +670,8 @@ impl Ctx<'_> {
         self.barb_idle(player);
         let row = self.skill_row(skill_id);
         let class = self.u(player).class;
+        // A gfxtype 2 disguise animates as its gfxclass.
+        let look = self.transform_player_class(player).unwrap_or(class);
         let other = self.u(player).stat(stat::OTHER_ANIMRATE).clamp(0xF, 0xAF);
         let attack_rate = row.use_attack_rate();
         let native_impale = self.uses_d2r34_skill(&row) && row.srvstfunc == 7;
@@ -677,14 +681,14 @@ impl Ctx<'_> {
             // Werewolf and Werebear use the form's monster animation record.
             7 | 8 | 11..=16 => {
                 let (fallback, bonus) = match mode {
-                    7 => (arms.attack.clone(), anim::player_frame_bonus(class, arms.weapon_anim_class)),
-                    8 => (self.player_a2_record(class, arms.weapon_anim_class, &arms.attack), anim::player_frame_bonus(class, arms.weapon_anim_class)),
+                    7 => (arms.attack.clone(), anim::player_frame_bonus(look, arms.weapon_anim_class)),
+                    8 => (self.player_a2_record(look, arms.weapon_anim_class, &arms.attack), anim::player_frame_bonus(look, arms.weapon_anim_class)),
                     11 => (arms.throw.clone(), 0),
                     12 => (arms.kick.clone(), 0),
                     13 => (arms.skill1.clone(), 0),
                     14 => (arms.skill2.clone(), 0),
-                    15 => (self.player_s3_record(class, arms.weapon_anim_class), 0),
-                    16 => (self.player_s4_record(class, arms.weapon_anim_class), 0),
+                    15 => (self.player_s3_record(look, arms.weapon_anim_class), 0),
+                    16 => (self.player_s4_record(look, arms.weapon_anim_class), 0),
                     _ => unreachable!(),
                 };
                 let record = self.skill_mode_record(player, mode as usize, fallback);
@@ -944,7 +948,6 @@ impl Ctx<'_> {
             3 => self.unsummon_start(player),
             4 => self.check_throwable_ammo_for_skill(player, Some(skill_id)),
             65 => self.throw_start(player),
-            67 if self.st.rules.uses_d2r34_rules() && skill_bar::native_frenzy(skill_id, &row) => self.bar_start(player, skill_id, level),
             5 => self.u(player).target.is_some(),
             6 => self.power_strike(player, skill_id, level),
             7 => self.impale(player, skill_id, level),
@@ -954,7 +957,7 @@ impl Ctx<'_> {
             11..=14 => self.sorc_start(player, skill_id, level),
             29 | 31 | 35 | 36 | 37 => self.pal_start(player, skill_id, level),
             56..=58 => self.druid_start(player, skill_id, level),
-            32..=34 | 38..=41 => self.bar_start(player, skill_id, level),
+            32..=34 | 38..=41 | 67 => self.bar_start(player, skill_id, level),
             68 if self.native_double_swing(&row) => self.bar_start(player, skill_id, level),
             22..=28 => self.ass_start(player, skill_id, level),
             15..=21 => self.nec_start(player, skill_id, level),
@@ -1203,7 +1206,6 @@ impl Ctx<'_> {
             3 => self.unsummon_start(unit),
             4 => self.check_throwable_ammo_for_skill(unit, Some(skill_id)),
             65 => self.throw_start(unit),
-            67 if self.st.rules.uses_d2r34_rules() && skill_bar::native_frenzy(skill_id, &row) => self.bar_start(unit, skill_id, level),
             5 => self.u(unit).target.is_some(),
             6 => self.power_strike(unit, skill_id, level),
             7 => self.impale(unit, skill_id, level),
@@ -1213,7 +1215,7 @@ impl Ctx<'_> {
             11..=14 => self.sorc_start(unit, skill_id, level),
             29 | 31 | 35 | 36 | 37 => self.pal_start(unit, skill_id, level),
             56..=58 => self.druid_start(unit, skill_id, level),
-            32..=34 | 38..=41 => self.bar_start(unit, skill_id, level),
+            32..=34 | 38..=41 | 67 => self.bar_start(unit, skill_id, level),
             68 if self.native_double_swing(&row) => self.bar_start(unit, skill_id, level),
             22..=28 => self.ass_start(unit, skill_id, level),
             15..=21 => self.nec_start(unit, skill_id, level),
@@ -2528,6 +2530,24 @@ mod gate_tests {
         assert!(area.with_ctx(|ctx| ctx.srv_start_skill(PLAYER, 7)));
     }
 
+    #[test]
+    fn frenzy_start_slot_67_is_table_driven_under_classic_rules() {
+        let frenzy = SkillRow { mana: 4, minmana: 4, ..row(67, 9) };
+        let legacy = RuntimeProfile::new(crate::DataProfile::Legacy114d, crate::GameRules::Classic113cExtended);
+        for profile in [RuntimeProfile::d2r34_classic_113c(), legacy, RuntimeProfile::d2r34_vanilla()] {
+            let mut area = area(profile, &[(50, frenzy)], &[]);
+            area.with_ctx(|ctx| {
+                assert!(!ctx.srv_start_skill(PLAYER, 50), "{profile}: not the current skill");
+                assert_eq!(ctx.u(PLAYER).stat(cstat::MANA), MANA, "{profile}: a refused start is free");
+                ctx.st.combat.current_skill.insert(PLAYER, 50);
+                assert!(ctx.srv_start_skill(PLAYER, 50), "{profile}");
+                assert_eq!(MANA - ctx.u(PLAYER).stat(cstat::MANA), 4 * 256, "{profile}");
+                assert!(ctx.start_item_effect_skill(PLAYER, 50, 1), "{profile}");
+            });
+            assert_eq!(unported(&area), 0, "{profile}");
+        }
+    }
+
     /// The delay column is the global delay under the classic rules: 245 frames block every delayed cast, with no per-skill cooldown.
     #[test]
     fn global_delay_245_frames_under_classic_113c_uses_the_skill_delay_state_only() {
@@ -2764,7 +2784,7 @@ mod reassigned_skill_tests {
 
     fn row(anim: i32, range: i32, srvstfunc: i32, srvdofunc: i32) -> SkillRow {
         SkillRow {
-            native: true, flags: 0x400, anim, range, srvstfunc, srvdofunc, srvmissile: [-1; 4], passivestat: [-1; 5],
+            native: true, flags: 0x400, anim, range, srvstfunc, srvdofunc, srvmissile: [-1; 4], passivestat: [-1; _],
             aurastate: -1, passivestate: -1, delay: -1, global_delay: -1, ..Default::default()
         }
     }
@@ -2830,6 +2850,37 @@ mod reassigned_skill_tests {
     }
 
     #[test]
+    fn disguised_attack_uses_the_gfxclass_record() {
+        let mut area = area(&[(7, row(7, 0, 0, 0))]);
+        let rules = area.st.combat.rules.as_mut().unwrap();
+        rules.monskill.transforms = vec![(97, 2, 1)];
+        rules.monskill.player_forms.insert((1, 7, 0), AnimRecord { frames: 0x1100, ..AnimRecord::default_record() });
+        area.with_ctx(|ctx| {
+            ctx.set_state(PLAYER, 97, true);
+            ctx.start_skill(PLAYER, Some(2), 7, &arms());
+            assert_eq!(ctx.u(PLAYER).anim.frame_count, 0x1100 << 8);
+        });
+    }
+
+    #[test]
+    fn passive_refresh_applies_every_passive_slot() {
+        let mut passive = SkillRow { passivestate: 97, ..row(10, 0, 0, 0) };
+        for (k, stat) in passive.passivestat.iter_mut().enumerate() {
+            *stat = 200 + k as i32;
+        }
+        let mut area = area(&[(7, passive)]);
+        area.st.combat.rules.as_mut().unwrap().skill_code = vec![7, 100, 0].into();
+        area.st.rules.states.stats.resize(256, Default::default());
+        let mut unported = Vec::new();
+        update_passive_skill_stats(&mut area.st, PLAYER, 7, &mut unported);
+        let states = &area.st.units[PLAYER as usize].states;
+        let list = &states.lists[states.by_state(97).unwrap()];
+        for stat in passive.passivestat {
+            assert_eq!(list.base(stat as u32), 100, "stat {stat}");
+        }
+    }
+
+    #[test]
     fn javelin_recheck_follows_the_row_not_the_skill_id() {
         let stock = [(10, 5, 7), (14, 6, 2), (19, 7, 2), (24, 6, 11), (34, 10, 14)];
         for (id, start, func) in stock {
@@ -2877,6 +2928,24 @@ mod reassigned_skill_tests {
     }
 
     #[test]
+    fn unit_view_separates_base_stats_from_state_bonuses() {
+        use d2_tables::calc::{CalcKind, MapResolver, compile};
+        let mut area = area(&[]);
+        area.st.units[PLAYER as usize].set(stat::STRENGTH, 100);
+        let mut list = StatList::new(0, 0, 0, 10);
+        list.set_stat(stat::STRENGTH, 30, 0);
+        area.st.units[PLAYER as usize].states.attach(list);
+        let mut view = UnitView::new(&mut area.st, PLAYER);
+        assert_eq!((view.base_stat(stat::STRENGTH), view.stat(stat::STRENGTH)), (100, 130));
+        let resolver = MapResolver::default().stat("strength", stat::STRENGTH as i32);
+        let rows = [SkillRow { native: true, ..Default::default() }];
+        for (text, value) in [("stat('strength'.base)", 100), ("stat('strength'.accr)", 130), ("stat('strength'.mod)", 30)] {
+            let code = compile(text.as_bytes(), CalcKind::Skills, &resolver).unwrap();
+            assert_eq!(SkillCalc::new(&rows, &code, &mut view).calc(0, 0, 1), value, "{text}");
+        }
+    }
+
+    #[test]
     fn holy_shield_needs_a_list_from_a_holy_shield_skill() {
         let poison = SkillRow { aurastate: 101, ..row(10, 0, 0, 17) };
         let holy_shield = SkillRow { aurastate: 101, ..row(10, 0, 36, 18) };
@@ -2913,7 +2982,9 @@ mod reassigned_skill_tests {
     fn sanctuary_state_comes_from_the_undead_damage_aura() {
         use crate::monster::defense::sanctuary_state_from_skills;
         let stance = SkillRow { aurastate: 47, ..row(10, 0, 0, 66) };
-        let sanctuary = SkillRow { passivestat: [122, 124, -1, -1, -1], ..stance };
+        let mut passivestat = [-1; _];
+        passivestat[..2].copy_from_slice(&[122, 124]);
+        let sanctuary = SkillRow { passivestat, ..stance };
         assert_eq!(sanctuary_state_from_skills(&[stance]), None);
         assert_eq!(sanctuary_state_from_skills(&[stance, sanctuary]), Some(47));
         assert_eq!(sanctuary_state_from_skills(&[]), Some(47));

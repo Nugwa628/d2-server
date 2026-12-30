@@ -746,7 +746,7 @@ impl Ctx<'_> {
 
     /// Losing the last equipment grant stops the active player-owned skill before removal.
     pub(crate) fn stop_granted_skill(&mut self, unit: UnitId, skill: i32) {
-        if !self.st.rules.uses_d2r34_rules() || self.skill_row(skill).srvstopfunc != 1 {
+        if self.skill_row(skill).srvstopfunc != 1 {
             return;
         }
         let spin = self.bskill(unit, skill);
@@ -758,7 +758,7 @@ impl Ctx<'_> {
     /// A monster can select its next skill before leaving the old mode. Find
     /// the running spin by its movement flag even if the selection changed.
     pub(super) fn stop_monster_whirlwind(&mut self, unit: UnitId) {
-        if !self.st.rules.uses_d2r34_rules() || !self.st.combat.barb.moving.contains(&unit) {
+        if !self.st.combat.barb.moving.contains(&unit) {
             return;
         }
         let spin = self.st.combat.barb.skills.range((unit, i32::MIN)..=(unit, i32::MAX))
@@ -2388,5 +2388,33 @@ mod tests {
             assert!(!ctx.bar_do(0, 7, 3));
             assert!(!ctx.u(0).state(50));
         });
+    }
+
+    #[test]
+    fn stop_func_1_cleans_up_a_spin_under_classic_rules() {
+        let spin = SkillRow { srvstopfunc: 1, aurastate: 50, ..Default::default() };
+        let legacy = RuntimeProfile::new(DataProfile::Legacy114d, GameRules::Classic113cExtended);
+        for profile in [RuntimeProfile::d2r34_classic_113c(), legacy] {
+            let mut area = crate::monster::live_tests::kill_award_area();
+            area.st.rules.runtime_profile = profile;
+            area.st.rules.states.flags.resize(186, 0);
+            area.st.combat.rules = Some(CombatRules { skills: vec![spin; 8].into(), ..Default::default() });
+            area.with_ctx(|ctx| {
+                ctx.ensure_player_path(0);
+                for monster in [false, true] {
+                    let unit = if monster { 2 } else { 0 };
+                    ctx.set_state(unit, 50, true);
+                    *ctx.bskill_mut(unit, 7) = BarbSkill { params: [0, 0, -1, 0], flags: sflag::MOVE };
+                    ctx.st.combat.barb.moving.insert(unit);
+                    if monster {
+                        ctx.stop_monster_whirlwind(unit);
+                    } else {
+                        ctx.stop_granted_skill(unit, 7);
+                    }
+                    assert_eq!(ctx.bskill(unit, 7).flags, 0, "{profile} unit {unit}");
+                    assert!(!ctx.u(unit).state(50), "{profile} unit {unit}");
+                }
+            });
+        }
     }
 }

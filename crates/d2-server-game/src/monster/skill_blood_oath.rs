@@ -80,7 +80,7 @@ mod tests {
         row.native = true;
         row.srvstfunc = 66;
         row.passivestate = 195;
-        row.passivestat = [-1; 5];
+        row.passivestat = [-1; 14];
         row.pettype = 1;
         row.auraevent[0] = UNIT_EVENT_ABSORB_RESISTED_DAMAGE as i32;
         row.auraeventfunc[0] = 35;
