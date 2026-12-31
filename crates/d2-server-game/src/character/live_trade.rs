@@ -46,6 +46,8 @@ const CUBE_CODE: u32 = u32::from_le_bytes(*b"box ");
 /// Stash cap and carried gold allowance per level.
 const STASH_GOLD_LIMIT: i32 = 2_500_000;
 const GOLD_PER_LEVEL: i32 = 10_000;
+/// Extra storage page whose items no vendor buys.
+const UNSELLABLE_PAGE: u8 = 6;
 /// Sound played when withdrawal fails.
 const SOUND_WITHDRAW_REFUSED: u16 = 0x13;
 
@@ -316,7 +318,7 @@ impl LiveWorld {
         let word = |at: usize| packet.get(at..at + 4).map(|bytes| u32::from_le_bytes(bytes.try_into().expect("four bytes")));
         let stored = |at: usize| {
             word(at).is_some_and(|guid| {
-                inventory.items.iter().any(|item| item.guid == guid && item.mode == mode::CONTAINER && closed(item.page))
+                inventory.items.iter().any(|item| item.guid == guid && item.mode == mode::CONTAINER && (closed(item.page) || packet[0] == 0x33 && item.page == UNSELLABLE_PAGE))
             })
         };
         // Only the fields that name an item: a cell, slot or NPC can have the same number.
@@ -752,6 +754,70 @@ fn native_trade_reset_and_cancel_keep_skill_owners_on_rejoin() {
     let rejoined = LiveHotkeys::from_saved_image(&keys, Some(items));
     assert_eq!(rejoined.slots[0].item_guid, items[1].guid);
     assert_eq!(rejoined.slots[1].item_guid, items[0].guid);
+}
+
+#[test]
+fn extra_page_six_sale_is_refused_for_every_seat() {
+    use crate::{
+        item::{
+            generate::PAGE_NONE,
+            item_save_replenish_tests::make_item,
+            pickup::PAGE_INVENTORY,
+            tables::{ITEMS_STRIDE, ITEMTYPES_STRIDE, ItemRow, ItemTables, ItemTypeRow},
+        },
+        npc::packets::result,
+    };
+
+    let mut types = vec![ItemTypeRow(vec![0; ITEMTYPES_STRIDE]); 53];
+    types[52].0[..4].copy_from_slice(b"misc");
+    let mut row = vec![0; ITEMS_STRIDE];
+    row[0x80..0x84].copy_from_slice(b"hp1 ");
+    row[0x11E..0x120].copy_from_slice(&52i16.to_le_bytes());
+    let tables = ItemTables::synthetic(vec![ItemRow(row)], types, Vec::new());
+    let item = |guid, item_mode, page| make_item(&tables, guid, b"hp1 ", item_mode, page, 0);
+    const SOLD: [u32; 4] = [1, 2, 3, 4];
+    const EXTRA: u32 = 6;
+    // The opcode and two words, the item at offset 5 or 1.
+    let packet = |opcode: u8, first: u32, second: u32| [&[opcode][..], &first.to_le_bytes(), &second.to_le_bytes(), &[0; 8]].concat();
+
+    let mut world = super::dev_chat_tests::synthetic_world();
+    let inventory = world.area.st.loot.as_mut().unwrap().inventory(0);
+    inventory.items = vec![
+        item(SOLD[0], mode::CONTAINER, PAGE_INVENTORY),
+        item(SOLD[1], mode::BELT, PAGE_NONE),
+        item(SOLD[2], mode::CURSOR, PAGE_NONE),
+        item(SOLD[3], mode::EQUIPMENT, PAGE_NONE),
+        item(EXTRA, mode::CONTAINER, 6),
+    ];
+    let peer = world.slots[0].as_ref().unwrap().peer;
+    for classic in [false, true] {
+        world.game.clients[0].classic = classic;
+        let sale = packet(0x33, 100, EXTRA);
+        assert!(world.reaches_closed_storage(0, &sale), "page 6 sale, classic {classic}");
+        world.flush(peer, false);
+        world.apply(peer, &sale);
+        let results: Vec<_> = world.flush(peer, false).iter()
+            .filter_map(|bytes| match ServerMessage::decode(bytes) {
+                Ok(ServerMessage::NpcTransaction(message)) => Some(message.result),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(results, [result::NOT_ALLOWED], "classic {classic}");
+        assert_eq!(world.area.st.loot.as_mut().unwrap().inventory(0).items.len(), 5);
+
+        for guid in SOLD {
+            assert!(!world.reaches_closed_storage(0, &packet(0x33, 100, guid)), "sale of {guid}, classic {classic}");
+        }
+        let others = [
+            packet(0x18, SOLD[2], 0).into_iter().take(13).chain(6u32.to_le_bytes()).collect(),
+            packet(0x19, EXTRA, 0),
+            packet(0x1F, SOLD[2], EXTRA),
+            packet(0x20, EXTRA, 0),
+        ];
+        for other in others {
+            assert!(!world.reaches_closed_storage(0, &other), "{:#x} on page 6, classic {classic}", other[0]);
+        }
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
