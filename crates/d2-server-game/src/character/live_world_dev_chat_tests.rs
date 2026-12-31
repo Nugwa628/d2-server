@@ -59,7 +59,7 @@ fn chat_packet(msg: &str) -> Vec<u8> {
     pkt
 }
 
-fn synthetic_world() -> LiveWorld {
+pub(super) fn synthetic_world() -> LiveWorld {
     let mut area = kill_award_area();
     area.st.map.rooms.clear();
     area.st.map.add_room(RoomGrid::new(0, 0, 32, 32, false));
