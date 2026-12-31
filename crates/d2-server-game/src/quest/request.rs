@@ -356,6 +356,11 @@ pub trait Seeds {
         None
     }
 
+    /// Whether the item tables define the code. Hosts without tables do not restrict it.
+    fn has_item(&self, _code: u32) -> bool {
+        true
+    }
+
     /// Drop sound for an item code, defaulting to zero.
     fn drop_sound(&mut self, _code: u32) -> u16 {
         0

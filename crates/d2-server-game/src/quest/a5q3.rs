@@ -84,6 +84,7 @@ pub struct Data {
     pub map_ai: MapAi,
     pub rescued_map_ai: MapAi,
     pub nihlathak_object_guid: u32,
+    pub fallback_reward_logged: bool,
 }
 
 fn monster(guid: u32) -> UnitRef {
@@ -327,6 +328,30 @@ pub fn class_rewards(table: usize, class: u8) -> Row {
     [NORMAL, NIGHTMARE, HELL][table].get(usize::from(class)).copied().unwrap_or_default()
 }
 
+/// Class-neutral staves and daggers per difficulty, for item tables without the class 7 items.
+pub(crate) const FALLBACK_CLASS7_REWARDS: [Row; 3] = [
+    &[b"287 ", b"288 ", b"289 ", b"278 ", b"290 "],
+    &[b"355 ", b"356 ", b"357 ", b"346 ", b"358 "],
+    &[b"423 ", b"424 ", b"425 ", b"414 ", b"426 "],
+];
+
+/// The first class 7 row whose codes all exist in the host's item tables.
+fn class7_rewards(data: &mut Data, table: usize, seeds: &dyn Seeds) -> Option<Row> {
+    let complete = |row: Row| row.iter().all(|&item| seeds.has_item(code(item)));
+    let native = class_rewards(table, 7);
+    if complete(native) {
+        return Some(native);
+    }
+    let fallback = FALLBACK_CLASS7_REWARDS[table];
+    if !complete(fallback) {
+        return None;
+    }
+    if !std::mem::replace(&mut data.fallback_reward_logged, true) {
+        eprintln!("quest: the item tables lack the class 7 rewards, offering caster weapons instead");
+    }
+    Some(fallback)
+}
+
 /// Use Nightmare rewards in single player or above level 45 and Hell rewards in single player or
 /// above level 65. Otherwise use Normal.
 pub fn reward_table(difficulty: u8, single_player: bool, char_level: i32) -> usize {
@@ -410,7 +435,13 @@ fn message(q: &mut Quests, index: usize, args: &Args, seeds: &mut dyn Seeds) {
             if q.qget(player, r, qs::STEP10) {
                 return;
             }
-            let codes = class_rewards(table, q.players[player].class);
+            let class = q.players[player].class;
+            let codes = if class == 7 {
+                let Some(row) = class7_rewards(&mut q.list[index].sp.a5q3, table, seeds) else { return };
+                row
+            } else {
+                class_rewards(table, class)
+            };
             if codes.is_empty() {
                 return;
             }

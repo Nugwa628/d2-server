@@ -61,6 +61,8 @@ pub mod request;
 pub mod session;
 pub mod simple;
 #[cfg(test)]
+mod a5q3_warlock_tests;
+#[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod tests_acts;

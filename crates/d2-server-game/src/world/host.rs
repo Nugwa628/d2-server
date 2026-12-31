@@ -709,6 +709,10 @@ impl Seeds for WorldSeeds<'_, '_, '_> {
         })
     }
 
+    fn has_item(&self, code: u32) -> bool {
+        self.inner.has_item(code)
+    }
+
     fn drop_sound(&mut self, code: u32) -> u16 {
         self.inner.drop_sound(code)
     }

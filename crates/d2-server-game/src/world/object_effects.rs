@@ -804,6 +804,10 @@ impl Seeds for QuestWorldSeeds<'_, '_, '_> {
             .map(|(code, _)| code)
     }
 
+    fn has_item(&self, code: u32) -> bool {
+        self.area.st.loot.as_ref().is_some_and(|loot| loot.data.tables.class_from_code(code).is_some())
+    }
+
     fn drop_sound(&mut self, code: u32) -> u16 {
         let Some(loot) = self.area.st.loot.as_ref() else { return 0 };
         let Some(class_id) = loot.data.tables.class_from_code(code) else { return 0 };
