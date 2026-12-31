@@ -1776,6 +1776,135 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn stash_handles_all_323_median_stackable_codes_and_material_limit_without_loss_or_dup() {
+        const GEMS: [&str; 60] = [
+            "gcv", "gfv", "gsv", "gzv", "gpv", "gcy", "gfy", "gsy", "gly", "gpy", "gcb", "gfb", "gsb", "glb", "gpb",
+            "gcg", "gfg", "gsg", "glg", "gpg", "gcr", "gfr", "gsr", "glr", "gpr", "gcw", "gfw", "gsw", "glw", "gpw",
+            "skc", "skf", "sku", "skl", "skz", "yo1", "yo2", "yo3", "yo4", "yo5", "g$a", "g$b", "g$c", "g$d", "g$e",
+            "9$a", "9$b", "9$c", "9$d", "9$e", "7$a", "7$b", "7$c", "7$d", "7$e", "5$a", "5$b", "5$c", "5$d", "5$e",
+        ];
+        const RUNES: [&str; 56] = [
+            "r01", "r02", "r03", "r04", "r05", "r06", "r07", "r08", "r09", "r10", "r11", "r12", "r13", "r14", "r15",
+            "r16", "r17", "r18", "r19", "r20", "r21", "r22", "r23", "r24", "r25", "r26", "r27", "r28", "r29", "r30",
+            "r31", "r32", "r33", "r34", "r35", "r36", "r37", "r38", "r39", "r40", "r41", "r42", "r43", "r44", "r45",
+            "r46", "r47", "r48", "r49", "r50", "r51", "r52", "r53", "r54", "r55", "r56",
+        ];
+        const OTHERS: [&str; 207] = [
+            "rvs", "rvl", "eo7", "eo8", "eo9", "ey1", "ey2", "ey3", "ey4", "ey5", "ey6", "ey7", "ey8", "ey9", "et1",
+            "0g7", "0g8", "0g0", "0g1", "0g2", "0g3", "0g4", "0g5", "0g6", "vic", "mec", "2x5", "2x6", "2x7", "2x8",
+            "2x9", "qus", "qut", "qux", "quy", "A0+", "B0+", "C0+", "D0+", "E0+", "F0+", "G0+", "H0+", "I0+", "J0+",
+            "K0+", "L0+", "M0+", "N0+", "O0+", "P0+", "Q0+", "R0+", "S0+", "T0+", "&01", "&02", "&03", "&04", "&45",
+            "&11", "&17", "&18", "&19", "&20", "&05", "&06", "&07", "&08", "&09", "&10", "&12", "&13", "&14", "&15",
+            "&16", "&41", "&42", "&43", "&44", "&21", "&22", "&23", "&24", "&25", "&26", "&27", "&28", "&29", "&30",
+            "&46", "&47", "&48", "&49", "&50", "&51", "&52", "&53", "&54", "&55", "&31", "&32", "&33", "&34", "&35",
+            "&36", "&37", "&38", "&39", "&40", "&56", "&57", "&58", "&59", "&60", "&61", "&62", "&63", "&64", "&65",
+            "zkw", "zku", "zkq", "zkx", "zky", "zkr", "zka", "zkb", "zkc", "zkd", "zke", "zkf", "qul", "quz", "&66",
+            "&67", "&68", "&69", "&70", "&71", "&72", "&73", "&74", "&75", "&76", "&77", "&78", "&79", "&80", "&81",
+            "&82", "&83", "&84", "&85", "&a1", "&a2", "&a3", "&a4", "&a5", "qum", "l@l", "m@m", "o@o", "p@p", "q@q",
+            "u@v", "b@b", "^01", "^02", "^03", "^04", "^05", "^06", "^07", "^08", "^09", "^10", "^11", "^12", "^13",
+            "^14", "zog", "zoh", "c@c", "toa", "!@B", "6o^", "2o^", "4o^", "5o^", "1o^", "7o^", "8o^", "0o^", "3o^",
+            "9o^", "dog", "&86", "&87", "&88", "&89", "&90", "&91", "&92", "&93", "&94", "&95",
+        ];
+        let all_codes: Vec<&str> = GEMS.into_iter().chain(RUNES).chain(OTHERS).collect();
+        assert_eq!(all_codes.len(), 323);
+        assert_eq!(all_codes.iter().filter(|c| c.contains('^')).count(), 24);
+
+        let four = |s: &str| -> [u8; 4] {
+            let b = s.as_bytes();
+            [b[0], b[1], b[2], b' ']
+        };
+        let height = |s: &str| if s.ends_with("0+") { 2u8 } else { 1u8 };
+        let row = |code: &[u8; 4], w, h| {
+            let mut bytes = vec![0; ITEMS_STRIDE];
+            bytes[0x80..0x84].copy_from_slice(code);
+            bytes[0x10f..=0x110].copy_from_slice(&[w, h]);
+            ItemRow(bytes)
+        };
+        let mut items = vec![row(b"axe ", 2, 3), row(b"cap ", 2, 2)];
+        items.extend(all_codes.iter().map(|s| row(&four(s), 1, height(s))));
+        let mut tables = ItemTables::synthetic(items, vec![], vec![]);
+        tables.weapons = 1;
+        tables.armor = 1;
+        tables.load_native_items(&[0; 4]).unwrap();
+        let misc = format!(
+            "code\tAdvancedStashStackable\r\n{}",
+            all_codes.iter().map(|s| format!("{s}\t1\r\n")).collect::<String>()
+        );
+        let mut source = |file: &str| {
+            let rows = match file {
+                "weapons.txt" => "code\tAdvancedStashStackable\r\naxe\t0\r\n".to_owned(),
+                "armor.txt" => "code\tAdvancedStashStackable\r\ncap\t0\r\n".to_owned(),
+                "misc.txt" => misc.clone(),
+                _ => "*comment\r\nrow\r\n".to_owned(),
+            };
+            Some(rows.into_bytes())
+        };
+        let compiled = crate::data_tables::compile_native(&mut source, &|_| 0);
+        tables.load_native_stash_flags(&mut |name| Ok(compiled.bins[name.rsplit('\\').next().unwrap()].clone())).unwrap();
+
+        let make_rec = |code: &[u8; 4], x: u8, y: u8| {
+            let mut r = stored(code, 1, x);
+            r.item.stored.as_mut().unwrap().y = y;
+            set_stack_count(&mut r.item, None).unwrap();
+            r
+        };
+
+        // Every single one of the 323 codes deposits, splits, withdraws, and enforces MATERIAL_LIMIT = 99.
+        let mut draft = Draft {
+            backpack: Vec::new(),
+            personal: Vec::new(),
+            backpack_bounds: (10, 6),
+            personal_bounds: (10, 10),
+            stash: Stash::empty(),
+            blocked: Vec::new(),
+            local_moves: Vec::new(),
+        };
+        for (idx, code_str) in all_codes.iter().enumerate() {
+            let class_id = (idx + 2) as i32;
+            let code = four(code_str);
+            assert!(tables.advanced_stash_stackable(class_id), "{code_str} must be stackable");
+            draft.backpack.push(make_rec(&code, 0, 0));
+            draft.backpack.push(make_rec(&code, 1, 0));
+            draft.backpack.push(make_rec(&code, 2, 0));
+            assert!(draft.edit(&tables, &[], Action::DepositAll).unwrap().is_ok(), "deposit all {code_str}");
+            assert!(draft.backpack.is_empty());
+            let entry = draft.stash.materials.items.iter().find(|r| item_code(&r.item).unwrap() == code).unwrap();
+            assert_eq!(stack_count(&entry.item).unwrap(), Some(3), "{code_str}");
+
+            // Split 2 to backpack, leave 1 in materials, then withdraw the last 1 to personal.
+            let mat_slot = Slot::material(class_id as u16);
+            assert!(
+                draft.edit(&tables, &[], Action::Move { from: mat_slot, to: Slot { tab: Tab::Backpack, x: 0, y: 0 }, count: 2 }).unwrap().is_ok(),
+                "split {code_str}"
+            );
+            assert_eq!(draft.backpack.len(), 2);
+            let entry = draft.stash.materials.items.iter().find(|r| item_code(&r.item).unwrap() == code).unwrap();
+            assert_eq!(stack_count(&entry.item).unwrap(), Some(1));
+            assert!(
+                draft.edit(&tables, &[], Action::Move { from: mat_slot, to: Slot { tab: Tab::Personal, x: 0, y: 0 }, count: 0 }).unwrap().is_ok(),
+                "whole withdraw {code_str}"
+            );
+            assert!(draft.stash.materials.items.iter().all(|r| item_code(&r.item).unwrap() != code));
+            assert_eq!(draft.backpack.len() + draft.personal.len(), 3);
+
+            // Re-deposit all 3, push stack to MATERIAL_LIMIT (99), and verify the 100th is refused without mutation.
+            assert!(draft.edit(&tables, &[], Action::DepositAll).unwrap().is_ok());
+            assert!(draft.edit(&tables, &[], Action::Deposit { from: Slot { tab: Tab::Personal, x: 0, y: 0 } }).unwrap().is_ok());
+            let entry = draft.stash.materials.items.iter_mut().find(|r| item_code(&r.item).unwrap() == code).unwrap();
+            set_stack_count(&mut entry.item, Some(MATERIAL_LIMIT)).unwrap();
+            draft.backpack.push(make_rec(&code, 5, 0));
+            let before_stash = draft.stash.clone();
+            let err = draft.edit(&tables, &[], Action::Deposit { from: Slot { tab: Tab::Backpack, x: 5, y: 0 } }).unwrap().unwrap_err();
+            assert!(err.contains("99/99"), "{code_str}: {err}");
+            assert_eq!(draft.stash, before_stash);
+            assert!(plan_material_deposit(&tables, &draft.stash, Slot { tab: Tab::Backpack, x: 5, y: 0 }, class_id, true).is_err());
+            draft.backpack.clear();
+        }
+        assert_eq!(draft.stash.materials.items.len(), 323);
+        assert!(draft.stash.materials.projection().unwrap().iter().all(|p| p.count == u32::from(MATERIAL_LIMIT)));
+    }
 }
 
 #[cfg(test)]
