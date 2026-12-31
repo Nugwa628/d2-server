@@ -3031,8 +3031,19 @@ impl MultiPeerApplication for RealmApplication<'_> {
         channel_id: u16,
         payload: Vec<u8>,
     ) -> io::Result<()> {
-        if let Some(world) = self.live.as_mut().and_then(LiveRealm::installed) {
-            world.handle_mod_message(peer, channel_id, &payload);
+        let linked = self.linked(peer);
+        let was_pending = self.stash_pending(peer);
+        let Some(world) = self.live.as_mut().and_then(LiveRealm::installed) else { return Ok(()) };
+        let hero = seat_index(peer.identity).ok().and_then(|index| self.attached[index].as_mut())
+            .filter(|c| c.takes_stash_edits(peer, linked));
+        match hero.and_then(|c| c.application.mod_stash()) {
+            Some(mut account) => world.handle_mod_message_with_stash(peer, channel_id, &payload, Some(&mut account)),
+            None => world.handle_mod_message(peer, channel_id, &payload),
+        }
+        // An error here would end the game for everybody; a failed image ends this session alone.
+        if !was_pending && self.stash_pending(peer) && let Err(error) = self.capture_stash_edit(peer) {
+            eprintln!("peer {:?}: a mod's stash edit could not be captured: {error}", peer.connection);
+            self.character_mut(peer)?.application.stash_mut()?.image().fail();
         }
         Ok(())
     }
@@ -3061,22 +3072,12 @@ impl MultiPeerApplication for RealmApplication<'_> {
     fn stash_request(&mut self, peer: Peer, request: d2_gs::stash::Request) -> io::Result<()> {
         let linked = self.linked(peer);
         let hero = self.attached[seat_index(peer.identity)?].as_mut()
-            .filter(|c| c.peer == peer && (c.saves.is_some() || linked) && c.sale.is_none())
+            .filter(|c| c.takes_stash_edits(peer, linked))
             .ok_or_else(|| io::Error::other("missing writable realm character"))?;
         let world = self.live.as_mut().and_then(LiveRealm::installed)
             .ok_or_else(|| io::Error::other("no live realm world"))?;
         if hero.application.apply_stash(world, peer, request)? {
-            // The controller must commit the exact accepted inventory, even if an
-            // earlier periodic checkpoint is waiting. Defer this peer until then.
-            hero.application.set_live_save(world.save_state(peer));
-            #[cfg(feature = "quic")]
-            if linked {
-                return self.link_event_capture(d2_link::streams::SaveReason::Stash);
-            }
-            let image = hero.application.realm_save_image()
-                .ok_or_else(|| io::Error::other("missing paired account save"))?;
-            let capture = hero.saves.as_ref().expect("checked realm save fence");
-            relay_lifecycle(&self.lifecycle, Lifecycle::Stash(capture.capture(image, None)))?;
+            self.capture_stash_edit(peer)?;
         }
         Ok(())
     }
@@ -3086,8 +3087,8 @@ impl MultiPeerApplication for RealmApplication<'_> {
     }
 
     fn input_batch(&self, peer: Peer) -> multi_peer::InputBatch {
-        if self.character(peer).is_ok_and(|character| character.sale.is_some()
-            || character.application.stash().is_some_and(|s| s.pending())) {
+        if self.character(peer).is_ok_and(|character| character.sale.is_some())
+            || self.stash_pending(peer) {
             multi_peer::InputBatch::Deferred
         } else if self.soj.is_some() {
             multi_peer::InputBatch::ThroughSale
@@ -3598,6 +3599,31 @@ impl RealmApplication<'_> {
         Ok(())
     }
 
+    /// Whether an edit of this player's account stash still waits for its write.
+    fn stash_pending(&self, peer: Peer) -> bool {
+        self.character(peer).is_ok_and(|c| c.application.stash().is_some_and(|s| s.pending()))
+    }
+
+    /// Hands the character and the account stash of an accepted edit to the writer as one pair.
+    fn capture_stash_edit(&mut self, peer: Peer) -> io::Result<()> {
+        #[cfg(feature = "quic")]
+        if self.linked(peer) {
+            return self.link_event_capture(d2_link::streams::SaveReason::Stash);
+        }
+        // The controller must commit the exact accepted inventory, even if an
+        // earlier periodic checkpoint is waiting. Defer this peer until then.
+        let world = self.live.as_mut().and_then(LiveRealm::installed)
+            .ok_or_else(|| io::Error::other("no live realm world"))?;
+        let save = world.save_state(peer);
+        let hero = self.character_mut(peer)?;
+        hero.application.set_live_save(save);
+        let image = hero.application.realm_save_image()
+            .ok_or_else(|| io::Error::other("missing paired account save"))?;
+        let capture = hero.saves.as_ref().ok_or_else(|| io::Error::other("missing realm save fence"))?;
+        let event = Lifecycle::Stash(capture.capture(image, None));
+        relay_lifecycle(&self.lifecycle, event)
+    }
+
     /// Whether the hub link owns this seat's saves.
     fn linked(&self, peer: Peer) -> bool {
         #[cfg(feature = "quic")]
@@ -3725,6 +3751,11 @@ impl RealmApplication<'_> {
 }
 
 impl AttachedCharacter {
+    /// Whether `peer` may change the account stash now: a writable character with no open sale.
+    fn takes_stash_edits(&self, peer: Peer, linked: bool) -> bool {
+        self.peer == peer && (self.saves.is_some() || linked) && self.sale.is_none()
+    }
+
     /// What the world may trust about this seat; only admission sets it.
     fn verified_seat(&self) -> crate::builtins::dev_menu::VerifiedSeat {
         crate::builtins::dev_menu::VerifiedSeat {

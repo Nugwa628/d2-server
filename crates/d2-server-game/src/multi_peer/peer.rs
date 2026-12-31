@@ -226,6 +226,7 @@ pub(super) struct PeerIo<'scope> {
     pub(super) missile_outcomes: bool,
     /// The mod channels of a 1.14d seat; `None` for every other client.
     pub(super) mod_channels: Option<Vec<u16>>,
+    pub(super) stash_frames: bool,
     pub(super) pending_stash: Option<Request>,
     pub(super) pending_difficulty_scaling: Option<Option<u8>>,
     pub(super) pending_mod_messages: Vec<(u16, Vec<u8>)>,
@@ -311,6 +312,7 @@ pub(super) fn spawn<'scope, 'env: 'scope>(
     let wide_states = connection.wide_states;
     let missile_outcomes = connection.missile_outcomes;
     let mod_channels = connection.mod_channels.clone();
+    let stash_frames = connection.stash_frames;
     let handler = thread::Builder::new()
         .name("d2r-multi-peer".into())
         .spawn_scoped(scope, move || {
@@ -361,6 +363,7 @@ pub(super) fn spawn<'scope, 'env: 'scope>(
         wide_states,
         missile_outcomes,
         mod_channels,
+        stash_frames,
         pending_stash: None,
         pending_difficulty_scaling: None,
         pending_mod_messages: Vec::new(),
@@ -487,9 +490,9 @@ impl PeerIo<'_> {
         self.state.refused.store(refused, Ordering::Release);
     }
 
-    /// A 1.14d seat is saved with its shared stash like any other but gets no frame of it.
+    /// A 1.14d seat without the grant is saved with its shared stash like any other but gets no frame of it.
     pub(super) fn takes_stash_frames(&self) -> bool {
-        self.shared_stash && self.mod_channels.is_none()
+        self.shared_stash && self.stash_frames
     }
 
     pub(super) fn send_stash(&self, batch: Vec<Vec<u8>>) -> bool {
@@ -2107,6 +2110,7 @@ mod tests {
             let mut connection = greet_connection(PeerStream::from(socket), Compression::Raw, None)
                 .unwrap().with_buffered_input(bytes);
             connection.shared_stash = true;
+            connection.stash_frames = true;
             let catalogue = Catalogue {
                 open_d2r_profile: open.then_some(Profile::new(95032, STASH_CAPABILITIES)),
                 ..Default::default()
@@ -2139,6 +2143,7 @@ mod tests {
         let mut connection = greet_connection(PeerStream::from(socket), Compression::Raw, None).unwrap()
             .with_buffered_input(ClientMessage::JoinAct(c2s::JoinAct {}).encode());
         connection.shared_stash = true;
+        connection.stash_frames = true;
         let ready = JoinTicket::new(0, 1, "Shared").unwrap().readiness(s2c::GameFlags::default());
         let mut expected = vec![0xaf, 0];
         expected.extend(ready.iter().flat_map(ServerMessage::encode));

@@ -284,6 +284,7 @@ pub struct Connection<S> {
     pub(crate) missile_outcomes: bool,
     /// The mod channels of a 1.14d seat; `None` for every other client.
     pub(crate) mod_channels: Option<Vec<u16>>,
+    pub(crate) stash_frames: bool,
     pub(crate) verified_login: Option<crate::realm_proof::VerifiedLogin>,
     pub(crate) _session_guard: Option<crate::realm_proof::ActiveSessionGuard>,
     pub(crate) _connection_slot: Option<crate::realm_proof::ConnectionSlot>,
@@ -314,6 +315,7 @@ impl<S: Read + Write> Connection<S> {
             wide_states: false,
             missile_outcomes: false,
             mod_channels: None,
+            stash_frames: false,
             verified_login: None,
             _session_guard: None,
             _connection_slot: None,
@@ -496,8 +498,9 @@ impl<S: Read + Write> Connection<S> {
             Some(CONTROL) if self.before_load != 0 => return Err(io::Error::new(
                 io::ErrorKind::InvalidData, "stash request buffered before load",
             )),
-            Some(CHUNK | CONTROL) if self.shared_stash && self.mod_channels.is_none() => {
+            Some(CHUNK | CONTROL) if self.shared_stash && self.stash_frames => {
                 let Some(size) = frame_len(&self.input)? else { return Ok(None) };
+                self.before_load = self.before_load.saturating_sub(size);
                 self.frame.clear();
                 self.frame.extend(self.input.drain(..size));
                 return Ok(Some(PeerReceive::Stash));
@@ -510,6 +513,7 @@ impl<S: Read + Write> Connection<S> {
             )),
             Some(d2_gs::d2r::DIFFICULTY_SCALING) if self.difficulty_scaling => {
                 let Some(size) = d2_gs::d2r::frame_len(&self.input)? else { return Ok(None) };
+                self.before_load = self.before_load.saturating_sub(size);
                 self.frame.clear();
                 self.frame.extend(self.input.drain(..size));
                 return Ok(Some(PeerReceive::DifficultyScaling));
@@ -519,6 +523,7 @@ impl<S: Read + Write> Connection<S> {
             )),
             Some(d2_gs::d2r::MOD_MESSAGE) if self.mod_protocol => {
                 let Some(size) = d2_gs::d2r::frame_len(&self.input)? else { return Ok(None) };
+                self.before_load = self.before_load.saturating_sub(size);
                 self.frame.clear();
                 self.frame.extend(self.input.drain(..size));
                 return Ok(Some(PeerReceive::ModMessage));
@@ -1314,12 +1319,18 @@ mod tests {
             connection.shared_stash = matches!(id, 0x6c | 0xb2);
             assert!(matches!(connection.poll_peer(), Err(e) if e.kind() == io::ErrorKind::InvalidData));
         }
+        for id in [CHUNK, CONTROL] {
+            let mut connection = connect(vec![id], 1);
+            connection.shared_stash = true;
+            assert!(matches!(connection.poll_peer(), Err(e) if e.to_string() == "unnegotiated shared stash"));
+        }
         let request = Request { generation: 1, nonce: 3, action: Action::DepositAll };
         let encoded = request.encode().unwrap();
         let ping = ClientMessage::Move(MoveCommand::Ping { tick: 5, delay: 0 }).encode();
         for limit in [1, 8, usize::MAX] {
             let mut connection = connect([encoded.clone(), ping.clone()].concat(), limit);
             connection.shared_stash = true;
+            connection.stash_frames = true;
             while matches!(connection.poll_peer().unwrap(), PeerReceive::Game(Receive::Pending)) {}
             assert_eq!(Request::decode(connection.received_frame()).unwrap(), request);
             assert!(matches!(connection.receive().unwrap(), Some(ClientMessage::Move(_))));
@@ -1327,6 +1338,7 @@ mod tests {
         let mut connection = connect(encoded[1..].to_vec(), usize::MAX)
             .with_buffered_input([ping, vec![CONTROL]].concat());
         connection.shared_stash = true;
+        connection.stash_frames = true;
         connection.mark_load_complete();
         assert!(matches!(connection.receive().unwrap(), Some(ClientMessage::Move(_))));
         assert!(connection.poll_peer().is_err());
@@ -1804,5 +1816,69 @@ mod tests {
         connection.finish_send(Instant::now() + Duration::from_secs(5)).unwrap();
         let wire = reader.join().unwrap();
         assert!(!wire.is_empty(), "uncorking must deliver every batched frame");
+    }
+
+    #[test]
+    fn before_load_drains_mod_message_and_difficulty_scaling_before_post_load_stash() {
+        let mod_frame = [d2_gs::d2r::MOD_MESSAGE, 0x01, 0x00, 0x02, 0x00, 0xAA, 0xBB];
+        let diff_frame = [d2_gs::d2r::DIFFICULTY_SCALING, 0x01, 0x00];
+        let stash_req = d2_gs::stash::Request {
+            nonce: 1,
+            generation: 1,
+            action: d2_gs::stash::Action::DepositAll,
+        }
+        .encode()
+        .unwrap();
+
+        let mut pre = Vec::new();
+        pre.extend_from_slice(&mod_frame);
+        pre.extend_from_slice(&diff_frame);
+
+        let mut conn = Connection::after_greeting(io::Cursor::new(stash_req.clone()), Compression::Raw);
+        conn.shared_stash = true;
+        conn.stash_frames = true;
+        conn.mod_protocol = true;
+        conn.difficulty_scaling = true;
+        conn.input = pre;
+        conn.mark_load_complete();
+        assert_eq!(conn.before_load, mod_frame.len() + diff_frame.len());
+
+        assert!(matches!(conn.poll_peer().unwrap(), PeerReceive::ModMessage));
+        assert_eq!(conn.before_load, diff_frame.len());
+        assert!(matches!(conn.poll_peer().unwrap(), PeerReceive::DifficultyScaling));
+        assert_eq!(conn.before_load, 0);
+        assert!(matches!(conn.poll_peer().unwrap(), PeerReceive::Stash));
+        assert_eq!(conn.received_frame(), stash_req.as_slice());
+    }
+
+    #[test]
+    fn stash_request_buffered_after_mod_message_before_load_is_still_refused() {
+        let mod_frame = [d2_gs::d2r::MOD_MESSAGE, 0x01, 0x00, 0x02, 0x00, 0xAA, 0xBB];
+        let stash_req = d2_gs::stash::Request {
+            nonce: 1,
+            generation: 1,
+            action: d2_gs::stash::Action::DepositAll,
+        }
+        .encode()
+        .unwrap();
+
+        let mut pre = Vec::new();
+        pre.extend_from_slice(&mod_frame);
+        pre.extend_from_slice(&stash_req);
+
+        let mut conn = Connection::after_greeting(io::Cursor::new(Vec::<u8>::new()), Compression::Raw);
+        conn.shared_stash = true;
+        conn.stash_frames = true;
+        conn.mod_protocol = true;
+        conn.input = pre;
+        conn.mark_load_complete();
+
+        assert!(matches!(conn.poll_peer().unwrap(), PeerReceive::ModMessage));
+        assert_eq!(conn.before_load, stash_req.len());
+        let Err(err) = conn.poll_peer() else {
+            panic!("expected stash request buffered before load to fail");
+        };
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("stash request buffered before load"), "{err}");
     }
 }

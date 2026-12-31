@@ -130,6 +130,8 @@ pub(super) struct Established {
     pub missile_outcomes: bool,
     /// The mod channels a 1.14d seat may use; `None` for a D2R client, which may use every one.
     pub mod_channels: Option<Vec<u16>>,
+    /// Whether the peer may send and receive shared stash frames.
+    pub stash_frames: bool,
     #[cfg(feature = "quic")]
     pub ticket: Option<TicketSeat>,
 }
@@ -174,8 +176,10 @@ fn establish(
         };
         let mut claim = ClaimGuard::new(ticket_gate, seat);
         let mut mod_channels = None;
+        let mut stash_frames = profile.shared_stash();
         let negotiated = if let Some(grant) = claim.seat().grant {
-            let profile = classic_profile(profile);
+            let profile = classic_profile(profile, grant.capabilities);
+            stash_frames = profile.shared_stash();
             let Ok(offer) = super::negotiation::classic_manifest(profile, grant.capabilities) else {
                 claim.fail(SEAT_ABORT_STAGE_B);
                 conn.close(TICKET_REJECTED_CODE, b"ticket refused");
@@ -211,6 +215,7 @@ fn establish(
             wide_states,
             missile_outcomes,
             mod_channels,
+            stash_frames,
             ticket: Some(TicketSeat { claim, manifest_digest }),
         });
     }
@@ -227,6 +232,7 @@ fn establish(
             slot: None,
             missile_outcomes: admission.mod_handshake.accepts_missile_outcomes(),
             mod_channels: None,
+            stash_frames: profile.is_some_and(Profile::shared_stash),
             ticket: None,
         });
     }
@@ -244,12 +250,16 @@ fn establish(
             }
         }
     }
-    Some(Established { login: None, guard: None, slot, wide_states, missile_outcomes, mod_channels: None, ticket: None })
+    let stash_frames = profile.is_some_and(Profile::shared_stash);
+    Some(Established { login: None, guard: None, slot, wide_states, missile_outcomes, mod_channels: None, stash_frames, ticket: None })
 }
 
-/// The node's profile for a 1.14d seat: its client has no shared stash. The game still saves the hero together with it.
+/// The node's profile for a 1.14d seat, with the shared stash only if its grant allows `stash-tabs`.
 #[cfg(feature = "quic")]
-fn classic_profile(profile: Profile) -> Profile {
+fn classic_profile(profile: Profile, limits: d2_tickets::SeatCapabilities) -> Profile {
+    if limits.allows_channel(crate::builtins::stash_tabs::STASH_TABS_NAME) {
+        return profile;
+    }
     Profile { capabilities: profile.capabilities & !CAP_SHARED_STASH, ..profile }
 }
 
