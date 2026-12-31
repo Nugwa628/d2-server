@@ -345,7 +345,7 @@ impl LinkHost {
             protocol: u32::from(d2_link::LINK_PROTOCOL_VERSION),
             data_hash,
             manifest,
-            edition_mask: EDITION_MASK_NATIVE | if classic_seats { d2_link::EDITION_MASK_CLASSIC_SEATS } else { 0 },
+            edition_mask: edition_mask(classic_seats),
             max_seats,
             endpoint: d2_realm::decode_gs_endpoint(endpoint_record)?,
             boot_id: d2_link::random_boot_id().map_err(|e| io::Error::other(e.to_string()))?,
@@ -711,6 +711,11 @@ fn create_game_reply(request_id: u64, result: u32, gameid: u16) -> Vec<u8> {
 /// The edition bits (`1 << (edition - 1)`) of the native editions this node hosts: classic, expansion and Reign of the Warlock.
 const EDITION_MASK_NATIVE: u16 = 0b111;
 
+fn edition_mask(classic_seats: bool) -> u16 {
+    let classic = d2_link::EDITION_MASK_CLASSIC_SEATS | d2_link::EDITION_MASK_CLASSIC_CLASS7;
+    EDITION_MASK_NATIVE | if classic_seats { classic } else { 0 }
+}
+
 pub(super) fn data_hash(build: Option<u32>, profile: RuntimeProfile) -> [u8; 32] {
     let mut hash = Sha256::new();
     hash.update(b"d2-server/data/v1\0");
@@ -1000,15 +1005,17 @@ fn seat_identity(claim: &ClaimedSeat, login: Option<&VerifiedLogin>) -> Result<S
     }
 }
 
-/// Whether the 1.14d client can play the hero of this save. It has the first seven classes and five acts, and a hero
-/// always enters in the town of a saved act, so never in an area that client lacks.
-fn classic_client_plays(char_image: &[u8]) -> bool {
+/// Whether the 1.14d client can play this save: class 7 only if granted, and only the towns of its five acts.
+fn classic_client_plays(char_image: &[u8], class7: bool) -> bool {
     use d2_save::layout::d2r_head::{D2rHead, Params, Reader};
 
     const CLASSES: u8 = 7;
     const ACTS: u8 = 5;
     D2rHead::read(&mut Reader::new(char_image), &Params {})
-        .is_ok_and(|head| head.header.class < CLASSES && head.header.town.iter().all(|town| town & 0x7F < ACTS))
+        .is_ok_and(|head| {
+            let class = head.header.class;
+            (class < CLASSES || (class7 && class == CLASSES)) && head.header.town.iter().all(|town| town & 0x7F < ACTS)
+        })
 }
 
 impl TicketAdmissionGate for LinkTicketGate {
@@ -1059,13 +1066,14 @@ impl TicketAdmissionGate for LinkTicketGate {
             .verify_stage_b(claim.lease_id, claim.lease_epoch, admission.manifest_digest, identity, 0)
             .map_err(|error| reject_of_stage_b(&error))?;
         // The server's own save, before the take: a refusal here writes nothing and leaves the character free.
-        if claim.grant.is_some() {
+        if let Some(grant) = &claim.grant {
             let record = self
                 .link
                 .admission_seat(&claim.account, &claim.character)
                 .filter(|record| record.lease_id == claim.lease_id)
                 .ok_or(TicketReject::Lost)?;
-            if !classic_client_plays(&record.char_image) {
+            let class7 = grant.capabilities.flags & d2_tickets::SEAT_CAP_CLASS7 != 0;
+            if !classic_client_plays(&record.char_image, class7) {
                 return Err(TicketReject::ClassicUnsupported);
             }
         }
