@@ -69,6 +69,10 @@ const ARENA_LADDER: u32 = 0x0020_0000;
 const CLASSIC_STUB_LEN: usize = 335;
 const CLASSIC_SAVE_MAGIC: u32 = 0xAA55_AA55;
 const SAVE_DIR_LOCK_FILE: &str = "SharedStash.lock";
+const TXN_STAGED_SUFFIX: &str = ".d2sp-staged";
+const TXN_COMMIT_FILE: &str = ".d2sp-commit.json";
+const TXN_COMMIT_STAGED: &str = ".d2sp-commit.json.d2sp-staged";
+const TXN_MANIFEST_VERSION: u32 = 1;
 const MAX_ADMIT_WORKERS: usize = 4;
 const ACCEPT_POLL: Duration = Duration::from_millis(4);
 
@@ -211,7 +215,7 @@ pub fn serve(
 
     fs::create_dir_all(&config.save_dir)?;
     let _save_dir_lock = acquire_save_dir_lock(&config.save_dir)?;
-    cleanup_orphaned_temps(&config.save_dir);
+    recover_save_transactions(&config.save_dir)?;
     let save_path = resolve_save_path(&config.save_dir, &request.character);
     let stash_path = config.save_dir.join(if hardcore {
         "SharedStashHardCoreV2.d2i"
@@ -412,9 +416,77 @@ pub fn acquire_save_dir_lock(save_dir: &Path) -> io::Result<fs::File> {
     }
 }
 
-pub fn cleanup_orphaned_temps(save_dir: &Path) {
+#[derive(Debug, Serialize, Deserialize)]
+struct TxnEntry {
+    staged: String,
+    target: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct TxnManifest {
+    version: u32,
+    entries: Vec<TxnEntry>,
+}
+
+fn is_safe_basename(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.contains('\0')
+}
+
+/// Replay any committed multi-file save transaction interrupted between renames,
+/// then remove only positively identified server-owned `*.d2sp-staged` leftovers.
+pub fn recover_save_transactions(save_dir: &Path) -> io::Result<()> {
+    let commit_path = save_dir.join(TXN_COMMIT_FILE);
+    match fs::read(&commit_path) {
+        Ok(bytes) => {
+            let manifest: TxnManifest = serde_json::from_slice(&bytes).map_err(|err| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("corrupt save commit manifest {TXN_COMMIT_FILE}: {err}"),
+                )
+            })?;
+            if manifest.version != TXN_MANIFEST_VERSION {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("unsupported save commit manifest version {}", manifest.version),
+                ));
+            }
+            for entry in &manifest.entries {
+                if !is_safe_basename(&entry.staged)
+                    || !is_safe_basename(&entry.target)
+                    || !entry.staged.ends_with(TXN_STAGED_SUFFIX)
+                    || entry.target == TXN_COMMIT_FILE
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "invalid file name in save commit manifest",
+                    ));
+                }
+            }
+            for entry in &manifest.entries {
+                let staged_path = save_dir.join(&entry.staged);
+                let target_path = save_dir.join(&entry.target);
+                if staged_path.exists() {
+                    fs::rename(&staged_path, &target_path)?;
+                }
+            }
+            #[cfg(unix)]
+            sync_dir(save_dir);
+            fs::remove_file(&commit_path)?;
+            #[cfg(unix)]
+            sync_dir(save_dir);
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
+    }
+
+    // Only after transaction recovery succeeds, remove uncommitted server-owned `*.d2sp-staged` files.
     let Ok(entries) = fs::read_dir(save_dir) else {
-        return;
+        return Ok(());
     };
     for entry in entries.flatten() {
         let Ok(file_type) = entry.file_type() else {
@@ -424,11 +496,12 @@ pub fn cleanup_orphaned_temps(save_dir: &Path) {
             continue;
         }
         if let Some(name) = entry.file_name().to_str()
-            && name.contains(".tmp.")
+            && name.ends_with(TXN_STAGED_SUFFIX)
         {
             let _ = fs::remove_file(entry.path());
         }
     }
+    Ok(())
 }
 
 pub fn is_valid_classic_v96_stub(bytes: &[u8], expected_name: &str) -> bool {
@@ -601,54 +674,123 @@ fn upgrade_v96_to_v105(
         .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, format!("v105 upgrade encode failed: {err}")))
 }
 
-fn temp_path_for(path: &Path) -> io::Result<PathBuf> {
-    let mut tmp_name = path
+fn staged_path_for(path: &Path) -> io::Result<PathBuf> {
+    let mut staged_name = path
         .file_name()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "save path has no file name"))?
         .to_os_string();
-    tmp_name.push(format!(".tmp.{}", std::process::id()));
-    Ok(path.with_file_name(tmp_name))
+    staged_name.push(TXN_STAGED_SUFFIX);
+    Ok(path.with_file_name(staged_name))
 }
 
 #[cfg(unix)]
-fn sync_parent_dir(path: &Path) {
-    if let Some(parent) = path.parent()
-        && let Ok(dir) = fs::File::open(parent)
-    {
+fn sync_dir(dir_path: &Path) {
+    if let Ok(dir) = fs::File::open(dir_path) {
         let _ = dir.sync_all();
     }
 }
 
-/// Stage and `sync_all` all target files before committing any via `rename`.
+#[cfg(unix)]
+fn sync_parent_dir(path: &Path) {
+    if let Some(parent) = path.parent() {
+        sync_dir(parent);
+    }
+}
+
+fn write_and_sync_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut file = fs::File::create(path)?;
+    if let Err(err) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+        drop(file);
+        let _ = fs::remove_file(path);
+        return Err(err);
+    }
+    drop(file);
+    Ok(())
+}
+
+/// Stage and `sync_all` all target files before committing via a durable commit manifest
+/// (for multi-file pairs) and `rename`. If interrupted between renames, `recover_save_transactions`
+/// rolls forward the remaining staged files on next startup.
 pub fn atomic_write_staged(entries: &[(&Path, &[u8])]) -> io::Result<()> {
+    if entries.is_empty() {
+        return Ok(());
+    }
     let mut staged: Vec<(PathBuf, &Path)> = Vec::with_capacity(entries.len());
     for &(path, bytes) in entries {
         let stage_res = (|| -> io::Result<PathBuf> {
             if let Some(parent) = path.parent() {
                 fs::create_dir_all(parent)?;
             }
-            let tmp_path = temp_path_for(path)?;
-            let mut file = fs::File::create(&tmp_path)?;
-            if let Err(err) = file.write_all(bytes).and_then(|()| file.sync_all()) {
-                drop(file);
-                let _ = fs::remove_file(&tmp_path);
-                return Err(err);
-            }
-            drop(file);
-            Ok(tmp_path)
+            let staged_path = staged_path_for(path)?;
+            write_and_sync_file(&staged_path, bytes)?;
+            Ok(staged_path)
         })();
         match stage_res {
-            Ok(tmp_path) => staged.push((tmp_path, path)),
+            Ok(staged_path) => staged.push((staged_path, path)),
             Err(err) => {
-                for (tmp_path, _) in staged {
-                    let _ = fs::remove_file(tmp_path);
+                for (staged_path, _) in staged {
+                    let _ = fs::remove_file(staged_path);
                 }
                 return Err(err);
             }
         }
     }
-    for (tmp_path, path) in &staged {
-        fs::rename(tmp_path, path)?;
+
+    let commit_manifest_path = if staged.len() > 1 {
+        let common_dir = staged[0].1.parent().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "save path has no parent directory")
+        })?;
+        let mut manifest_entries = Vec::with_capacity(staged.len());
+        for (staged_path, target_path) in &staged {
+            if target_path.parent() != Some(common_dir) {
+                for (p, _) in &staged {
+                    let _ = fs::remove_file(p);
+                }
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "atomic_write_staged multi-file entries must share a directory",
+                ));
+            }
+            let staged_name = staged_path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "non-UTF-8 staged name"))?;
+            let target_name = target_path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "non-UTF-8 target name"))?;
+            manifest_entries.push(TxnEntry {
+                staged: staged_name.to_owned(),
+                target: target_name.to_owned(),
+            });
+        }
+        let manifest_bytes = serde_json::to_vec(&TxnManifest {
+            version: TXN_MANIFEST_VERSION,
+            entries: manifest_entries,
+        })
+        .map_err(io::Error::other)?;
+        let manifest_staged = common_dir.join(TXN_COMMIT_STAGED);
+        let manifest_live = common_dir.join(TXN_COMMIT_FILE);
+        if let Err(err) = write_and_sync_file(&manifest_staged, &manifest_bytes)
+            .and_then(|()| fs::rename(&manifest_staged, &manifest_live))
+        {
+            let _ = fs::remove_file(&manifest_staged);
+            for (p, _) in &staged {
+                let _ = fs::remove_file(p);
+            }
+            return Err(err);
+        }
+        #[cfg(unix)]
+        sync_dir(common_dir);
+        Some(manifest_live)
+    } else {
+        None
+    };
+
+    // Commit point reached: apply renames in order. If interrupted here, the durable
+    // commit manifest remains on disk so startup recovery rolls forward the rest.
+    for (staged_path, path) in &staged {
+        fs::rename(staged_path, path)?;
     }
     #[cfg(unix)]
     {
@@ -662,10 +804,15 @@ pub fn atomic_write_staged(entries: &[(&Path, &[u8])]) -> io::Result<()> {
             }
         }
     }
+    if let Some(manifest_live) = commit_manifest_path {
+        fs::remove_file(&manifest_live)?;
+        #[cfg(unix)]
+        sync_parent_dir(&manifest_live);
+    }
     Ok(())
 }
 
-/// Atomically write `bytes` to `path` via `<path>.tmp.<pid>` + `sync_all` + `rename`.
+/// Atomically write `bytes` to `path` via `<path>.d2sp-staged` + `sync_all` + `rename`.
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
     atomic_write_staged(&[(path, bytes)])
 }
@@ -1173,30 +1320,80 @@ mod tests {
         atomic_write_staged(&[(&char_path, b"char-v1"), (&stash_path, b"stash-v1")]).unwrap();
         assert_eq!(fs::read(&char_path).unwrap(), b"char-v1");
         assert_eq!(fs::read(&stash_path).unwrap(), b"stash-v1");
-        assert!(!temp_path_for(&char_path).unwrap().exists());
-        assert!(!temp_path_for(&stash_path).unwrap().exists());
+        assert!(!staged_path_for(&char_path).unwrap().exists());
+        assert!(!staged_path_for(&stash_path).unwrap().exists());
+        assert!(!dir.path().join(TXN_COMMIT_FILE).exists());
 
-        // Block staging of the second file by placing a directory at its temp path.
-        let blocked_stash_tmp = temp_path_for(&stash_path).unwrap();
-        fs::create_dir(&blocked_stash_tmp).unwrap();
+        // Block staging of the second file by placing a directory at its staged path.
+        let blocked_stash_staged = staged_path_for(&stash_path).unwrap();
+        fs::create_dir(&blocked_stash_staged).unwrap();
         let err = atomic_write_staged(&[(&char_path, b"char-v2"), (&stash_path, b"stash-v2")])
-            .expect_err("staging must fail when second temp path is a directory");
+            .expect_err("staging must fail when second staged path is a directory");
         assert_ne!(err.kind(), io::ErrorKind::NotFound);
         assert_eq!(fs::read(&char_path).unwrap(), b"char-v1");
         assert_eq!(fs::read(&stash_path).unwrap(), b"stash-v1");
-        assert!(!temp_path_for(&char_path).unwrap().exists());
-        fs::remove_dir(&blocked_stash_tmp).unwrap();
+        assert!(!staged_path_for(&char_path).unwrap().exists());
+        assert!(!dir.path().join(TXN_COMMIT_FILE).exists());
+        fs::remove_dir(&blocked_stash_staged).unwrap();
 
-        // Orphan temp cleanup removes *.tmp.* files without touching live saves or lockfile.
-        let orphan = dir.path().join("Hero.d2s.tmp.99999");
+        // Startup recovery cleans uncommitted `*.d2sp-staged` files only, never touching
+        // live saves, lockfile, or unrelated user files containing `.tmp.`.
+        let orphan = staged_path_for(&char_path).unwrap();
+        let user_tmp = dir.path().join("MyBackup.tmp.d2s");
         let lockfile = dir.path().join(SAVE_DIR_LOCK_FILE);
         fs::write(&orphan, b"partial").unwrap();
+        fs::write(&user_tmp, b"keep-me").unwrap();
         fs::write(&lockfile, b"").unwrap();
-        cleanup_orphaned_temps(dir.path());
+        recover_save_transactions(dir.path()).unwrap();
         assert!(!orphan.exists());
-        assert!(char_path.exists());
-        assert!(stash_path.exists());
+        assert_eq!(fs::read(&user_tmp).unwrap(), b"keep-me");
+        assert_eq!(fs::read(&char_path).unwrap(), b"char-v1");
+        assert_eq!(fs::read(&stash_path).unwrap(), b"stash-v1");
         assert!(lockfile.exists());
+    }
+
+    #[test]
+    fn recover_save_transactions_rolls_forward_interrupted_commit_between_renames() {
+        let dir = tempfile::tempdir().unwrap();
+        let char_path = dir.path().join("Hero.d2s");
+        let stash_path = dir.path().join("SharedStashSoftCoreV2.d2i");
+        let user_tmp = dir.path().join("notes.tmp.txt");
+
+        // Simulate a crash right after rename #1 (Hero.d2s updated to v2, staged gone)
+        // and before rename #2 (SharedStashSoftCoreV2.d2i still v1, staged has v2),
+        // with the durable `.d2sp-commit.json` manifest present.
+        fs::write(&char_path, b"char-v2").unwrap();
+        fs::write(&stash_path, b"stash-v1").unwrap();
+        fs::write(staged_path_for(&stash_path).unwrap(), b"stash-v2").unwrap();
+        fs::write(&user_tmp, b"user-file").unwrap();
+
+        let manifest = TxnManifest {
+            version: TXN_MANIFEST_VERSION,
+            entries: vec![
+                TxnEntry {
+                    staged: format!("Hero.d2s{TXN_STAGED_SUFFIX}"),
+                    target: "Hero.d2s".to_owned(),
+                },
+                TxnEntry {
+                    staged: format!("SharedStashSoftCoreV2.d2i{TXN_STAGED_SUFFIX}"),
+                    target: "SharedStashSoftCoreV2.d2i".to_owned(),
+                },
+            ],
+        };
+        fs::write(
+            dir.path().join(TXN_COMMIT_FILE),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+
+        recover_save_transactions(dir.path()).unwrap();
+
+        // Both files must now match generation v2, commit manifest removed, user file untouched.
+        assert_eq!(fs::read(&char_path).unwrap(), b"char-v2");
+        assert_eq!(fs::read(&stash_path).unwrap(), b"stash-v2");
+        assert!(!staged_path_for(&stash_path).unwrap().exists());
+        assert!(!dir.path().join(TXN_COMMIT_FILE).exists());
+        assert_eq!(fs::read(&user_tmp).unwrap(), b"user-file");
     }
 
     #[test]
