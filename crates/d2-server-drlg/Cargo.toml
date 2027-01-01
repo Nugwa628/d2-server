@@ -19,5 +19,6 @@ d2-gs = { workspace = true, features = ["client", "server"] }
 d2-save = { workspace = true }
 
 [features]
+casc = ["d2-server-data/casc"]
 # Fixtures and probes the game crate's tests share.
 test-support = ["dep:d2-save"]

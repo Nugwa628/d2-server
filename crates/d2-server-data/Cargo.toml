@@ -8,7 +8,7 @@ publish.workspace = true
 license.workspace = true
 
 [dependencies]
-casc-reader = { workspace = true }
+casc-reader = { workspace = true, optional = true }
 d2-compat = { workspace = true }
 d2-gs = { workspace = true }
 d2-mod = { workspace = true }
@@ -25,3 +25,7 @@ windows-sys = { workspace = true, features = ["Win32_System_Registry"] }
 [dev-dependencies]
 d2-gs = { workspace = true, features = ["client", "server"] }
 d2-mpq = { workspace = true }
+
+[features]
+default = ["casc"]
+casc = ["dep:casc-reader"]

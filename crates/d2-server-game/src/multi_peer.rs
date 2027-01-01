@@ -904,6 +904,97 @@ impl RealmLogon {
     }
 }
 
+/// Admit one local Classic single-player TCP connection: validate the 38-byte `D2SP` preface
+/// (`b"D2SP" + [1, 0] + [u8; 32]` with 1s timeout and constant-time token compare), negotiate
+/// `D2RX` + Classic-filtered `ModManifest`, send `0xAF`, and read `0x68` `JoinGame`.
+pub fn admit_classic_sp_tcp(
+    tcp: std::net::TcpStream,
+    expected_token: &[u8; 32],
+    profile: d2_gs::d2r::Profile,
+    compression: Compression,
+    stop: &StopHandle,
+) -> io::Result<Option<RealmLogon>> {
+    use std::io::Read as _;
+
+    tcp.set_nodelay(true)?;
+    tcp.set_nonblocking(true)?;
+    let mut socket = PeerStream::from(tcp);
+
+    let token_deadline = Instant::now() + Duration::from_secs(1);
+    let mut preface = [0u8; 38];
+    let mut read = 0;
+    while read < preface.len() {
+        if stop.is_requested() || Instant::now() >= token_deadline {
+            return Ok(None);
+        }
+        match socket.read(&mut preface[read..]) {
+            Ok(0) => return Ok(None),
+            Ok(n) => read += n,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                let remaining = token_deadline.saturating_duration_since(Instant::now());
+                thread::sleep(SOCKET_POLL.min(remaining));
+            }
+            Err(_) => return Ok(None),
+        }
+    }
+    let mut diff = 0u8;
+    for (&a, &b) in preface[6..38].iter().zip(expected_token.iter()) {
+        diff |= a ^ b;
+    }
+    if &preface[0..4] != b"D2SP" || preface[4..6] != [1, 0] || diff != 0 {
+        return Ok(None);
+    }
+
+    let deadline = Instant::now() + admission_timeout(false);
+    let offer = negotiation::classic_sp_manifest(profile);
+    let Ok(handshake) = negotiation::negotiate_with_manifest(&mut socket, profile, &offer, stop, deadline) else {
+        return Ok(None);
+    };
+    socket.set_nonblocking(false)?;
+    let Ok(mut connection) = greet_connection(socket, compression, Some(deadline)) else {
+        return Ok(None);
+    };
+    connection.shared_stash = profile.shared_stash();
+    connection.difficulty_scaling = profile.supports(d2_gs::d2r::CAP_DIFFICULTY_SCALING);
+    connection.mod_protocol = profile.supports(d2_gs::d2r::CAP_MOD_PROTOCOL);
+    connection.wide_states = handshake.accepts_wide_states();
+    connection.missile_outcomes = handshake.accepts_missile_outcomes();
+    connection.mod_channels = Some(offer.mods.iter().map(|entry| entry.channel_id).collect());
+    connection.stash_frames = profile.shared_stash();
+
+    while Instant::now() < deadline {
+        if stop.is_requested() {
+            return Ok(None);
+        }
+        match connection.poll_socket(Some(deadline), SOCKET_POLL) {
+            Ok(Receive::Message(ClientMessage::JoinGame(mut request))) => {
+                if connection.restore_session_timeouts(SOCKET_POLL).is_err() {
+                    return Ok(None);
+                }
+                // Local SP auth is already enforced by the 38-byte D2SP token preface.
+                request.token = 0;
+                return Ok(Some(RealmLogon {
+                    id: ConnectionId(1),
+                    deadline,
+                    request,
+                    connection,
+                }));
+            }
+            Ok(Receive::Pending) => {}
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock
+                        | io::ErrorKind::TimedOut
+                        | io::ErrorKind::Interrupted
+                ) => {}
+            Ok(_) | Err(_) => return Ok(None),
+        }
+    }
+    Ok(None)
+}
+
 /// Accept the connections of a listener shared by several realm games, admit each one up to its
 /// logon (answering game-list queries from `catalogue` on the way), and hand every logon to
 /// `route`, which returns it when no game takes it; that connection is closed. At most

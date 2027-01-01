@@ -34,6 +34,52 @@ struct CacheKey {
     name: Box<[u8]>,
 }
 
+fn scan_and_open(
+    dir: &Path,
+    specs: &[(&str, bool)],
+    archives: &mut Vec<OpenedArchive>,
+) -> Result<(), ArchiveError> {
+    let mut paths: Vec<Option<(String, PathBuf)>> = vec![None; specs.len()];
+    let scan_error = |source| ArchiveError::Directory {
+        path: dir.to_path_buf(),
+        source,
+    };
+    for entry in fs::read_dir(dir).map_err(scan_error)? {
+        let entry = entry.map_err(scan_error)?;
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        let Some(index) = specs
+            .iter()
+            .position(|(expected, _)| name.eq_ignore_ascii_case(expected))
+        else {
+            continue;
+        };
+        let path = entry.path();
+        if let Some((_, first)) = &paths[index] {
+            return Err(ArchiveError::Ambiguous {
+                first: first.clone(),
+                second: path,
+            });
+        }
+        paths[index] = Some((name, path));
+    }
+    for (&(expected, required), entry) in specs.iter().zip(paths) {
+        let Some((name, path)) = entry else {
+            if required {
+                return Err(ArchiveError::Missing {
+                    path: dir.join(expected),
+                });
+            }
+            continue;
+        };
+        let archive =
+            open_archive(&path).map_err(|source| ArchiveError::Open { path, source })?;
+        archives.push(OpenedArchive { name, archive });
+    }
+    Ok(())
+}
+
 fn hashed_name(member: &str) -> Box<[u8]> {
     member
         .bytes()
@@ -89,12 +135,14 @@ pub enum ArchiveError {
         reason: &'static str,
     },
     /// An installed storage that could not be opened.
+    #[cfg(feature = "casc")]
     StorageOpen {
         path: PathBuf,
         source: casc_reader::Error,
     },
     /// A member of an installed storage that could not be read: its data is missing, damaged,
     /// larger than the read limit, or the installation changed since it was opened.
+    #[cfg(feature = "casc")]
     StorageRead {
         path: PathBuf,
         member: String,
@@ -182,9 +230,11 @@ impl fmt::Display for ArchiveError {
             Self::Unsupported { member, reason } => {
                 write!(f, "cannot supply {member:?}: {reason}")
             }
+            #[cfg(feature = "casc")]
             Self::StorageOpen { path, source } => {
                 write!(f, "could not open the installed storage at {}: {source}", path.display())
             }
+            #[cfg(feature = "casc")]
             Self::StorageRead { path, member, source } => {
                 write!(f, "could not read {member:?} from the installed storage at {}: {source}", path.display())
             }
@@ -239,6 +289,7 @@ impl Error for ArchiveError {
         match self {
             Self::Directory { source, .. } | Self::LooseRead { source, .. } => Some(source),
             Self::Open { source, .. } | Self::Read { source, .. } => Some(source),
+            #[cfg(feature = "casc")]
             Self::StorageOpen { source, .. } | Self::StorageRead { source, .. } => Some(source),
             Self::Missing { .. }
             | Self::Ambiguous { .. }
@@ -257,51 +308,38 @@ impl Error for ArchiveError {
 
 impl LegacyArchives {
     pub fn open(root: &Path, expansion: bool) -> Result<Self, ArchiveError> {
-        let specs = [
-            ("Patch_D2.mpq", false),
-            ("d2exp.mpq", expansion),
-            ("d2data.mpq", true),
-        ];
-        let mut paths: [Option<(String, PathBuf)>; 3] = [None, None, None];
-        let scan_error = |source| ArchiveError::Directory {
-            path: root.to_path_buf(),
-            source,
-        };
-        for entry in fs::read_dir(root).map_err(scan_error)? {
-            let entry = entry.map_err(scan_error)?;
-            let Ok(name) = entry.file_name().into_string() else {
-                continue;
-            };
-            let Some(index) = specs
-                .iter()
-                .position(|(expected, _)| name.eq_ignore_ascii_case(expected))
-            else {
-                continue;
-            };
-            let path = entry.path();
-            if let Some((_, first)) = &paths[index] {
-                return Err(ArchiveError::Ambiguous {
-                    first: first.clone(),
-                    second: path,
-                });
-            }
-            paths[index] = Some((name, path));
-        }
+        Self::open_with_mod_dir(root, None, expansion)
+    }
 
-        let mut archives = Vec::with_capacity(specs.len());
-        for ((expected, required), entry) in specs.into_iter().zip(paths) {
-            let Some((name, path)) = entry else {
-                if required {
-                    return Err(ArchiveError::Missing {
-                        path: root.join(expected),
-                    });
-                }
-                continue;
-            };
-            let archive =
-                open_archive(&path).map_err(|source| ArchiveError::Open { path, source })?;
-            archives.push(OpenedArchive { name, archive });
+    /// Open classic MPQ archives in priority order: optional `mod_mpq_dir` (`warlock_overlay.mpq`,
+    /// `Patch_D2.mpq`) ahead of `root` (`warlock_overlay.mpq`, `Patch_D2.mpq`, `d2exp.mpq`, `d2data.mpq`).
+    pub fn open_with_mod_dir(
+        root: &Path,
+        mod_mpq_dir: Option<&Path>,
+        expansion: bool,
+    ) -> Result<Self, ArchiveError> {
+        let mut archives = Vec::with_capacity(6);
+        let skip_mod_dir = mod_mpq_dir.is_some_and(|dir| {
+            match (fs::canonicalize(dir), fs::canonicalize(root)) {
+                (Ok(a), Ok(b)) => a == b,
+                _ => dir == root,
+            }
+        });
+        if let Some(mod_dir) = mod_mpq_dir
+            && !skip_mod_dir
+        {
+            scan_and_open(mod_dir, &[("warlock_overlay.mpq", false), ("Patch_D2.mpq", false)], &mut archives)?;
         }
+        scan_and_open(
+            root,
+            &[
+                ("warlock_overlay.mpq", false),
+                ("Patch_D2.mpq", false),
+                ("d2exp.mpq", expansion),
+                ("d2data.mpq", true),
+            ],
+            &mut archives,
+        )?;
         Ok(Self {
             archives,
             cache: HashMap::new(),

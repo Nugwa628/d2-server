@@ -1,5 +1,7 @@
 //! Integration tests for the TLS 1.3 + `bnet-crypt-vm` v2 realm login proof gate.
 
+#![cfg(feature = "realm-proof")]
+
 use std::{
     io::{self, Read, Write},
     net::{Ipv4Addr, TcpListener, TcpStream},

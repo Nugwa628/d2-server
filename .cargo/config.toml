@@ -26,7 +26,3 @@ d2-save = { path = "../d2-proto/crates/d2-save" }
 d2-tables = { path = "../d2-proto/crates/d2-tables" }
 d2-tickets = { path = "../d2-proto/crates/d2-tickets" }
 d2-transport = { path = "../d2-proto/crates/d2-transport" }
-
-# d2/ layout: the sibling casc-reader-rs checkout instead of the pinned git revision (Cargo.toml).
-[patch."https://github.com/5andr0/casc-reader-rs"]
-casc-reader = { path = "../casc-reader-rs" }

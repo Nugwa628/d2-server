@@ -32,7 +32,9 @@ use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+#[cfg(feature = "casc")]
+use std::sync::Weak;
 
 use d2_compat::{Converter, Profile, Refusal, Rules, StringTables};
 
@@ -116,6 +118,10 @@ pub struct DataRoot {
     pub dir: PathBuf,
     /// The table override directory, in the loose layout.
     pub mod_dir: Option<PathBuf>,
+    /// Optional directory holding mod MPQ overlays (`warlock_overlay.mpq`, `Patch_D2.mpq`).
+    pub mod_mpq_dir: Option<PathBuf>,
+    /// Back native D2R mode with Classic MPQs instead of D2R CASC/loose files.
+    pub classic_mpq: bool,
     /// In the `d2r` layout, convert data of a build the compatibility rules were not checked
     /// against, with a warning in the report. The legacy layout does not use it.
     pub unverified_build: bool,
@@ -136,6 +142,8 @@ impl DataRoot {
             data_profile,
             dir: dir.into(),
             mod_dir: None,
+            mod_mpq_dir: None,
+            classic_mpq: false,
             unverified_build: false,
             native_base: false,
         }
@@ -151,6 +159,13 @@ impl DataRoot {
 
     pub fn native_d2r_base(dir: impl Into<PathBuf>) -> Self {
         Self::native_d2r(dir).with_native_base(true)
+    }
+
+    pub fn classic_mpq_native(dir: impl Into<PathBuf>, mod_mpq_dir: Option<PathBuf>) -> Self {
+        let mut root = Self::native_d2r(dir);
+        root.mod_mpq_dir = mod_mpq_dir;
+        root.classic_mpq = true;
+        root
     }
 
     pub const fn data_profile(&self) -> DataProfile {
@@ -217,11 +232,19 @@ impl DataRoot {
         let mut source = match pooled {
             Some(store) => DataSource::from_store(self.kind, store),
             None => match self.kind {
-                DataKind::Legacy => DataSource::open_legacy(&self.dir, expansion)?,
+                DataKind::Legacy => DataSource::from_store(
+                    DataKind::Legacy,
+                    Box::new(LegacyArchives::open_with_mod_dir(&self.dir, self.mod_mpq_dir.as_deref(), expansion)?),
+                ),
+                DataKind::D2rNative if self.classic_mpq => DataSource::from_store(
+                    DataKind::D2rNative,
+                    Box::new(LegacyArchives::open_with_mod_dir(&self.dir, self.mod_mpq_dir.as_deref(), true)?),
+                ),
                 DataKind::D2r | DataKind::D2rNative => DataSource::from_store(self.kind, open_d2r_store(&self.dir)?),
             },
         }
         .with_unverified_build(self.unverified_build);
+        source.classic_mpq = self.classic_mpq;
         if let Some(mod_dir) = &self.mod_dir {
             source = source.with_mod_dir(mod_dir)?;
         }
@@ -408,6 +431,8 @@ pub struct DataSource {
     unverified_build: bool,
     /// In native D2R mode, read Excel tables from `data/global/excel/base/`.
     native_base: bool,
+    /// Native D2R mode backed by Classic MPQ archives.
+    classic_mpq: bool,
     later: LaterFiles,
     /// The compiled tables, once built.
     compiled: Option<Arc<CompiledTables>>,
@@ -622,6 +647,7 @@ impl DataSource {
             rules: &d2_compat::LATER_BUILD,
             unverified_build: false,
             native_base: false,
+            classic_mpq: false,
             later: LaterFiles::default(),
             compiled: None,
             shared: None,
@@ -692,7 +718,11 @@ impl DataSource {
                 if self.later.build.is_some() {
                     return Ok(self.later.build);
                 }
-                let build = self.read_build()?;
+                let build = match self.read_build() {
+                    Ok(build) => build,
+                    Err(ArchiveError::MissingKeys { .. }) if self.classic_mpq => 95032,
+                    Err(error) => return Err(error),
+                };
                 if !matches!(build, 95032 | 93847) {
                     return Err(ArchiveError::Unsupported {
                         member: format!("{BUILD} (build {build})"),
@@ -832,12 +862,27 @@ impl DataSource {
             } else if let Some(found) = mods.read_bounded(member, max_decoded_bytes)? {
                 Some(found)
             } else {
-                self.store.read_bounded(store_member, max_decoded_bytes)?
+                self.read_store_with_classic_fallback(store_member, member, max_decoded_bytes)?
             }
         } else {
-            self.store.read_bounded(store_member, max_decoded_bytes)?
+            self.read_store_with_classic_fallback(store_member, member, max_decoded_bytes)?
         };
         found.map(|found| hooked(member, found, max_decoded_bytes)).transpose()
+    }
+
+    fn read_store_with_classic_fallback(
+        &mut self,
+        store_member: &str,
+        member: &str,
+        max_decoded_bytes: u32,
+    ) -> Result<Option<ArchiveMember>, ArchiveError> {
+        if let Some(found) = self.store.read_bounded(store_member, max_decoded_bytes)? {
+            return Ok(Some(found));
+        }
+        if self.classic_mpq && store_member != member {
+            return self.store.read_bounded(member, max_decoded_bytes);
+        }
+        Ok(None)
     }
 
     /// Build identity always comes from the store, never from an override.
@@ -968,7 +1013,11 @@ impl DataSource {
     pub fn load_strings(&mut self) -> Result<strings::StringIds, ArchiveError> {
         if self.is_native_d2r() {
             self.data_build()?;
-            return strings::StringIds::native(|member| strings::read_member(self, member))?.layer_namespaced(self);
+            let native = strings::StringIds::native(|member| strings::read_member(self, member))?.layer_namespaced(self)?;
+            if self.classic_mpq {
+                return native.with_classic_fallback(self);
+            }
+            return Ok(native);
         }
         strings::StringIds::classic(|member| Ok(self.read(member)?.map(|found| found.bytes)))
     }
@@ -1239,6 +1288,7 @@ fn open_d2r_store(root: &Path) -> Result<Box<dyn MemberStore>, ArchiveError> {
 /// loaded, so every file body is checked against its keys. The sources of one installation
 /// share its opened storage while any of them holds it: its reads take `&self`, and opening
 /// it reads every index of the installation.
+#[cfg(feature = "casc")]
 fn open_storage(root: &Path) -> Result<Box<dyn MemberStore>, ArchiveError> {
     static OPENED: Mutex<Vec<(PathBuf, Weak<casc_reader::Storage>)>> = Mutex::new(Vec::new());
     let mut opened = lock(&OPENED);
@@ -1271,13 +1321,23 @@ fn open_storage(root: &Path) -> Result<Box<dyn MemberStore>, ArchiveError> {
     }))
 }
 
+#[cfg(not(feature = "casc"))]
+fn open_storage(root: &Path) -> Result<Box<dyn MemberStore>, ArchiveError> {
+    Err(ArchiveError::Unsupported {
+        member: root.display().to_string(),
+        reason: "installed CASC storage requires the `casc` feature",
+    })
+}
+
 /// The installed storage of a later build: its files by their path in the storage, matched
 /// regardless of case and separator. Only native D2R uses its compiled tables.
+#[cfg(feature = "casc")]
 pub struct InstalledStorage {
     root: PathBuf,
     storage: Arc<casc_reader::Storage>,
 }
 
+#[cfg(feature = "casc")]
 impl fmt::Debug for InstalledStorage {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("InstalledStorage")
@@ -1287,6 +1347,7 @@ impl fmt::Debug for InstalledStorage {
     }
 }
 
+#[cfg(feature = "casc")]
 impl MemberStore for InstalledStorage {
     fn list(&mut self, folder: &str) -> Result<Vec<String>, ArchiveError> {
         if !folder.is_ascii() {

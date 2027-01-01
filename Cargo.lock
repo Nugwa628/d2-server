@@ -237,6 +237,7 @@ dependencies = [
 [[package]]
 name = "casc-reader"
 version = "0.1.0"
+source = "git+https://github.com/5andr0/casc-reader-rs?rev=a8a694f8b15a308418768e1fab620c038dc3fa04#a8a694f8b15a308418768e1fab620c038dc3fa04"
 dependencies = [
  "flate2",
  "md-5",
@@ -601,7 +602,6 @@ name = "d2-server"
 version = "0.1.0"
 dependencies = [
  "bnet-crypt-vm",
- "casc-reader",
  "ctrlc",
  "d2-bits",
  "d2-bnet",

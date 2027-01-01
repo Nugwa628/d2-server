@@ -23,6 +23,10 @@ enum Ids {
     Classic([Option<Vec<u8>>; 3]),
     Native(native::Keys),
     Layered(Layered),
+    NativeWithClassicFallback {
+        native: Box<Ids>,
+        classic: [Option<Vec<u8>>; 3],
+    },
 }
 
 /// Native keys with the entries of the namespaced string files laid over them.
@@ -80,6 +84,18 @@ impl StringIds {
             }
             Ids::Native(keys) => keys.resolve(key),
             Ids::Layered(layered) => layered.resolve(key),
+            Ids::NativeWithClassicFallback { native, classic } => {
+                let id = match native.as_ref() {
+                    Ids::Native(keys) => keys.resolve(key)?,
+                    Ids::Layered(layered) => layered.resolve(key)?,
+                    _ => 0,
+                };
+                if id != 0 {
+                    return Ok(id);
+                }
+                let tables = classic.each_ref().map(|file| file.as_deref().and_then(StringTable::new));
+                Ok(lookup_string(&tables, key))
+            }
         }
     }
 
@@ -107,6 +123,19 @@ impl StringIds {
             return Ok(Self(Ids::Native(base)));
         }
         Ok(Self(Ids::Layered(Layered { base, extra })))
+    }
+
+    pub(super) fn with_classic_fallback(self, source: &mut DataSource) -> Result<Self, ArchiveError> {
+        let [base, expansion, patch] = STRING_MEMBERS;
+        let classic = [
+            source.read(base)?.map(|found| found.bytes),
+            source.read(expansion)?.map(|found| found.bytes),
+            source.read(patch)?.map(|found| found.bytes),
+        ];
+        Ok(Self(Ids::NativeWithClassicFallback {
+            native: Box::new(self.0),
+            classic,
+        }))
     }
 
     /// The compiler accepts an infallible callback. Discard its output if any referenced ID

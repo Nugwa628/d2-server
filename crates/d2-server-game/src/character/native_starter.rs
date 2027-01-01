@@ -30,7 +30,7 @@ use crate::{
     world::object_ops::new_waypoints,
 };
 
-pub(super) fn valid_name(name: &str) -> bool {
+pub fn valid_name(name: &str) -> bool {
     let bytes = name.as_bytes();
     (2..=15).contains(&bytes.len())
         && bytes[0].is_ascii_alphabetic()
