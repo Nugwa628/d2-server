@@ -475,10 +475,10 @@ pub fn recover_save_transactions(save_dir: &Path) -> io::Result<()> {
                 }
             }
             #[cfg(unix)]
-            sync_dir(save_dir);
+            sync_dir(save_dir)?;
             fs::remove_file(&commit_path)?;
             #[cfg(unix)]
-            sync_dir(save_dir);
+            sync_dir(save_dir)?;
         }
         Err(err) if err.kind() == io::ErrorKind::NotFound => {}
         Err(err) => return Err(err),
@@ -684,17 +684,16 @@ fn staged_path_for(path: &Path) -> io::Result<PathBuf> {
 }
 
 #[cfg(unix)]
-fn sync_dir(dir_path: &Path) {
-    if let Ok(dir) = fs::File::open(dir_path) {
-        let _ = dir.sync_all();
-    }
+fn sync_dir(dir_path: &Path) -> io::Result<()> {
+    fs::File::open(dir_path)?.sync_all()
 }
 
 #[cfg(unix)]
-fn sync_parent_dir(path: &Path) {
+fn sync_parent_dir(path: &Path) -> io::Result<()> {
     if let Some(parent) = path.parent() {
-        sync_dir(parent);
+        sync_dir(parent)?;
     }
+    Ok(())
 }
 
 fn write_and_sync_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
@@ -781,7 +780,7 @@ pub fn atomic_write_staged(entries: &[(&Path, &[u8])]) -> io::Result<()> {
             return Err(err);
         }
         #[cfg(unix)]
-        sync_dir(common_dir);
+        sync_dir(common_dir)?;
         Some(manifest_live)
     } else {
         None
@@ -799,7 +798,7 @@ pub fn atomic_write_staged(entries: &[(&Path, &[u8])]) -> io::Result<()> {
             if let Some(parent) = path.parent()
                 && !synced_dirs.contains(&parent)
             {
-                sync_parent_dir(path);
+                sync_parent_dir(path)?;
                 synced_dirs.push(parent);
             }
         }
@@ -807,7 +806,7 @@ pub fn atomic_write_staged(entries: &[(&Path, &[u8])]) -> io::Result<()> {
     if let Some(manifest_live) = commit_manifest_path {
         fs::remove_file(&manifest_live)?;
         #[cfg(unix)]
-        sync_parent_dir(&manifest_live);
+        sync_parent_dir(&manifest_live)?;
     }
     Ok(())
 }
