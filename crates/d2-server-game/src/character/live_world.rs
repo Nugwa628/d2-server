@@ -3259,7 +3259,9 @@ impl LiveWorld {
                 }
             }
         }
-        if let Some(saved_demon) = player.native_items.as_ref().and_then(|native| native.demon.as_ref())
+        if self.area.st.rules.runs_d2r_added_content()
+            && self.game.clients[index].class == 7
+            && let Some(saved_demon) = player.native_items.as_ref().and_then(|native| native.demon.as_ref())
             && self.area.can_respawn_bound_demon(saved_demon).is_some()
         {
             let (demon_guid, seed) = self.create_monster_unit();

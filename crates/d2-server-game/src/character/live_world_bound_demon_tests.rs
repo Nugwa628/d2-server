@@ -349,11 +349,15 @@ fn bound_demon_persists_across_rejoin_for_d2r_and_classic_and_clears_on_death_or
         assert!(su_unique.superunique);
         assert_eq!(su_unique.superunique_id, Some(SuperUniqueId(RAKANISHU_BOSS_NO)));
 
-        // Invalid/unknown monster_id in DemonSection: login succeeds cleanly without panic or invalid spawn.
+        // Invalid, unknown, or non-allowlisted monster_id (boss/NPC/undead) in DemonSection: login succeeds without spawn.
         for bad_demon in [
             BoundDemonSave { demon_type: DEMON_TYPE_STANDARD, class_id: 50_000, ..Default::default() },
             BoundDemonSave { demon_type: DEMON_TYPE_SUPER_UNIQUE, class_id: 999, ..Default::default() },
             BoundDemonSave { demon_type: 99, class_id: 1, ..Default::default() },
+            BoundDemonSave { demon_type: DEMON_TYPE_STANDARD, class_id: 243, ..Default::default() },
+            BoundDemonSave { demon_type: DEMON_TYPE_STANDARD, class_id: 156, ..Default::default() },
+            BoundDemonSave { demon_type: DEMON_TYPE_STANDARD, class_id: 148, ..Default::default() },
+            BoundDemonSave { demon_type: DEMON_TYPE_STANDARD, class_id: 0, ..Default::default() },
         ] {
             let mut bad_save = D2rSave::parse_native(&warlock_bytes, tables).unwrap();
             bad_save.items.tail.as_mut().unwrap().demon = Some(DemonSection {
@@ -369,13 +373,63 @@ fn bound_demon_persists_across_rejoin_for_d2r_and_classic_and_clears_on_death_or
             assert!(bad_world.area.bound_demon_save_data(0).is_none());
         }
 
-        // Non-Warlock Edition-3 and Edition-2 saves round-trip completely unchanged.
+        // Temporary max-life buffs (e.g. Battle Orders) do not leak into base HP across consecutive rejoins.
+        let mut bo_world = h.world_for(&saved_with_demon, "Warlock", 3);
+        let (adm_bo, orig_bo) = h.admit_into(&mut bo_world, WARLOCK_PEER, 1, &saved_with_demon, "Warlock", 3, false);
+        step_until_in_game(&mut bo_world, 0);
+        let bo_owner = bo_world.area.st.units.iter().find(|u| u.kind == UNIT_PLAYER && u.client == Some(0)).unwrap().id;
+        let bo_guid = bo_world.area.st.combat.summon.pets[&bo_owner][usize::from(bind_pet_type)].pets[0];
+        let (base_before_bo, eff_before_bo, hp_before_bo) = bo_world.area.with_ctx(|ctx| {
+            let id = ctx.st.units.iter().find(|u| u.kind == UNIT_MONSTER && u.guid == bo_guid).unwrap().id;
+            let base = ctx.u(id).base_stats().get(&stat::MAXHP).copied().unwrap();
+            let eff = ctx.u(id).stat(stat::MAXHP);
+            let hp = ctx.u(id).stat(stat::HITPOINTS);
+            let mut bo = crate::monster::states::StatList::new(0, 0, UNIT_MONSTER, bo_guid);
+            bo.state = 32;
+            bo.set_stat(stat::ITEM_MAXHP_PERCENT, 50, 0);
+            ctx.um(id).states.attach(bo);
+            ctx.um(id).rescale_resource(stat::HITPOINTS, stat::MAXHP, eff);
+            assert!(ctx.u(id).stat(stat::MAXHP) > eff);
+            (base, eff, hp)
+        });
+        bo_world.depart(WARLOCK_PEER, LiveDeparture::Left);
+        let mut cycle_bytes = write_native(adm_bo.save(), &orig_bo, &bo_world.save_state(WARLOCK_PEER), 0, tables).unwrap();
+        for cycle in 0..2 {
+            let mut next_world = h.world_for(&cycle_bytes, "Warlock", 3);
+            let (adm_n, orig_n) = h.admit_into(&mut next_world, WARLOCK_PEER, 1, &cycle_bytes, "Warlock", 3, false);
+            step_until_in_game(&mut next_world, 0);
+            let o = next_world.area.st.units.iter().find(|u| u.kind == UNIT_PLAYER && u.client == Some(0)).unwrap().id;
+            let g = next_world.area.st.combat.summon.pets[&o][usize::from(bind_pet_type)].pets[0];
+            let d = next_world.area.st.units.iter().find(|u| u.kind == UNIT_MONSTER && u.guid == g).unwrap();
+            assert_eq!(d.base_stats().get(&stat::MAXHP).copied(), Some(base_before_bo), "cycle {cycle}");
+            assert_eq!(d.stat(stat::MAXHP), eff_before_bo, "cycle {cycle}");
+            assert_eq!(d.stat(stat::HITPOINTS), hp_before_bo, "cycle {cycle}");
+            next_world.depart(WARLOCK_PEER, LiveDeparture::Left);
+            cycle_bytes = write_native(adm_n.save(), &orig_n, &next_world.save_state(WARLOCK_PEER), 0, tables).unwrap();
+        }
+
+        // Edition-3 non-Warlock carrying a populated DemonSection does not respawn a demon and preserves its section.
         let ed3_sorc = h.starter("Sorceress", 1, 3);
         let mut world_s3 = h.world_for(&ed3_sorc, "Sorceress", 3);
-        let (adm_s3, orig_s3) = h.admit_into(&mut world_s3, WARLOCK_PEER, 1, &ed3_sorc, "Sorceress", 3, false);
+        let spec_s3 = UploadGameSpec { char_name: "Sorceress", expansion: true, hardcore: false, difficulty: 0, ladder: false, is_bnet: false };
+        let mut adm_s3 = NativeAdmission::from_network_save(&ed3_sorc, &spec_s3, 3, &h.tables).unwrap().unwrap();
+        let uid_s3 = NonZeroU32::new(1).unwrap();
+        let ApplicationLoad::ReadyGrouped(load_s3) = adm_s3.load_for_peer(uid_s3).unwrap() else { panic!("native load") };
+        let mut player_s3 = adm_s3.live_player(uid_s3).unwrap();
+        player_s3.native_items.as_mut().unwrap().demon = Some(seed_demon.clone());
+        let client_s3 = player_s3.client.clone();
+        world_s3.admit(WARLOCK_PEER, client_s3, &player_s3, &load_s3, adm_s3.load_priming_at(), &queue_load_into).unwrap();
+        let orig_s3 = world_s3.save_state(WARLOCK_PEER);
         step_until_in_game(&mut world_s3, 0);
+        assert!(world_s3.area.bound_demon_save_data(0).is_none());
+        assert!(!queued_peer_frames(&world_s3, WARLOCK_PEER).0.iter().any(|m| matches!(
+            m,
+            ServerMessage::PetUpdate(p) if p.add == 1 && p.pet_type == bind_pet_type
+        )));
         world_s3.depart(WARLOCK_PEER, LiveDeparture::Left);
-        let out_s3 = write_native(adm_s3.save(), &orig_s3, &world_s3.save_state(WARLOCK_PEER), 0, tables).unwrap();
+        let live_s3 = world_s3.save_state(WARLOCK_PEER);
+        assert_eq!(live_s3.bound_demon, None);
+        let out_s3 = write_native(adm_s3.save(), &orig_s3, &live_s3, 0, tables).unwrap();
         let parsed_s3 = D2rSave::parse_native(&out_s3, tables).unwrap();
         assert_eq!(parsed_s3.items.tail.as_ref().unwrap().demon, adm_s3.save().items.tail.as_ref().unwrap().demon);
 
