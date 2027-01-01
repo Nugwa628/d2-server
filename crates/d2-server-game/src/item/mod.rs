@@ -41,6 +41,8 @@ pub(crate) mod ground;
 mod native_drop;
 #[cfg(test)]
 mod ground_unique_tests;
+#[cfg(test)]
+mod grimoire_tests;
 pub(crate) mod hireling;
 pub(crate) mod native;
 pub(crate) mod pickable;

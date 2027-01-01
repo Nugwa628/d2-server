@@ -270,6 +270,9 @@ fn type_flags(tables: &ItemTables, item: &Item, wearer: &Wearer) -> [bool; 10] {
 
 /// Return true for a compatible item pair.
 fn items_compatible(tables: &ItemTables, new: &Item, existing: &Item, wearer: &Wearer) -> bool {
+    if tables.allows_two_handed_offhand(wearer.class_id, new, existing) {
+        return true;
+    }
     let n = type_flags(tables, new, wearer);
     let e = type_flags(tables, existing, wearer);
     (n[0] && e[2])
@@ -327,6 +330,9 @@ pub(crate) fn find_best_body_loc(tables: &ItemTables, item: &Item, items: &[Item
 /// Check whether the player may wield this pair.
 fn can_dual_wield(tables: &ItemTables, paired: Option<&Item>, new: &Item, wearer: &Wearer) -> bool {
     let Some(paired) = paired else { return true };
+    if tables.allows_two_handed_offhand(wearer.class_id, paired, new) {
+        return true;
+    }
     let shoots = |a: &Item, b: &Item| {
         let s = tables.item_type_row(a.item_type).map_or(0, |t| t.shoots());
         s > 0 && tables.is_a(b.class_id, i32::from(s))

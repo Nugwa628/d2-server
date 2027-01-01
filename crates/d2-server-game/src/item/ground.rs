@@ -161,6 +161,9 @@ impl LootData {
         data.cube_recipes = super::cube::parse_cubemain(&read(super::cube::CUBEMAIN_MEMBER)?)?;
         let charstats = read(tbl::CHARSTATS_MEMBER)?;
         data.charstats = crate::preset_resources::table_records(&charstats, "charstats.bin", 0xC4)?.1.to_vec();
+        if native {
+            data.tables.load_two_handed_offhand_restrict(&data.charstats);
+        }
         data.field = match archives.read(EXPFIELD_MEMBER).map_err(std::io::Error::other)? {
             Some(member) => Some(ExpField::parse(&member.bytes)?),
             None => None,

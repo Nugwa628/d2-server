@@ -328,6 +328,13 @@ pub fn class_rewards(table: usize, class: u8) -> Row {
     [NORMAL, NIGHTMARE, HELL][table].get(usize::from(class)).copied().unwrap_or_default()
 }
 
+/// Tiered grimoires per difficulty when retail `wa1..waf` are absent.
+pub(crate) const TIERED_CLASS7_REWARDS: [Row; 3] = [
+    &[b"v11 ", b"v12 ", b"v13 ", b"v14 ", b"v15 "],
+    &[b"v31 ", b"v32 ", b"v33 ", b"v34 ", b"v35 "],
+    &[b"v51 ", b"v52 ", b"v53 ", b"v54 ", b"v55 "],
+];
+
 /// Class-neutral staves and daggers per difficulty, for item tables without the class 7 items.
 pub(crate) const FALLBACK_CLASS7_REWARDS: [Row; 3] = [
     &[b"287 ", b"288 ", b"289 ", b"278 ", b"290 "],
@@ -341,6 +348,10 @@ fn class7_rewards(data: &mut Data, table: usize, seeds: &dyn Seeds) -> Option<Ro
     let native = class_rewards(table, 7);
     if complete(native) {
         return Some(native);
+    }
+    let tiered = TIERED_CLASS7_REWARDS[table];
+    if complete(tiered) {
+        return Some(tiered);
     }
     let fallback = FALLBACK_CLASS7_REWARDS[table];
     if !complete(fallback) {

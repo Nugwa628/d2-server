@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-use super::a5q3::{FALLBACK_CLASS7_REWARDS, class_rewards};
+use super::a5q3::{FALLBACK_CLASS7_REWARDS, TIERED_CLASS7_REWARDS, class_rewards};
 use super::{Quests, Seeds, Target, code, qs, real, unit};
 use crate::seed::Seed;
 
@@ -151,6 +151,40 @@ fn one_missing_code_rejects_the_whole_row() {
             ask(&mut q, &mut items);
             assert!(items.grants.is_empty());
             assert_eq!(q.players[0].record, before);
+        }
+    }
+}
+
+#[test]
+fn tiered_grimoires_preferred_over_caster_fallback_and_below_retail() {
+    for (table, (difficulty, level)) in TIERS.into_iter().enumerate() {
+        let native = class_rewards(table, 7);
+        let tiered = TIERED_CLASS7_REWARDS[table];
+        let fallback = FALLBACK_CLASS7_REWARDS[table];
+
+        // Tiered grimoires win when retail wa1..waf are absent.
+        let mut q = awaiting(7, difficulty, level);
+        let mut items = Items::with(&[tiered, fallback]);
+        ask(&mut q, &mut items);
+        assert_eq!(items.grants, [drawn(tiered)]);
+        assert_rewarded(&q);
+        assert!(!q.list.iter().any(|quest| quest.sp.a5q3.fallback_reward_logged));
+
+        // Retail wa1..waf still win when both retail and tiered grimoires exist.
+        let mut q = awaiting(7, difficulty, level);
+        let mut items = Items::with(&[native, tiered, fallback]);
+        ask(&mut q, &mut items);
+        assert_eq!(items.grants, [drawn(native)]);
+        assert_rewarded(&q);
+
+        // Missing any one tiered code falls back cleanly to caster weapons.
+        for slot in 0..5 {
+            let mut q = awaiting(7, difficulty, level);
+            let mut items = Items::with(&[tiered, fallback]);
+            items.known.retain(|&item| item != code(tiered[slot]));
+            ask(&mut q, &mut items);
+            assert_eq!(items.grants, [drawn(fallback)]);
+            assert_rewarded(&q);
         }
     }
 }

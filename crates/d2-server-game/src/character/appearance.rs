@@ -1111,3 +1111,109 @@ pub(super) fn appearance(
     }
     arrays
 }
+
+#[cfg(test)]
+mod grimoire_appearance_tests {
+    use super::*;
+
+    fn synthetic_table() -> AppearanceTable {
+        let mut table = AppearanceTable {
+            items: HashMap::new(),
+            slots: Vec::new(),
+            arm_types: Vec::new(),
+            class_base_wclass: vec![WCLASS_HTH; 8],
+            magic_affix_colors: Vec::new(),
+            prefix_start: 0,
+            automagic_start: 0,
+            unique_colors: Vec::new(),
+            set_colors: Vec::new(),
+            gem_transforms: HashMap::new(),
+        };
+        table.items.insert(
+            *b"2hs ",
+            AppearanceItem {
+                class_id: 0,
+                component: 5,
+                gfx_index: 17,
+                weapon_class: WCLASS_1HS,
+                two_handed_weapon_class: *b"2hs ",
+                two_handed: true,
+                one_or_two_handed: true,
+                is_weapon: true,
+                circlet: false,
+                is_gem: false,
+                body_components: [0; 6],
+                transform: 0,
+                color_states: StateMask::default(),
+                has_inv: false,
+                gem_sockets: 0,
+                max_sock: [0; 3],
+            },
+        );
+        table.items.insert(
+            *b"v11 ",
+            AppearanceItem {
+                class_id: 1,
+                component: 10,
+                gfx_index: 42,
+                weapon_class: [0; 4],
+                two_handed_weapon_class: [0; 4],
+                two_handed: false,
+                one_or_two_handed: false,
+                is_weapon: false,
+                circlet: false,
+                is_gem: false,
+                body_components: [0; 6],
+                transform: 0,
+                color_states: StateMask::default(),
+                has_inv: true,
+                gem_sockets: 2,
+                max_sock: [2, 2, 2],
+            },
+        );
+        table
+    }
+
+    fn item_image(code: [u8; 4], body_loc: u32, primary_candidate: bool) -> ItemImage {
+        ItemImage {
+            bytes: Vec::new(),
+            records: Vec::new(),
+            mode: MODE_EQUIP,
+            body_loc,
+            primary_candidate,
+            shapes_appearance: true,
+            code,
+            appearance_data: ItemAppearanceData::default(),
+            max_stamina: 0,
+        }
+    }
+
+    #[test]
+    fn warlock_2h_melee_and_grimoire_keeps_2h_wclass_and_s3_component() {
+        let table = synthetic_table();
+        let states = StateMask::default();
+        for (weapon_loc, grim_loc) in [(BODY_RIGHT_ARM, BODY_LEFT_ARM), (BODY_LEFT_ARM, BODY_RIGHT_ARM)] {
+            let weap = item_image(*b"2hs ", weapon_loc, true);
+            let grim = item_image(*b"v11 ", grim_loc, false);
+            let (r, l) = if weapon_loc == BODY_RIGHT_ARM { (Some(&weap), Some(&grim)) } else { (Some(&grim), Some(&weap)) };
+            assert_eq!(resolve_player_weapon_class(7, r, l, Some(&weap), &table), *b"2hs ");
+
+            let inv = InventoryImage {
+                carried: vec![weap.clone(), grim],
+                cursor: None,
+            };
+            let arrays = appearance(&inv, 7, &table, &states);
+            assert_eq!(arrays[5], 17);
+            assert_eq!(arrays[10], 42);
+
+            // Unequipping the grimoire clears component 10 back to 0xff.
+            let inv_without = InventoryImage {
+                carried: vec![weap],
+                cursor: None,
+            };
+            let arrays_without = appearance(&inv_without, 7, &table, &states);
+            assert_eq!(arrays_without[5], 17);
+            assert_eq!(arrays_without[10], 0xff);
+        }
+    }
+}

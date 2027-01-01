@@ -44,6 +44,9 @@ pub(crate) fn resolve_equip_conflict(tables: &ItemTables, class_id: i32, item: &
     if !matches!(loc, body::RIGHT_ARM | body::LEFT_ARM | body::SWAP_RIGHT | body::SWAP_LEFT) {
         return (c1.is_none(), loc);
     }
+    if tables.allows_two_handed_offhand(class_id, item, c2) {
+        return (c1.is_none(), loc);
+    }
     let shoots = |i: &Item| tables.item_type_row(i.item_type).map_or(0, |t| t.shoots());
     let quiver = |i: &Item| tables.item_type_row(i.item_type).map_or(0, |t| t.quiver());
     let is_a = |i: &Item, t: i16| tables.is_a(i.class_id, i32::from(t));

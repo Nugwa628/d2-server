@@ -56,6 +56,7 @@ struct ClassStarter {
     base: CharStatsBase,
     items: [StarterEntry; CHARSTATS_ITEM_COUNT],
     start_skill: i16,
+    two_handed_offhand_restrict: Option<String>,
 }
 
 /// The installed item fields that creation and placement read.
@@ -148,10 +149,16 @@ impl StarterTables {
         )
         .map_err(|error| error.to_string())?;
         let class_count = PlayerClasses::for_source(archives).count();
+        let native = archives.is_native_d2r();
+        let item_type_codes: Vec<String> = item_types
+            .records()
+            .into_iter()
+            .map(|row| item_types.get(row, "Code").to_owned())
+            .collect();
         let classes = records
             .chunks_exact(CHARSTATS_RECORD)
             .take(class_count)
-            .map(ClassStarter::from_record)
+            .map(|record| ClassStarter::from_record(record, native, &item_type_codes))
             .collect::<Option<Vec<_>>>()
             .ok_or("invalid charstats.bin class record")?;
         if classes.len() != class_count {
@@ -291,7 +298,7 @@ impl StarterTables {
 }
 
 impl ClassStarter {
-    fn from_record(record: &[u8]) -> Option<Self> {
+    fn from_record(record: &[u8], native: bool, item_type_codes: &[String]) -> Option<Self> {
         let base = CharStatsBase::from_record(record)?;
         let items = std::array::from_fn(|index| {
             let offset = CHARSTATS_ITEMS + index * CHARSTATS_ITEM_LEN;
@@ -303,10 +310,22 @@ impl ClassStarter {
             }
         });
         let skill = record.get(CHARSTATS_START_SKILL..CHARSTATS_START_SKILL + 2)?;
+        let two_handed_offhand_restrict = if native {
+            let ty = i16::from_le_bytes([record[0x4a], record[0x4b]]);
+            usize::try_from(ty)
+                .ok()
+                .filter(|&index| index > 0)
+                .and_then(|index| item_type_codes.get(index))
+                .filter(|code| !code.is_empty())
+                .cloned()
+        } else {
+            None
+        };
         Some(Self {
             base,
             items,
             start_skill: i16::from_le_bytes([skill[0], skill[1]]),
+            two_handed_offhand_restrict,
         })
     }
 }
@@ -824,6 +843,19 @@ fn can_hold_together(
     const CLASS_BARBARIAN: u8 = 4;
     const CLASS_ASSASSIN: u8 = 6;
     let text = |code: &[u8; 4]| String::from_utf8_lossy(code).trim_end().to_owned();
+    if let Some(restrict) = tables
+        .classes
+        .get(usize::from(class_id))
+        .and_then(|class| class.two_handed_offhand_restrict.as_deref())
+    {
+        let is_2h_melee = |(code, facts): (&[u8; 4], &ItemFacts)| {
+            facts.two_handed && item_tables.item_is(&text(code), "mele")
+        };
+        let is_restrict = |code: &[u8; 4]| item_tables.item_is(&text(code), restrict);
+        if (is_2h_melee(paired) && is_restrict(new.0)) || (is_2h_melee(new) && is_restrict(paired.0)) {
+            return true;
+        }
+    }
     let body = |facts: &ItemFacts| tables.type_bodies.get(&facts.primary_type).cloned().unwrap_or_default();
     let shoots = |a: &ItemFacts, b: &[u8; 4]| {
         let target = body(a).shoots;
@@ -887,6 +919,84 @@ mod tests {
             two_handed: false,
             one_or_two_handed: false,
         }
+    }
+
+    #[test]
+    fn apply_warlock_two_handed_offhand_restrict_in_starter_pairing() {
+        const STATS: &[u8] = b"ID\tStat\tSave Bits\tSave Add\tSave Param Bits\tCSvBits\tSend Bits\tSend Param Bits\tSigned\n";
+        const TYPES: &[u8] = concat!(
+            "Code\tEquiv1\tEquiv2\tBodyLoc1\tBodyLoc2\tShoots\tQuiver\n",
+            "weap\t\t\t\t\t\t0\n",
+            "mele\tweap\t\t\t\t\t0\n",
+            "pole\tmele\t\trarm\tlarm\t\t0\n",
+            "bow\tweap\t\trarm\tlarm\t\t0\n",
+            "shld\t\t\trarm\tlarm\t\t0\n",
+            "shie\tshld\t\trarm\tlarm\t\t0\n",
+            "grim\tshld\t\trarm\tlarm\t\t0\n",
+            "qgrm\tgrim\t\trarm\tlarm\t\t0\n",
+        ).as_bytes();
+        const WEAPONS: &[u8] = concat!(
+            "code\ttype\tinvwidth\tinvheight\tdurability\t2handed\t1or2handed\n",
+            "hal\tpole\t2\t4\t20\t1\t0\n",
+            "lbw\tbow\t2\t3\t0\t1\t0\n",
+        ).as_bytes();
+        const ARMOR: &[u8] = concat!(
+            "code\ttype\tinvwidth\tinvheight\tdurability\tminac\tmaxac\n",
+            "buc\tshie\t2\t2\t12\t4\t6\n",
+            "v11\tgrim\t2\t2\t20\t25\t48\n",
+            "@v1\tqgrm\t2\t2\t20\t871\t932\n",
+        ).as_bytes();
+        const MISC: &[u8] = b"code\ttype\tinvwidth\tinvheight\n";
+
+        let item_tables = ItemSaveTables::from_tables(
+            &Table::parse("itemstatcost.txt", STATS),
+            &Table::parse("itemtypes.txt", TYPES),
+            &Table::parse("weapons.txt", WEAPONS),
+            &Table::parse("armor.txt", ARMOR),
+            &Table::parse("misc.txt", MISC),
+        ).unwrap();
+        let mut classes = Vec::new();
+        for class in 0..8 {
+            let mut rec = [0u8; CHARSTATS_RECORD];
+            rec[0x30..0x36].copy_from_slice(&[10, 10, 10, 10, 10, 10]);
+            classes.push(ClassStarter {
+                base: CharStatsBase::from_record(&rec).unwrap(),
+                items: [StarterEntry { code: *b"    ", body_loc: 0, count: 0, quality: 0 }; CHARSTATS_ITEM_COUNT],
+                start_skill: 0,
+                two_handed_offhand_restrict: (class == 7).then(|| "grim".to_owned()),
+            });
+        }
+        let tables = StarterTables {
+            classes,
+            items: HashMap::new(),
+            type_flags: HashMap::new(),
+            type_bodies: HashMap::new(),
+            equivalents: HashMap::new(),
+            grids: BackpackGrids::default(),
+            default_belt_boxes: 4,
+            skill_count: 0,
+            single_skill_stat: 107,
+            plain_variants: false,
+        };
+        let mut pole = facts(0, false);
+        pole.primary_type = "pole".into();
+        pole.two_handed = true;
+        let mut bow = facts(0, false);
+        bow.primary_type = "bow".into();
+        bow.two_handed = true;
+        let mut grim = facts(0, false);
+        grim.primary_type = "grim".into();
+        let mut qgrm = facts(0, false);
+        qgrm.primary_type = "qgrm".into();
+        let mut shie = facts(0, false);
+        shie.primary_type = "shie".into();
+
+        assert!(can_hold_together(&tables, &item_tables, (b"hal ", &pole), (b"v11 ", &grim), 7));
+        assert!(can_hold_together(&tables, &item_tables, (b"v11 ", &grim), (b"hal ", &pole), 7));
+        assert!(can_hold_together(&tables, &item_tables, (b"hal ", &pole), (b"@v1 ", &qgrm), 7));
+        assert!(!can_hold_together(&tables, &item_tables, (b"lbw ", &bow), (b"v11 ", &grim), 7));
+        assert!(!can_hold_together(&tables, &item_tables, (b"hal ", &pole), (b"buc ", &shie), 7));
+        assert!(!can_hold_together(&tables, &item_tables, (b"hal ", &pole), (b"v11 ", &grim), 1));
     }
 
     #[test]
