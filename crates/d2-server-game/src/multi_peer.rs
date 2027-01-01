@@ -930,6 +930,7 @@ pub fn admit_classic_sp_tcp(
         match socket.read(&mut preface[read..]) {
             Ok(0) => return Ok(None),
             Ok(n) => read += n,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
             Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
                 let remaining = token_deadline.saturating_duration_since(Instant::now());
                 thread::sleep(SOCKET_POLL.min(remaining));
@@ -968,6 +969,9 @@ pub fn admit_classic_sp_tcp(
         }
         match connection.poll_socket(Some(deadline), SOCKET_POLL) {
             Ok(Receive::Message(ClientMessage::JoinGame(mut request))) => {
+                if connection.restore_session_timeouts(SOCKET_POLL).is_err() {
+                    return Ok(None);
+                }
                 // Local SP auth is already enforced by the 38-byte D2SP token preface.
                 request.token = 0;
                 return Ok(Some(RealmLogon {
@@ -978,6 +982,13 @@ pub fn admit_classic_sp_tcp(
                 }));
             }
             Ok(Receive::Pending) => {}
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock
+                        | io::ErrorKind::TimedOut
+                        | io::ErrorKind::Interrupted
+                ) => {}
             Ok(_) | Err(_) => return Ok(None),
         }
     }

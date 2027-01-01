@@ -10,7 +10,10 @@ use std::{
 use d2_gs::{
     d2gs::{Command, GameLogon, Session as Client},
     d2gs_messages::ServerMessage,
-    d2r::{ClientModEntry, Profile, STASH_CAPABILITIES},
+    d2r::{
+        ClientModEntry, Profile, ProofChallenge, ProofOutcome, ProofPresentation,
+        STASH_CAPABILITIES, negotiate_client_with_mods,
+    },
 };
 use d2_server::{
     DataProfile, RuntimeProfile,
@@ -100,6 +103,20 @@ fn run_sp_client_session(
     if !mod_id.is_empty() {
         installed_mods.push(ClientModEntry { mod_id: mod_id.into(), version: "0.1.0".into() });
     }
+    let manifest = negotiate_client_with_mods(&mut tcp, profile, &installed_mods)
+        .expect("D2RX + ModManifest");
+    // Wait for the server's 0xAF greeting, then pause 50ms (> 5ms SO_RCVTIMEO) before sending 0x68.
+    let mut greet_peek = [0u8; 2];
+    loop {
+        let n = tcp.peek(&mut greet_peek).expect("peek 0xAF greeting");
+        if n >= 2 {
+            assert_eq!(greet_peek[0], 0xAF, "expected 0xAF greeting, got {greet_peek:02x?}");
+            break;
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
+    thread::sleep(Duration::from_millis(50));
+
     let logon = GameLogon {
         game_hash: 0,
         game_token: 1,
@@ -107,14 +124,17 @@ fn run_sp_client_session(
         locale: 0,
         character_name: char_name,
     };
-    let mut client = Client::connect_realm_stash_d2r_with_mods_over(
+    let mut client = Client::resume_after_proof(
         PeerStream::from(tcp),
         &logon,
-        Duration::from_secs(15),
-        profile,
-        &installed_mods,
+        ProofOutcome {
+            base_profile: profile,
+            manifest_accepted: Some(manifest),
+            challenge: ProofChallenge::new(60, [0; 32]),
+            presentation: ProofPresentation::new(Vec::new(), Vec::new(), [0; 20]),
+        },
     )
-    .expect("D2RX + ModManifest + 0xAF + 0x68 join");
+    .expect("0xAF + 0x68 join after 50ms pause");
 
     let manifest = client.mod_manifest().expect("mod manifest negotiated");
     let ids: Vec<&str> = manifest.mods.iter().map(|m| m.mod_id.as_str()).collect();
@@ -159,6 +179,8 @@ fn run_sp_client_session(
     assert!(sent_enter, "never received 0x03 LoadAct");
     assert!(saw_load_complete, "never received 0x04 LoadActComplete");
 
+    // Pause 50ms while in-game to verify idle SO_RCVTIMEO polls do not drop the TCP session.
+    thread::sleep(Duration::from_millis(50));
     client.send(Command::Leave).expect("send 0x69 LeaveGame");
     let _ = client.finish_and_drain(Duration::from_secs(5));
 }

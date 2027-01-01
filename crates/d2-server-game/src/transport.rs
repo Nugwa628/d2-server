@@ -739,6 +739,18 @@ impl<S> Connection<S> {
                 thread::sleep(wait);
                 Ok(Receive::Pending)
             }
+            Err(error)
+                if !cfg!(windows)
+                    && matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock
+                            | io::ErrorKind::TimedOut
+                            | io::ErrorKind::Interrupted
+                    ) =>
+            {
+                // SO_RCVTIMEO already waited for `wait` on non-Windows sockets.
+                Ok(Receive::Pending)
+            }
             result => result,
         }
     }
@@ -1880,5 +1892,38 @@ mod tests {
         };
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         assert!(err.to_string().contains("stash request buffered before load"), "{err}");
+    }
+
+    #[test]
+    fn poll_socket_treats_rcvtimeo_wouldblock_as_pending() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = thread::spawn(move || {
+            let mut stream = TcpStream::connect(addr).unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut greet = [0u8; 2];
+            stream.read_exact(&mut greet).unwrap();
+            assert_eq!(greet[0], 0xAF);
+            thread::sleep(Duration::from_millis(50));
+            let join = ClientMessage::JoinGame(c2s::JoinGame::default()).encode();
+            stream.write_all(&join).unwrap();
+            stream.flush().unwrap();
+        });
+
+        let (server, _) = listener.accept().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut conn = Connection::greet_before(server, Compression::Raw, deadline).unwrap();
+        let mut pending_polls = 0usize;
+        let received = loop {
+            match conn.poll_socket(Some(deadline), Duration::from_millis(5)).unwrap() {
+                Receive::Pending => pending_polls += 1,
+                Receive::Message(msg) => break msg,
+                Receive::Closed => panic!("unexpected close"),
+                Receive::Undecoded(id) => panic!("unexpected undecoded packet {id:#04x}"),
+            }
+        };
+        assert!(pending_polls > 0, "expected at least one SO_RCVTIMEO pending poll");
+        assert!(matches!(received, ClientMessage::JoinGame(_)));
+        client.join().unwrap();
     }
 }
