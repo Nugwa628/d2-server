@@ -36,6 +36,7 @@ impl Area {
         let pets: BTreeSet<u32> = lists.into_iter().flat_map(|list| list.pets).chain(hireling).collect();
         self.with_ctx(|ctx| {
             for guid in pets {
+                ctx.st.combat.warlock.forget_minion(guid);
                 if let Some(pet) = ctx.find_monster(guid) {
                     ctx.free_unlisted_hireling(pet);
                 }
