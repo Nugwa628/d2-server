@@ -462,9 +462,24 @@ fn main() -> ExitCode {
         eprintln!("WARNING: {}", version());
     }
     let is_control = raw_args.first().is_some_and(|mode| mode == "serve-control");
+    let is_classic_sp = raw_args.first().is_some_and(|mode| mode == "classic-sp");
+    let mut sp_events = if is_classic_sp {
+        match event_output::take() {
+            Ok(out) => Some(out),
+            Err(error) => {
+                eprintln!("{error}");
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        None
+    };
     let (overrides, raw_args) = match extract_profile_flags(raw_args.into_iter()) {
         Ok(parsed) => parsed,
         Err(error) => {
+            if let Some(out) = sp_events.as_deref_mut() {
+                d2_server::classic_sp::write_error_event(out, &error);
+            }
             eprintln!("{error}");
             return if is_control { ExitCode::from(2) } else { ExitCode::FAILURE };
         }
@@ -472,6 +487,9 @@ fn main() -> ExitCode {
     let (mods_dir, no_mods, mut remaining) = match extract_mod_flags(raw_args.into_iter()) {
         Ok(parsed) => parsed,
         Err(error) => {
+            if let Some(out) = sp_events.as_deref_mut() {
+                d2_server::classic_sp::write_error_event(out, &error);
+            }
             eprintln!("{error}");
             return if is_control { ExitCode::from(2) } else { ExitCode::FAILURE };
         }
@@ -479,17 +497,28 @@ fn main() -> ExitCode {
     let active_mods = match d2_server::mods::init_server_mods(mods_dir.as_deref(), no_mods, None) {
         Ok(guard) => guard,
         Err(error) => {
-            eprintln!("{error}");
+            let msg = error.to_string();
+            if let Some(out) = sp_events.as_deref_mut() {
+                d2_server::classic_sp::write_error_event(out, &msg);
+            }
+            eprintln!("{msg}");
             return ExitCode::FAILURE;
         }
     };
     let runtime_profile = match apply_runtime_profile(overrides, mods_dir.as_deref(), active_mods.as_ref(), &mut remaining) {
         Ok(profile) => profile,
         Err(error) => {
+            if let Some(out) = sp_events.as_deref_mut() {
+                d2_server::classic_sp::write_error_event(out, &error);
+            }
             eprintln!("{error}");
             return if is_control { ExitCode::from(2) } else { ExitCode::FAILURE };
         }
     };
+    if remaining.first().is_some_and(|mode| mode == "classic-sp") {
+        let mut out = sp_events.expect("taken above for classic-sp");
+        return serve_classic_sp(remaining.into_iter().skip(1), runtime_profile, &mut *out);
+    }
     if remaining.first().is_some_and(|mode| mode == "serve-control") {
         return serve_control(remaining.into_iter().skip(1), runtime_profile);
     }
@@ -1437,7 +1466,81 @@ impl RealmProofCliOptions {
                 .unwrap_or(d2_server::realm_proof::DEFAULT_CHALLENGE_TTL_SECS),
             login_limit,
             self.require_rotw,
-        )))
+        )?))
+    }
+}
+
+fn serve_classic_sp(
+    mut args: impl Iterator<Item = OsString>,
+    runtime_profile: RuntimeProfile,
+    events_out: &mut dyn Write,
+) -> ExitCode {
+    let result: Result<(), Box<dyn Error>> = (|| {
+        let mut data_dir: Option<PathBuf> = None;
+        let mut mod_mpq_dir: Option<PathBuf> = None;
+        let mut save_dir: Option<PathBuf> = None;
+        let mut difficulty: u8 = 0;
+        let mut expansion = false;
+        let mut hardcore = false;
+        let mut ladder = false;
+        let mut seed: Option<u32> = None;
+        while let Some(arg) = args.next() {
+            match arg.to_str() {
+                Some("--data-dir") => {
+                    let v = args.next().ok_or("missing --data-dir value")?;
+                    data_dir = Some(PathBuf::from(v));
+                }
+                Some("--mod-mpq-dir") => {
+                    let v = args.next().ok_or("missing --mod-mpq-dir value")?;
+                    mod_mpq_dir = Some(PathBuf::from(v));
+                }
+                Some("--save-dir") => {
+                    let v = args.next().ok_or("missing --save-dir value")?;
+                    save_dir = Some(PathBuf::from(v));
+                }
+                Some("--difficulty") => {
+                    let v = args.next().ok_or("missing --difficulty value")?;
+                    let s = v.to_str().ok_or("non-UTF-8 --difficulty")?;
+                    difficulty = s.parse::<u8>().map_err(|_| format!("invalid --difficulty {s:?}"))?;
+                }
+                Some("--expansion") => expansion = true,
+                Some("--hardcore") => hardcore = true,
+                Some("--ladder") => ladder = true,
+                Some("--seed") => {
+                    let v = args.next().ok_or("missing --seed value")?;
+                    let s = v.to_str().ok_or("non-UTF-8 --seed")?;
+                    seed = Some(s.parse::<u32>().map_err(|_| format!("invalid --seed {s:?}"))?);
+                }
+                other => {
+                    return Err(format!("unknown classic-sp option: {}", other.unwrap_or("<non-utf8>")).into());
+                }
+            }
+        }
+        let config = d2_server::classic_sp::Config {
+            data_dir: data_dir.ok_or("classic-sp requires --data-dir")?,
+            mod_mpq_dir,
+            save_dir: save_dir.ok_or("classic-sp requires --save-dir")?,
+            difficulty,
+            expansion,
+            hardcore,
+            ladder,
+            seed,
+            runtime_profile,
+        };
+        let stop = d2_server::host::StopHandle::default();
+        install_stop_handlers(&stop)?;
+        let request = d2_server::classic_sp::read_control_and_watch_eof(stop.clone())?;
+        d2_server::classic_sp::serve(config, request, &stop, events_out)?;
+        Ok(())
+    })();
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            let msg = error.to_string();
+            d2_server::classic_sp::write_error_event(events_out, &msg);
+            eprintln!("classic-sp error: {msg}");
+            ExitCode::FAILURE
+        }
     }
 }
 

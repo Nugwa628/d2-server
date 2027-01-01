@@ -35,7 +35,10 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(feature = "realm-proof")]
 use bnet_crypt_vm::{ROTW_DLC, Vm};
+#[cfg(not(feature = "realm-proof"))]
+const ROTW_DLC: u32 = 4;
 use d2_gs::d2r::{
     CAP_REALM_PROOF, ModHandshake, ModManifest, Profile, ProofChallenge, ProofResult, ProofStatus,
     negotiate_server_with_proof_and_mods,
@@ -45,9 +48,9 @@ use d2_gs::{
     d2r::negotiate_server_with_seat_proof_and_mods,
     seat_proof::SeatChallenge,
 };
-use d2_realm_tls::{
-    build_tls_server_config, export_server_channel_binding, load_pem_certs, load_pem_private_key,
-};
+use d2_realm_tls::export_server_channel_binding;
+#[cfg(any(feature = "realm-proof", feature = "rig-proof"))]
+use d2_realm_tls::{build_tls_server_config, load_pem_certs, load_pem_private_key};
 #[cfg(feature = "quic")]
 use d2_transport::PeerStream;
 use d2_transport::limits::{AccountKey, AddrKey};
@@ -144,10 +147,12 @@ pub trait RealmProofVerifier: Send + Sync {
 }
 
 /// Production verifier backed by the bundled `bnet-crypt-vm` image (`Vm::embedded()`).
+#[cfg(feature = "realm-proof")]
 pub struct EmbeddedVmVerifier {
     vm: Vm,
 }
 
+#[cfg(feature = "realm-proof")]
 impl EmbeddedVmVerifier {
     /// Load the bundled `bnet-crypt-vm` image, optionally overriding its concurrent login limit.
     pub fn new(login_limit: Option<NonZeroUsize>) -> io::Result<Self> {
@@ -160,6 +165,7 @@ impl EmbeddedVmVerifier {
     }
 }
 
+#[cfg(feature = "realm-proof")]
 impl RealmProofVerifier for EmbeddedVmVerifier {
     fn run_challenge(
         &self,
@@ -193,7 +199,7 @@ pub const TEST_BUILD: Option<&str> = Some(d2_tickets::rig::NOTICE);
 pub const TEST_BUILD: Option<&str> = None;
 
 /// The verifier of every gate that the programs build.
-#[cfg(not(feature = "rig-proof"))]
+#[cfg(all(feature = "realm-proof", not(feature = "rig-proof")))]
 type GateVerifier = EmbeddedVmVerifier;
 #[cfg(feature = "rig-proof")]
 type GateVerifier = RigVerifier;
@@ -612,25 +618,36 @@ impl RealmProofGate {
         ttl_secs: u16,
         login_limit: Option<NonZeroUsize>,
     ) -> io::Result<Self> {
-        let certs = load_pem_certs(cert_path)
-            .map_err(|msg| io::Error::new(ErrorKind::InvalidInput, msg))?;
-        let key = load_pem_private_key(key_path)
-            .map_err(|msg| io::Error::new(ErrorKind::InvalidInput, msg))?;
-        let tls_config = build_tls_server_config(certs, key)
-            .map_err(|msg| io::Error::new(ErrorKind::InvalidInput, msg))?;
-        let verifier = Arc::new(GateVerifier::new(login_limit)?);
-        let bans = match bans_path {
-            Some(path) => Arc::new(BanList::from_file(path)?),
-            None => Arc::new(BanList::new()),
-        };
-        Self::with_verifier(
-            tls_config,
-            verifier,
-            Arc::new(SessionRegistry::new()),
-            bans,
-            require_rotw_dlc,
-            ttl_secs,
-        )
+        #[cfg(not(any(feature = "realm-proof", feature = "rig-proof")))]
+        {
+            let _ = (cert_path, key_path, bans_path, require_rotw_dlc, ttl_secs, login_limit);
+            return Err(io::Error::new(
+                ErrorKind::Unsupported,
+                "realm proof verification requires the `realm-proof` feature",
+            ));
+        }
+        #[cfg(any(feature = "realm-proof", feature = "rig-proof"))]
+        {
+            let certs = load_pem_certs(cert_path)
+                .map_err(|msg| io::Error::new(ErrorKind::InvalidInput, msg))?;
+            let key = load_pem_private_key(key_path)
+                .map_err(|msg| io::Error::new(ErrorKind::InvalidInput, msg))?;
+            let tls_config = build_tls_server_config(certs, key)
+                .map_err(|msg| io::Error::new(ErrorKind::InvalidInput, msg))?;
+            let verifier = Arc::new(GateVerifier::new(login_limit)?);
+            let bans = match bans_path {
+                Some(path) => Arc::new(BanList::from_file(path)?),
+                None => Arc::new(BanList::new()),
+            };
+            Self::with_verifier(
+                tls_config,
+                verifier,
+                Arc::new(SessionRegistry::new()),
+                bans,
+                require_rotw_dlc,
+                ttl_secs,
+            )
+        }
     }
 
     /// Build a gate with explicit TLS config, verifier, session registry, and ban list.
@@ -655,24 +672,31 @@ impl RealmProofGate {
     }
 
     /// Build a QUIC-only production gate on the bundled `bnet-crypt-vm` image; it refuses TCP connections.
-    ///
-    /// # Panics
-    /// When the bundled VM image cannot load or `challenge_ttl_secs` is outside 1 to 300.
     pub fn new_quic(
         bans: BanList,
         challenge_ttl_secs: u16,
         login_limit: NonZeroUsize,
         require_rotw_dlc: bool,
-    ) -> Self {
-        let verifier = GateVerifier::new(Some(login_limit)).expect("the bundled bnet-crypt-vm image loads");
-        Self::quic_with_verifier(
-            Arc::new(verifier),
-            Arc::new(SessionRegistry::new()),
-            Arc::new(bans),
-            require_rotw_dlc,
-            challenge_ttl_secs,
-        )
-        .expect("the realm proof challenge TTL is between 1 and 300 seconds")
+    ) -> io::Result<Self> {
+        #[cfg(not(any(feature = "realm-proof", feature = "rig-proof")))]
+        {
+            let _ = (bans, challenge_ttl_secs, login_limit, require_rotw_dlc);
+            return Err(io::Error::new(
+                ErrorKind::Unsupported,
+                "realm proof verification requires the `realm-proof` feature",
+            ));
+        }
+        #[cfg(any(feature = "realm-proof", feature = "rig-proof"))]
+        {
+            let verifier = GateVerifier::new(Some(login_limit))?;
+            Self::quic_with_verifier(
+                Arc::new(verifier),
+                Arc::new(SessionRegistry::new()),
+                Arc::new(bans),
+                require_rotw_dlc,
+                challenge_ttl_secs,
+            )
+        }
     }
 
     /// Build a QUIC-only gate with an explicit verifier, session registry, and ban list.
@@ -1410,6 +1434,7 @@ mod tests {
     }
 
     /// Runs one challenge of the verifier that real gates get and answers it `attempts` times with a made-up owner.
+    #[cfg(any(feature = "realm-proof", feature = "rig-proof"))]
     fn made_up_owner(attempts: usize, exporter_seen_by_client: [u8; 32]) -> Vec<Result<VerifiedLogin, u32>> {
         let mut results = Vec::new();
         GateVerifier::new(None)
@@ -1440,6 +1465,7 @@ mod tests {
         results
     }
 
+    #[cfg(any(feature = "realm-proof", feature = "rig-proof"))]
     #[test]
     fn only_a_test_build_takes_a_made_up_owner_and_only_once_and_on_its_own_connection() {
         let results = made_up_owner(2, [1; 32]);
@@ -1454,6 +1480,7 @@ mod tests {
         assert_eq!(TEST_BUILD.is_some(), cfg!(feature = "rig-proof"));
     }
 
+    #[cfg(feature = "realm-proof")]
     #[test]
     fn a_quic_gate_has_no_tls_and_clones_share_the_counters() {
         let gate = RealmProofGate::quic_with_verifier(
@@ -1482,9 +1509,10 @@ mod tests {
         );
     }
 
+    #[cfg(any(feature = "realm-proof", feature = "rig-proof"))]
     #[test]
     fn new_quic_builds_a_production_gate() {
-        let gate = RealmProofGate::new_quic(BanList::new(), 30, NonZeroUsize::new(4).unwrap(), true);
+        let gate = RealmProofGate::new_quic(BanList::new(), 30, NonZeroUsize::new(4).unwrap(), true).unwrap();
         assert!(gate.tls_config.is_none() && gate.require_rotw_dlc());
         assert!(gate.bans().is_empty());
     }

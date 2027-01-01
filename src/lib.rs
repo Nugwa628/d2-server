@@ -3,6 +3,7 @@
 pub use d2_server_game::*;
 
 mod admission;
+pub mod classic_sp;
 mod shared_stash;
 pub mod control;
 mod debug_commands;

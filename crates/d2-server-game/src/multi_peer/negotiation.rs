@@ -30,6 +30,28 @@ pub(super) fn classic_manifest(profile: Profile, limits: d2_tickets::SeatCapabil
     filter_classic(offered_manifest(profile), &crate::mods::active_mod_builtins(), limits)
 }
 
+/// What a Classic single-player seat is offered: excludes D2R-only channels (`dev-menu`,
+/// `combat-telemetry`, `bag_rows`, `missile_outcomes`) while keeping Classic-supported channels.
+pub fn classic_sp_manifest(profile: Profile) -> ModManifest {
+    use d2_gs::d2r::{BAG_ROWS, MISSILE_OUTCOMES};
+
+    let mut manifest = offered_manifest(profile);
+    let builtins = crate::mods::active_mod_builtins();
+    manifest.mods.retain(|entry| {
+        if matches!(entry.mod_id.as_str(), BAG_ROWS | MISSILE_OUTCOMES) {
+            return false;
+        }
+        match builtins.get(&entry.mod_id).map(String::as_str) {
+            Some(
+                crate::builtins::dev_menu::DEV_MENU_NAME
+                | crate::builtins::combat_telemetry::COMBAT_TELEMETRY_NAME,
+            ) => false,
+            _ => true,
+        }
+    });
+    manifest
+}
+
 /// A 1.14d seat joins without these even where required; a grant still offers them (`dev-menu`: `SEAT_CHANNELS` bit 7).
 #[cfg(feature = "quic")]
 const D2R_ONLY: [&str; 6] = [
@@ -78,6 +100,16 @@ pub(super) fn negotiate(
     stop: &StopHandle,
     deadline: Instant,
 ) -> io::Result<ModHandshake> {
+    negotiate_with_manifest(socket, profile, &offered_manifest(profile), stop, deadline)
+}
+
+pub(super) fn negotiate_with_manifest(
+    socket: &mut PeerStream,
+    profile: Profile,
+    manifest: &ModManifest,
+    stop: &StopHandle,
+    deadline: Instant,
+) -> io::Result<ModHandshake> {
     // Blocking receive timeouts can invalidate a Windows socket. Admission switches back
     // to blocking mode before greeting. No buffered reader may consume the pipelined logon.
     socket.set_nonblocking(true)?;
@@ -86,7 +118,7 @@ pub(super) fn negotiate(
         stop,
         deadline,
     };
-    negotiate_server_with_mods(&mut stream, profile, &offered_manifest(profile))
+    negotiate_server_with_mods(&mut stream, profile, manifest)
 }
 
 struct AdmissionSocket<'a> {

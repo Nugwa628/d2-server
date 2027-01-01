@@ -516,6 +516,7 @@ fn only_the_layouts_own_files_count_as_shipped() {
     assert!(!later.is_shipped(COMPILED_ORIGIN, "Patch_D2.mpq"));
 }
 
+#[cfg(feature = "casc")]
 #[test]
 fn an_installation_is_read_through_its_storage() {
     let root = loose_tree();
@@ -1277,6 +1278,7 @@ fn installed_storage_reads_what_its_extracted_files_hold() {
         assert!(data.read(r"data\global\excel\nosuchtable.txt").unwrap().is_none());
         assert!(data.read(r"data\global\tiles\nosuchtile.ds1").unwrap().is_none());
         assert!(matches!(data.read(r"data\..\global\animdata.d2"), Err(ArchiveError::InvalidMember { .. })));
+        #[cfg(feature = "casc")]
         assert!(matches!(
             data.read_bounded(r"data\global\expfield.d2", 16),
             Err(ArchiveError::StorageRead { .. })

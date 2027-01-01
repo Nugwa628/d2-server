@@ -108,6 +108,10 @@ pub(super) enum Admission {
 }
 
 impl Admission {
+    pub(crate) fn native(hero: NativeAdmission, difficulty: u8, tables: &Arc<NativeTables>) -> Self {
+        Self::Native(Box::new(NativeSeat::new(hero, difficulty, tables)))
+    }
+
     pub(crate) fn stash(&self) -> Option<&crate::shared_stash::SharedStash> {
         match self {
             Self::Native(n) => n.stash.as_ref(),
