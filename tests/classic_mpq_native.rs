@@ -320,6 +320,12 @@ fn classic_mpq_native_loads_tables_world_starters_and_classic_sp_session() {
     let mut stub = vec![0u8; 335];
     stub[0..4].copy_from_slice(&[0x55, 0xAA, 0x55, 0xAA]);
     stub[4..8].copy_from_slice(&96u32.to_le_bytes());
+    stub[8..12].copy_from_slice(&335u32.to_le_bytes());
+    stub[0x14..0x14 + b"StubSorc".len()].copy_from_slice(b"StubSorc");
+    stub[0x28] = 1;
+    stub[0x29] = 0x10;
+    stub[0x2A] = 0x1E;
+    stub[0x2B] = 1;
     std::fs::write(&stub_path, &stub).unwrap();
     run_one("StubSorc", 1);
     let upgraded_stub = std::fs::read(&stub_path).unwrap();

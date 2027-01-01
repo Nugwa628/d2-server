@@ -905,7 +905,7 @@ impl RealmLogon {
 }
 
 /// Admit one local Classic single-player TCP connection: validate the 38-byte `D2SP` preface
-/// (`b"D2SP" + [1, 0] + [u8; 32]` with 5s timeout and constant-time token compare), negotiate
+/// (`b"D2SP" + [1, 0] + [u8; 32]` with 1s timeout and constant-time token compare), negotiate
 /// `D2RX` + Classic-filtered `ModManifest`, send `0xAF`, and read `0x68` `JoinGame`.
 pub fn admit_classic_sp_tcp(
     tcp: std::net::TcpStream,
@@ -920,7 +920,7 @@ pub fn admit_classic_sp_tcp(
     tcp.set_nonblocking(true)?;
     let mut socket = PeerStream::from(tcp);
 
-    let token_deadline = Instant::now() + Duration::from_secs(5);
+    let token_deadline = Instant::now() + Duration::from_secs(1);
     let mut preface = [0u8; 38];
     let mut read = 0;
     while read < preface.len() {

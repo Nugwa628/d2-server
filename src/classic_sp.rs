@@ -14,7 +14,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc,
-        atomic::{AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
         mpsc,
     },
     thread,
@@ -67,6 +67,9 @@ const ARENA_HARDCORE: u32 = 0x0000_0800;
 const ARENA_EXPANSION: u32 = 0x0010_0000;
 const ARENA_LADDER: u32 = 0x0020_0000;
 const CLASSIC_STUB_LEN: usize = 335;
+const CLASSIC_SAVE_MAGIC: u32 = 0xAA55_AA55;
+const SAVE_DIR_LOCK_FILE: &str = "SharedStash.lock";
+const MAX_ADMIT_WORKERS: usize = 4;
 const ACCEPT_POLL: Duration = Duration::from_millis(4);
 
 /// CLI configuration for `d2-server classic-sp`.
@@ -165,7 +168,7 @@ pub fn serve(
 ) -> io::Result<SessionEnd> {
     let expected_token = parse_user_hash_hex(&request.token)
         .map_err(|msg| io::Error::new(io::ErrorKind::InvalidInput, format!("invalid token: {msg}")))?;
-    if !native_starter::valid_name(&request.character) {
+    if !is_valid_character_name(&request.character) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!("invalid character name {:?}", request.character),
@@ -207,6 +210,8 @@ pub fn serve(
     let native_tables = Arc::new(NativeTables::read(&mut source)?);
 
     fs::create_dir_all(&config.save_dir)?;
+    let _save_dir_lock = acquire_save_dir_lock(&config.save_dir)?;
+    cleanup_orphaned_temps(&config.save_dir);
     let save_path = resolve_save_path(&config.save_dir, &request.character);
     let stash_path = config.save_dir.join(if hardcore {
         "SharedStashHardCoreV2.d2i"
@@ -301,32 +306,158 @@ fn accept_single_client(
     stop: &StopHandle,
     tx: mpsc::Sender<multi_peer::RealmLogon>,
 ) {
-    while !stop.is_requested() {
-        match listener.accept() {
-            Ok((stream, peer_addr)) => {
-                if !peer_addr.ip().is_loopback() {
-                    continue;
-                }
-                match multi_peer::admit_classic_sp_tcp(
-                    stream,
-                    expected_token,
-                    profile,
-                    Compression::Huffman,
-                    stop,
-                ) {
-                    Ok(Some(logon)) => {
-                        let _ = tx.send(logon);
-                        return;
-                    }
-                    Ok(None) | Err(_) => {}
-                }
-            }
-            Err(err) if matches!(err.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) => {
+    let admitted = AtomicBool::new(false);
+    let active = AtomicUsize::new(0);
+    let expected_token = *expected_token;
+    thread::scope(|scope| {
+        while !stop.is_requested() && !admitted.load(Ordering::Acquire) {
+            if active.load(Ordering::Acquire) >= MAX_ADMIT_WORKERS {
                 thread::sleep(ACCEPT_POLL);
+                continue;
             }
-            Err(_) => return,
+            match listener.accept() {
+                Ok((stream, peer_addr)) => {
+                    if !peer_addr.ip().is_loopback() {
+                        continue;
+                    }
+                    active.fetch_add(1, Ordering::AcqRel);
+                    let tx = tx.clone();
+                    let admitted = &admitted;
+                    let active = &active;
+                    let spawned = thread::Builder::new()
+                        .name("d2-classic-sp-admit".into())
+                        .spawn_scoped(scope, move || {
+                            struct ActiveGuard<'a>(&'a AtomicUsize);
+                            impl Drop for ActiveGuard<'_> {
+                                fn drop(&mut self) {
+                                    self.0.fetch_sub(1, Ordering::AcqRel);
+                                }
+                            }
+                            let _guard = ActiveGuard(active);
+                            if let Ok(Some(logon)) = multi_peer::admit_classic_sp_tcp(
+                                stream,
+                                &expected_token,
+                                profile,
+                                Compression::Huffman,
+                                stop,
+                            ) && !admitted.swap(true, Ordering::AcqRel)
+                            {
+                                let _ = tx.send(logon);
+                            }
+                        });
+                    if spawned.is_err() {
+                        active.fetch_sub(1, Ordering::AcqRel);
+                    }
+                }
+                Err(err)
+                    if matches!(err.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) =>
+                {
+                    thread::sleep(ACCEPT_POLL);
+                }
+                Err(_) => break,
+            }
+        }
+    });
+}
+
+fn is_windows_reserved_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name);
+    matches!(
+        stem.to_ascii_uppercase().as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+pub fn is_valid_character_name(name: &str) -> bool {
+    native_starter::valid_name(name) && !is_windows_reserved_name(name)
+}
+
+pub fn acquire_save_dir_lock(save_dir: &Path) -> io::Result<fs::File> {
+    fs::create_dir_all(save_dir)?;
+    let lock_path = save_dir.join(SAVE_DIR_LOCK_FILE);
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(fs::TryLockError::WouldBlock) => Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "save directory is locked by another session",
+        )),
+        Err(fs::TryLockError::Error(err)) => Err(err),
+    }
+}
+
+pub fn cleanup_orphaned_temps(save_dir: &Path) {
+    let Ok(entries) = fs::read_dir(save_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if !file_type.is_file() {
+            continue;
+        }
+        if let Some(name) = entry.file_name().to_str()
+            && name.contains(".tmp.")
+        {
+            let _ = fs::remove_file(entry.path());
         }
     }
+}
+
+pub fn is_valid_classic_v96_stub(bytes: &[u8], expected_name: &str) -> bool {
+    if bytes.len() != CLASSIC_STUB_LEN {
+        return false;
+    }
+    let magic = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    let version = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+    let file_size = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+    if magic != CLASSIC_SAVE_MAGIC
+        || version != CLASSIC_SAVE_VERSION
+        || (file_size != 0 && file_size != CLASSIC_STUB_LEN as u32)
+    {
+        return false;
+    }
+    let name_field = &bytes[0x14..0x24];
+    let name_end = name_field.iter().position(|&b| b == 0).unwrap_or(name_field.len());
+    let Ok(name) = std::str::from_utf8(&name_field[..name_end]) else {
+        return false;
+    };
+    if !name.eq_ignore_ascii_case(expected_name) {
+        return false;
+    }
+    let class_id = bytes[0x28];
+    let level = bytes[0x2B];
+    if class_id > 7 || level > 1 {
+        return false;
+    }
+    !bytes[0xD2..].windows(2).any(|w| w == b"gf")
 }
 
 fn resolve_save_path(save_dir: &Path, character: &str) -> PathBuf {
@@ -364,13 +495,34 @@ fn load_or_create_save(
         Err(err) if err.kind() == io::ErrorKind::NotFound => None,
         Err(err) => return Err(err),
     };
-    let Some(bytes) = existing.filter(|b| b.len() > CLASSIC_STUB_LEN) else {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(1, |d| u32::try_from(d.as_secs()).unwrap_or(u32::MAX));
-        return native_starter::create_for_edition(
-            source, character, class, edition, hardcore, ladder, seed, now,
-        );
+    let bytes = match existing {
+        None => {
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(1, |d| u32::try_from(d.as_secs()).unwrap_or(u32::MAX));
+            return native_starter::create_for_edition(
+                source, character, class, edition, hardcore, ladder, seed, now,
+            );
+        }
+        Some(bytes) if is_valid_classic_v96_stub(&bytes, character) => {
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(1, |d| u32::try_from(d.as_secs()).unwrap_or(u32::MAX));
+            return native_starter::create_for_edition(
+                source, character, class, edition, hardcore, ladder, seed, now,
+            );
+        }
+        Some(bytes) if bytes.len() <= CLASSIC_STUB_LEN => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "corrupted or truncated save file {:?} ({} bytes)",
+                    save_path.file_name().unwrap_or_default(),
+                    bytes.len()
+                ),
+            ));
+        }
+        Some(bytes) => bytes,
     };
     if bytes.len() >= 8 && u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) == CLASSIC_SAVE_VERSION {
         return upgrade_v96_to_v105(&bytes, source, native_tables, edition);
@@ -449,23 +601,73 @@ fn upgrade_v96_to_v105(
         .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, format!("v105 upgrade encode failed: {err}")))
 }
 
-/// Atomically write `bytes` to `path` via `<path>.tmp.<pid>` + `sync_all` + `rename`.
-pub fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
+fn temp_path_for(path: &Path) -> io::Result<PathBuf> {
     let mut tmp_name = path
         .file_name()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "save path has no file name"))?
         .to_os_string();
     tmp_name.push(format!(".tmp.{}", std::process::id()));
-    let tmp_path = path.with_file_name(tmp_name);
-    let mut file = fs::File::create(&tmp_path)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    drop(file);
-    fs::rename(&tmp_path, path)?;
+    Ok(path.with_file_name(tmp_name))
+}
+
+#[cfg(unix)]
+fn sync_parent_dir(path: &Path) {
+    if let Some(parent) = path.parent()
+        && let Ok(dir) = fs::File::open(parent)
+    {
+        let _ = dir.sync_all();
+    }
+}
+
+/// Stage and `sync_all` all target files before committing any via `rename`.
+pub fn atomic_write_staged(entries: &[(&Path, &[u8])]) -> io::Result<()> {
+    let mut staged: Vec<(PathBuf, &Path)> = Vec::with_capacity(entries.len());
+    for &(path, bytes) in entries {
+        let stage_res = (|| -> io::Result<PathBuf> {
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            let tmp_path = temp_path_for(path)?;
+            let mut file = fs::File::create(&tmp_path)?;
+            if let Err(err) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+                drop(file);
+                let _ = fs::remove_file(&tmp_path);
+                return Err(err);
+            }
+            drop(file);
+            Ok(tmp_path)
+        })();
+        match stage_res {
+            Ok(tmp_path) => staged.push((tmp_path, path)),
+            Err(err) => {
+                for (tmp_path, _) in staged {
+                    let _ = fs::remove_file(tmp_path);
+                }
+                return Err(err);
+            }
+        }
+    }
+    for (tmp_path, path) in &staged {
+        fs::rename(tmp_path, path)?;
+    }
+    #[cfg(unix)]
+    {
+        let mut synced_dirs: Vec<&Path> = Vec::new();
+        for (_, path) in &staged {
+            if let Some(parent) = path.parent()
+                && !synced_dirs.contains(&parent)
+            {
+                sync_parent_dir(path);
+                synced_dirs.push(parent);
+            }
+        }
+    }
     Ok(())
+}
+
+/// Atomically write `bytes` to `path` via `<path>.tmp.<pid>` + `sync_all` + `rename`.
+pub fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    atomic_write_staged(&[(path, bytes)])
 }
 
 struct SpSeat {
@@ -519,13 +721,18 @@ impl ClassicSpApplication {
         let Ok(admission) = &mut seat.admission else {
             return Ok(());
         };
-        if let Some(char_bytes) = admission.network_save(Some(snap))? {
-            atomic_write(&save_path, &char_bytes)?;
-        }
+        let char_bytes = admission.network_save(Some(snap))?;
         if let Ok(stash) = admission.stash_mut() {
             let image = stash.image();
-            atomic_write(&stash_path, &image.bytes)?;
+            let mut writes: Vec<(&Path, &[u8])> = Vec::with_capacity(2);
+            if let Some(ref bytes) = char_bytes {
+                writes.push((&save_path, bytes));
+            }
+            writes.push((&stash_path, &image.bytes));
+            atomic_write_staged(&writes)?;
             image.confirm();
+        } else if let Some(ref bytes) = char_bytes {
+            atomic_write_staged(&[(&save_path, bytes)])?;
         }
         Ok(())
     }
@@ -889,5 +1096,120 @@ impl MultiPeerApplication for ClassicSpApplication {
             self.departed = true;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_v96_stub(name: &str, class_id: u8, level: u8, file_size: u32) -> Vec<u8> {
+        let mut buf = vec![0u8; CLASSIC_STUB_LEN];
+        buf[0..4].copy_from_slice(&CLASSIC_SAVE_MAGIC.to_le_bytes());
+        buf[4..8].copy_from_slice(&CLASSIC_SAVE_VERSION.to_le_bytes());
+        buf[8..12].copy_from_slice(&file_size.to_le_bytes());
+        let name_bytes = name.as_bytes();
+        buf[0x14..0x14 + name_bytes.len()].copy_from_slice(name_bytes);
+        buf[0x28] = class_id;
+        buf[0x29] = 0x10;
+        buf[0x2A] = 0x1E;
+        buf[0x2B] = level;
+        buf
+    }
+
+    #[test]
+    fn save_dir_lock_blocks_second_session_until_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock1 = acquire_save_dir_lock(dir.path()).expect("first lock must succeed");
+        let err = acquire_save_dir_lock(dir.path()).expect_err("second lock must fail");
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(err.to_string(), "save directory is locked by another session");
+        drop(lock1);
+        let _lock2 = acquire_save_dir_lock(dir.path()).expect("lock after drop must succeed");
+    }
+
+    #[test]
+    fn classic_v96_stub_validation_accepts_valid_and_rejects_corrupted() {
+        let valid_335 = make_v96_stub("Hero", 1, 1, CLASSIC_STUB_LEN as u32);
+        assert!(is_valid_classic_v96_stub(&valid_335, "hero"));
+
+        let valid_zero_size = make_v96_stub("Warlock", 7, 0, 0);
+        assert!(is_valid_classic_v96_stub(&valid_zero_size, "Warlock"));
+
+        // Truncated 100-byte file must be rejected.
+        assert!(!is_valid_classic_v96_stub(&valid_335[..100], "Hero"));
+
+        // Bad magic must be rejected.
+        let mut bad_magic = valid_335.clone();
+        bad_magic[0..4].copy_from_slice(&0xDEAD_BEEFu32.to_le_bytes());
+        assert!(!is_valid_classic_v96_stub(&bad_magic, "Hero"));
+
+        // Wrong version must be rejected.
+        let mut bad_ver = valid_335.clone();
+        bad_ver[4..8].copy_from_slice(&105u32.to_le_bytes());
+        assert!(!is_valid_classic_v96_stub(&bad_ver, "Hero"));
+
+        // Mismatched name must be rejected.
+        assert!(!is_valid_classic_v96_stub(&valid_335, "Other"));
+
+        // Invalid class (> 7) and level (> 1) must be rejected.
+        let bad_class = make_v96_stub("Hero", 8, 1, CLASSIC_STUB_LEN as u32);
+        assert!(!is_valid_classic_v96_stub(&bad_class, "Hero"));
+        let bad_level = make_v96_stub("Hero", 1, 2, CLASSIC_STUB_LEN as u32);
+        assert!(!is_valid_classic_v96_stub(&bad_level, "Hero"));
+
+        // Embedded `gf` tag in reserved tail must be rejected.
+        let mut has_gf = valid_335.clone();
+        has_gf[0x100..0x102].copy_from_slice(b"gf");
+        assert!(!is_valid_classic_v96_stub(&has_gf, "Hero"));
+    }
+
+    #[test]
+    fn atomic_write_staged_commits_pair_and_preserves_existing_on_stage_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let char_path = dir.path().join("Hero.d2s");
+        let stash_path = dir.path().join("SharedStashSoftCoreV2.d2i");
+
+        atomic_write_staged(&[(&char_path, b"char-v1"), (&stash_path, b"stash-v1")]).unwrap();
+        assert_eq!(fs::read(&char_path).unwrap(), b"char-v1");
+        assert_eq!(fs::read(&stash_path).unwrap(), b"stash-v1");
+        assert!(!temp_path_for(&char_path).unwrap().exists());
+        assert!(!temp_path_for(&stash_path).unwrap().exists());
+
+        // Block staging of the second file by placing a directory at its temp path.
+        let blocked_stash_tmp = temp_path_for(&stash_path).unwrap();
+        fs::create_dir(&blocked_stash_tmp).unwrap();
+        let err = atomic_write_staged(&[(&char_path, b"char-v2"), (&stash_path, b"stash-v2")])
+            .expect_err("staging must fail when second temp path is a directory");
+        assert_ne!(err.kind(), io::ErrorKind::NotFound);
+        assert_eq!(fs::read(&char_path).unwrap(), b"char-v1");
+        assert_eq!(fs::read(&stash_path).unwrap(), b"stash-v1");
+        assert!(!temp_path_for(&char_path).unwrap().exists());
+        fs::remove_dir(&blocked_stash_tmp).unwrap();
+
+        // Orphan temp cleanup removes *.tmp.* files without touching live saves or lockfile.
+        let orphan = dir.path().join("Hero.d2s.tmp.99999");
+        let lockfile = dir.path().join(SAVE_DIR_LOCK_FILE);
+        fs::write(&orphan, b"partial").unwrap();
+        fs::write(&lockfile, b"").unwrap();
+        cleanup_orphaned_temps(dir.path());
+        assert!(!orphan.exists());
+        assert!(char_path.exists());
+        assert!(stash_path.exists());
+        assert!(lockfile.exists());
+    }
+
+    #[test]
+    fn windows_reserved_device_names_are_rejected() {
+        for bad in [
+            "CON", "con", "Prn", "AUX", "nul", "COM1", "com9", "LPT1", "lpt9",
+        ] {
+            assert!(is_windows_reserved_name(bad), "{bad} must be flagged reserved");
+            assert!(!is_valid_character_name(bad), "{bad} must be rejected");
+        }
+        assert!(!is_windows_reserved_name("Com10"));
+        for good in ["Hero", "Conan", "Auxin", "Nulled"] {
+            assert!(is_valid_character_name(good), "{good} must be accepted");
+        }
     }
 }

@@ -601,6 +601,7 @@ dependencies = [
 name = "d2-server"
 version = "0.1.0"
 dependencies = [
+ "bnet-crypt-vm",
  "ctrlc",
  "d2-bits",
  "d2-bnet",
