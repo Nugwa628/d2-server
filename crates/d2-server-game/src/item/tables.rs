@@ -85,6 +85,7 @@ pub(crate) mod item_type {
     pub(crate) const MISSILE_POTION: i32 = 38;
     pub(crate) const BODY_PART: i32 = 40;
     pub(crate) const WEAPON: i32 = 45;
+    pub(crate) const MELEE: i32 = 46;
     pub(crate) const ANY_ARMOR: i32 = 50;
     pub(crate) const MISCELLANEOUS: i32 = 52;
     pub(crate) const SOCKET_FILLER: i32 = 53;
@@ -595,6 +596,7 @@ pub(crate) struct ItemTables {
     /// Set rows with membership assigned during loading.
     pub(crate) set_defs: Vec<SetDef>,
     pub(crate) experience_max_levels: Vec<i32>,
+    pub(crate) two_handed_offhand_restrict: Vec<Option<i32>>,
 }
 
 /// Set member count, eight partial bonus slots from 0x10 and eight full bonus slots from 0x90.
@@ -884,6 +886,7 @@ impl ItemTables {
             gem_offsets: std::collections::BTreeMap::new(),
             set_defs: Vec::new(),
             experience_max_levels,
+            two_handed_offhand_restrict: Vec::new(),
         };
         tables.build_equivalence();
         Ok(tables)
@@ -917,6 +920,7 @@ impl ItemTables {
             gem_offsets: std::collections::BTreeMap::new(),
             set_defs: Vec::new(),
             experience_max_levels: Vec::new(),
+            two_handed_offhand_restrict: Vec::new(),
         };
         tables.build_equivalence();
         tables
@@ -991,6 +995,32 @@ impl ItemTables {
 
     pub(crate) fn item_type_row(&self, item_type: i32) -> Option<&ItemTypeRow> {
         self.types.get(usize::try_from(item_type).ok()?)
+    }
+
+    pub(crate) fn load_two_handed_offhand_restrict(&mut self, charstats_rows: &[u8]) {
+        let n = self.types.len() as i32;
+        self.two_handed_offhand_restrict = charstats_rows
+            .chunks_exact(0xC4)
+            .map(|row| {
+                let ty = i32::from(i16_at(row, 0x4A));
+                (ty > 0 && ty < n).then_some(ty)
+            })
+            .collect();
+    }
+
+    pub(crate) fn two_handed_offhand_restrict(&self, class_id: i32) -> Option<i32> {
+        usize::try_from(class_id).ok().and_then(|c| self.two_handed_offhand_restrict.get(c).copied().flatten())
+    }
+
+    pub(crate) fn allows_two_handed_offhand(&self, class_id: i32, a: &super::generate::Item, b: &super::generate::Item) -> bool {
+        let Some(restrict) = self.two_handed_offhand_restrict(class_id) else {
+            return false;
+        };
+        let is_2h_melee = |item: &super::generate::Item| {
+            self.item(item.class_id).is_some_and(|r| r.two_handed()) && self.is_a(item.class_id, item_type::MELEE)
+        };
+        let is_restrict = |item: &super::generate::Item| self.is_a(item.class_id, restrict);
+        (is_2h_melee(a) && is_restrict(b)) || (is_2h_melee(b) && is_restrict(a))
     }
 
     /// Check both types for the class, skipping the secondary type only when zero.
