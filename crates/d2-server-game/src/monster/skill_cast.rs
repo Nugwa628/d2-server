@@ -957,7 +957,8 @@ impl Ctx<'_> {
             11..=14 => self.sorc_start(player, skill_id, level),
             29 | 31 | 35 | 36 | 37 => self.pal_start(player, skill_id, level),
             56..=58 => self.druid_start(player, skill_id, level),
-            32..=34 | 38..=41 | 67 => self.bar_start(player, skill_id, level),
+            32..=34 | 38..=41 => self.bar_start(player, skill_id, level),
+            67 if self.st.rules.runs_d2r_added_content() => self.bar_start(player, skill_id, level),
             68 if self.native_double_swing(&row) => self.bar_start(player, skill_id, level),
             22..=28 => self.ass_start(player, skill_id, level),
             15..=21 => self.nec_start(player, skill_id, level),
@@ -1215,7 +1216,8 @@ impl Ctx<'_> {
             11..=14 => self.sorc_start(unit, skill_id, level),
             29 | 31 | 35 | 36 | 37 => self.pal_start(unit, skill_id, level),
             56..=58 => self.druid_start(unit, skill_id, level),
-            32..=34 | 38..=41 | 67 => self.bar_start(unit, skill_id, level),
+            32..=34 | 38..=41 => self.bar_start(unit, skill_id, level),
+            67 if self.st.rules.runs_d2r_added_content() => self.bar_start(unit, skill_id, level),
             68 if self.native_double_swing(&row) => self.bar_start(unit, skill_id, level),
             22..=28 => self.ass_start(unit, skill_id, level),
             15..=21 => self.nec_start(unit, skill_id, level),
@@ -2531,12 +2533,20 @@ mod gate_tests {
     }
 
     #[test]
-    fn frenzy_start_slot_67_is_table_driven_under_classic_rules() {
+    fn frenzy_start_slot_67_only_dispatches_with_d2r_added_content() {
         let frenzy = SkillRow { mana: 4, minmana: 4, ..row(67, 9) };
-        let legacy = RuntimeProfile::new(crate::DataProfile::Legacy114d, crate::GameRules::Classic113cExtended);
-        for profile in [RuntimeProfile::d2r34_classic_113c(), legacy, RuntimeProfile::d2r34_vanilla()] {
+        for (profile, dispatches) in [
+            (RuntimeProfile::legacy_114d(), false),
+            (RuntimeProfile::d2r34_classic_113c(), true),
+            (RuntimeProfile::d2r34_vanilla(), true),
+        ] {
             let mut area = area(profile, &[(50, frenzy)], &[]);
             area.with_ctx(|ctx| {
+                if !dispatches {
+                    assert!(ctx.srv_start_skill(PLAYER, 50), "{profile}");
+                    assert!(ctx.start_item_effect_skill(PLAYER, 50, 1), "{profile}");
+                    return;
+                }
                 assert!(!ctx.srv_start_skill(PLAYER, 50), "{profile}: not the current skill");
                 assert_eq!(ctx.u(PLAYER).stat(cstat::MANA), MANA, "{profile}: a refused start is free");
                 ctx.st.combat.current_skill.insert(PLAYER, 50);
@@ -2544,7 +2554,7 @@ mod gate_tests {
                 assert_eq!(MANA - ctx.u(PLAYER).stat(cstat::MANA), 4 * 256, "{profile}");
                 assert!(ctx.start_item_effect_skill(PLAYER, 50, 1), "{profile}");
             });
-            assert_eq!(unported(&area), 0, "{profile}");
+            assert_eq!(unported(&area), usize::from(!dispatches), "{profile}");
         }
     }
 
@@ -2939,7 +2949,7 @@ mod reassigned_skill_tests {
         assert_eq!((view.base_stat(stat::STRENGTH), view.stat(stat::STRENGTH)), (100, 130));
         let resolver = MapResolver::default().stat("strength", stat::STRENGTH as i32);
         let rows = [SkillRow { native: true, ..Default::default() }];
-        for (text, value) in [("stat('strength'.base)", 100), ("stat('strength'.accr)", 130), ("stat('strength'.mod)", 30)] {
+        for (text, value) in [("stat('strength'.base)", 100), ("stat('strength'.accr)", 130), ("stat('strength'.mod)", 130)] {
             let code = compile(text.as_bytes(), CalcKind::Skills, &resolver).unwrap();
             assert_eq!(SkillCalc::new(&rows, &code, &mut view).calc(0, 0, 1), value, "{text}");
         }

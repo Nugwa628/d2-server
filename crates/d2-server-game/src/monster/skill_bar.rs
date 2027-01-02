@@ -746,7 +746,7 @@ impl Ctx<'_> {
 
     /// Losing the last equipment grant stops the active player-owned skill before removal.
     pub(crate) fn stop_granted_skill(&mut self, unit: UnitId, skill: i32) {
-        if self.skill_row(skill).srvstopfunc != 1 {
+        if !self.st.rules.runs_d2r_added_content() || self.skill_row(skill).srvstopfunc != 1 {
             return;
         }
         let spin = self.bskill(unit, skill);
@@ -758,7 +758,7 @@ impl Ctx<'_> {
     /// A monster can select its next skill before leaving the old mode. Find
     /// the running spin by its movement flag even if the selection changed.
     pub(super) fn stop_monster_whirlwind(&mut self, unit: UnitId) {
-        if !self.st.combat.barb.moving.contains(&unit) {
+        if !self.st.rules.runs_d2r_added_content() || !self.st.combat.barb.moving.contains(&unit) {
             return;
         }
         let spin = self.st.combat.barb.skills.range((unit, i32::MIN)..=(unit, i32::MAX))
@@ -2391,10 +2391,13 @@ mod tests {
     }
 
     #[test]
-    fn stop_func_1_cleans_up_a_spin_under_classic_rules() {
+    fn stop_func_1_only_cleans_up_a_spin_with_d2r_added_content() {
         let spin = SkillRow { srvstopfunc: 1, aurastate: 50, ..Default::default() };
-        let legacy = RuntimeProfile::new(DataProfile::Legacy114d, GameRules::Classic113cExtended);
-        for profile in [RuntimeProfile::d2r34_classic_113c(), legacy] {
+        for (profile, cleans_up) in [
+            (RuntimeProfile::legacy_114d(), false),
+            (RuntimeProfile::d2r34_classic_113c(), true),
+            (RuntimeProfile::d2r34_vanilla(), true),
+        ] {
             let mut area = crate::monster::live_tests::kill_award_area();
             area.st.rules.runtime_profile = profile;
             area.st.rules.states.flags.resize(186, 0);
@@ -2411,8 +2414,8 @@ mod tests {
                     } else {
                         ctx.stop_granted_skill(unit, 7);
                     }
-                    assert_eq!(ctx.bskill(unit, 7).flags, 0, "{profile} unit {unit}");
-                    assert!(!ctx.u(unit).state(50), "{profile} unit {unit}");
+                    assert_eq!(ctx.bskill(unit, 7).flags, if cleans_up { 0 } else { sflag::MOVE }, "{profile} unit {unit}");
+                    assert_eq!(ctx.u(unit).state(50), !cleans_up, "{profile} unit {unit}");
                 }
             });
         }

@@ -5,7 +5,7 @@ use super::{SkillRow, cstat};
 use crate::monster::hit::apply_percent;
 use crate::seed::Seed;
 use d2_tables::DataProfile;
-use d2_tables::calc::{STAT_PART_BASE, STAT_PART_MOD};
+use d2_tables::calc::STAT_PART_BASE;
 
 /// The `tohit` parameter reads attack rate.
 const STAT_TOHIT: i32 = 19;
@@ -117,8 +117,6 @@ impl<U: SkillUnit + ?Sized> CalcHost for Frame<'_, '_, U> {
                     self.calc.unit.attack_rate()
                 } else if b == STAT_PART_BASE {
                     self.calc.unit.base_stat(a as u32)
-                } else if b == STAT_PART_MOD {
-                    self.calc.unit.stat(a as u32).wrapping_sub(self.calc.unit.base_stat(a as u32))
                 } else {
                     self.calc.unit.stat(a as u32)
                 }
@@ -515,18 +513,18 @@ mod stat_bound_tests {
     }
 
     #[test]
-    fn stat_part_selectors_read_total_base_and_added_values() {
+    fn stat_part_selectors_read_base_only_for_selector_one() {
         use d2_tables::calc::{CalcKind, MapResolver, compile};
-        let resolver = MapResolver::default().stat("strength", 0);
+        let resolver = MapResolver::default().stat("strength", 0).stat("tohit", STAT_TOHIT);
         let rows = [SkillRow { native: true, ..Default::default() }];
-        for (text, value) in [
-            ("stat('strength'.accr)", 130),
-            ("stat('strength'.base)", 100),
-            ("stat('strength'.mod)", 30),
-        ] {
+        for (part, value) in [("accr", 130), ("base", 100), ("mod", 130)] {
+            let text = format!("stat('strength'.{part})");
             let code = compile(text.as_bytes(), CalcKind::Skills, &resolver).unwrap();
             let mut unit = PartUnit(Seed::from_words(1, 2));
             assert_eq!(SkillCalc::new(&rows, &code, &mut unit).calc(0, 0, 1), value, "{text}");
+            let attack_text = format!("stat('tohit'.{part})");
+            let attack = compile(attack_text.as_bytes(), CalcKind::Skills, &resolver).unwrap();
+            assert_eq!(SkillCalc::new(&rows, &attack, &mut unit).calc(0, 0, 1), 5, "{attack_text}");
         }
     }
 
