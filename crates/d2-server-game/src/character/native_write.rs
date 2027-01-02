@@ -220,6 +220,10 @@ fn patch_demon(save: &mut D2rSave, original: &LiveSave, live: &LiveSave, tables:
             });
         }
         None => {
+            // Preserve an unrecognized imported demon section unless a restored pet was cleared.
+            if original.bound_demon == Some(None) {
+                return Ok(());
+            }
             if tail.demon.as_ref().is_none_or(|section| section.present != 0 || section.demon.is_some()) {
                 tail.demon = Some(DemonSection { section_version: 1, present: 0, padding: 0, demon: None });
             }

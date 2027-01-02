@@ -269,22 +269,12 @@ impl Area {
         let hp = scale_hp(unit.stat(stat::HITPOINTS), effective_max_hp, max_hp);
         let level = unit.stat(stat::LEVEL).max(1);
         let exp = unit.stat(stat::EXPERIENCE);
-        let bind_level = self
-            .st
-            .combat
-            .warlock
-            .minion_level(unit.guid)
-            .filter(|&lvl| lvl > 0)
-            .unwrap_or_else(|| skill_level(&self.st, &self.st.units[owner as usize], BIND));
-        let mut stats = vec![
+        let stats = vec![
             (stat::HITPOINTS as u16, 0, hp as u32),
             (stat::MAXHP as u16, 0, max_hp as u32),
             (stat::LEVEL as u16, 0, level as u32),
             (stat::EXPERIENCE as u16, 0, exp as u32),
         ];
-        if bind_level > 0 {
-            stats.push((aura::MODIFIERLIST_LEVEL as u16, 0, bind_level as u32));
-        }
         Some(BoundDemonSave {
             demon_type,
             class_id,
@@ -368,6 +358,17 @@ impl Ctx<'_> {
         at: (i32, i32),
         room: u32,
     ) -> Option<UnitId> {
+        // Owner supplies Bind Demon on every admission; saved modifier level cannot grant or override rank.
+        let bind_level = own_skill_level(self.st, self.u(owner), BIND).or_else(|| {
+            item_charges::charged_skills(self.st, owner)
+                .into_iter()
+                .filter(|node| node.skill == BIND)
+                .map(|node| node.effective_level(self.st))
+                .max()
+        })?;
+        if bind_level <= 0 {
+            return None;
+        }
         if !self.ensure_class(class_id) {
             eprintln!("live world: skipping saved bound demon with unloadable monster class {class_id}");
             return None;
@@ -431,14 +432,6 @@ impl Ctx<'_> {
         self.st.combat.summon.set_flag(unit, uflag::ISREVIVE | uflag::NOXP | uflag::NOTC, true);
         quest_hooks::set_alignment(self.st, unit, 1, true);
 
-        let bind_level = saved
-            .stat(aura::MODIFIERLIST_LEVEL as u16)
-            .filter(|&lvl| lvl > 0)
-            .or_else(|| {
-                let live = skill_level(self.st, self.u(owner), BIND);
-                (live > 0).then_some(live)
-            })
-            .unwrap_or(1);
         let limit = self.skill_calc_value(owner, row.petmax, BIND, bind_level).max(1);
         self.resummon_pet(owner, Some(unit), pet_type, limit);
         self.create_player_node(owner, unit);
@@ -487,14 +480,8 @@ impl Ctx<'_> {
             _ => {}
         }
         let effective_max_hp = self.u(unit).stat(stat::MAXHP).max(1);
-        let base_max_hp = saved_base_max
-            .or_else(|| self.u(unit).base_stats().get(&stat::MAXHP).copied().filter(|&v| v > 0))
-            .unwrap_or(effective_max_hp);
-        let hp = saved
-            .stat(stat::HITPOINTS as u16)
-            .filter(|&v| v > 0)
-            .map_or(effective_max_hp, |v| scale_hp(v, base_max_hp, effective_max_hp));
-        self.um(unit).set(stat::HITPOINTS, hp);
+        // Rejoining heals the pet after applying its base stats and active bonuses.
+        self.um(unit).set(stat::HITPOINTS, effective_max_hp);
 
         self.st.combat.summon.bound_origin.insert(unit, saved.origin);
         self.register_warlock_minion(unit, BIND, bind_level);
@@ -580,7 +567,7 @@ mod tests {
         assert_eq!(saved.stat(stat::HITPOINTS as u16), Some(150 << 8));
         assert_eq!(saved.stat(stat::MAXHP as u16), Some(400 << 8));
         assert_eq!(saved.stat(stat::LEVEL as u16), Some(37));
-        assert_eq!(saved.stat(aura::MODIFIERLIST_LEVEL as u16), Some(12));
+        assert_eq!(saved.stat(aura::MODIFIERLIST_LEVEL as u16), None);
 
         for profile in [DataProfile::D2r34Vanilla, DataProfile::D2r34Extended] {
             let tables = DemonTestTables(profile);
@@ -591,7 +578,15 @@ mod tests {
             assert_eq!(decoded, saved, "{profile:?}");
         }
 
+        let mut saved = saved;
+        saved.stats.push((aura::MODIFIERLIST_LEVEL as u16, 0, 20));
         let mut fresh = bind_area();
+        fresh.st.combat.skill_levels.remove(&0);
+        let before = fresh.st.units.len();
+        assert!(fresh.respawn_bound_demon(0, &saved, 777, (11, 22), (102, 100), 0).is_none());
+        assert_eq!(fresh.st.units.len(), before);
+        // Fixture caps ranks at four; current rank three must win over saved and previous ranks.
+        fresh.st.combat.set_player_skill(0, BIND, 3);
         let before_direct = fresh.st.combat.direct.len();
         let restored = fresh
             .respawn_bound_demon(0, &saved, 777, (11, 22), (102, 100), 0)
@@ -600,13 +595,13 @@ mod tests {
         assert_eq!(u.guid, 777);
         assert_eq!(u.class_id, class_id);
         assert_eq!(u.stat(stat::MAXHP), 400 << 8);
-        assert_eq!(u.stat(stat::HITPOINTS), 150 << 8);
+        assert_eq!(u.stat(stat::HITPOINTS), 400 << 8);
         assert_eq!(u.stat(stat::LEVEL), 37);
         assert_eq!(u.stat(stat::EXPERIENCE), 9876);
         assert_eq!(fresh.st.combat.summon.mon_type.get(&restored).copied(), Some(montype::UNIQUE | montype::CHAMPION));
         assert_eq!(fresh.st.combat.monskill.name_seed.get(&restored).copied(), Some(0xBEEF));
         assert_eq!(fresh.st.combat.summon.umods.get(&restored).map(Vec::as_slice), Some(&[5u8, 6, 27][..]));
-        assert_eq!(fresh.st.combat.warlock.minion_level(777), Some(12));
+        assert_eq!(fresh.st.combat.warlock.minion_level(777), Some(3));
         assert_eq!(fresh.st.combat.summon.owners_pet_type(0, 777), 21);
         assert!(fresh.st.combat.direct[before_direct..].iter().any(|&(to, ref pkt)| {
             to == 0
@@ -744,10 +739,10 @@ mod tests {
             let u = &rejoined.st.units[restored as usize];
             assert_eq!(u.base_stats().get(&stat::MAXHP).copied(), Some(base_max), "cycle {cycle}");
             assert_eq!(u.stat(stat::MAXHP), aura_eff_max, "cycle {cycle}");
-            assert_eq!(u.stat(stat::HITPOINTS), aura_eff_max / 2, "cycle {cycle}");
+            assert_eq!(u.stat(stat::HITPOINTS), aura_eff_max, "cycle {cycle}");
             current_save = rejoined.bound_demon_save_data(0).expect("re-saved");
             assert_eq!(current_save.stat(stat::MAXHP as u16), Some(base_max), "cycle {cycle}");
-            assert_eq!(current_save.stat(stat::HITPOINTS as u16), Some(base_max / 2), "cycle {cycle}");
+            assert_eq!(current_save.stat(stat::HITPOINTS as u16), Some(base_max), "cycle {cycle}");
         }
     }
 
@@ -810,5 +805,108 @@ mod tests {
             .respawn_bound_demon(0, &mixed_saved, 780, seed, (102, 100), 0)
             .expect("respawned with mixed components");
         assert_eq!(area.st.units[restored_mixed as usize].components, [0, 3, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn bound_demon_respawn_uses_item_grant_and_charge_ranks_without_learned_skill() {
+        use crate::item::generate::{Item, Named, mode as item_mode};
+        use crate::item::ground::{Loot, LootData};
+        use crate::item::skill_select::SkillRule;
+        use crate::item::tables::ItemTables;
+
+        let base_saved = |class_id: i32| BoundDemonSave {
+            demon_type: DEMON_TYPE_STANDARD,
+            class_id: class_id as u16,
+            stats: vec![
+                (stat::HITPOINTS as u16, 0, 120 << 8),
+                (stat::MAXHP as u16, 0, 400 << 8),
+                (aura::MODIFIERLIST_LEVEL as u16, 0, 20),
+            ],
+            ..Default::default()
+        };
+
+        // 1) Equipped item-granted Bind Demon (e.g. Grimoire staffmod, 0 learned rank).
+        let mut grant_area = bind_area();
+        let class_id = grant_area.st.rules.class.id;
+        grant_area.st.combat.skill_levels.remove(&0);
+        let player_class = grant_area.st.units[0].class_id;
+        grant_area.st.units[0].client = Some(0);
+        if let Some(rules) = grant_area.st.combat.rules.as_mut() {
+            std::sync::Arc::make_mut(&mut rules.skills)[BIND as usize].charclass = player_class;
+        }
+        let mut grant_data = LootData::new(ItemTables::synthetic(Vec::new(), Vec::new(), Vec::new()));
+        grant_data.skill_rules = vec![SkillRule::default(); BIND as usize + 1];
+        grant_data.skill_rules[BIND as usize].charclass = player_class as i8;
+        let mut grant_loot = Loot::new(std::sync::Arc::new(grant_data), 1);
+        let single_key = (cstat::ITEM_SINGLESKILL << 16) | BIND as u32;
+        grant_loot.inventory(0).item_stats.insert(single_key, 2);
+        grant_area.st.loot = Some(grant_loot);
+        grant_area.st.units[0].set(layer(BIND, cstat::ITEM_SINGLESKILL), 2);
+
+        let saved = base_saved(class_id);
+        let restored = grant_area
+            .respawn_bound_demon(0, &saved, 781, (11, 22), (102, 100), 0)
+            .expect("item-granted Bind Demon should restore");
+        assert_eq!(grant_area.st.units[restored as usize].stat(stat::HITPOINTS), 400 << 8);
+        assert_eq!(grant_area.st.combat.warlock.minion_level(781), Some(2));
+
+        // 2) Equipped charge-only Bind Demon (0 learned rank, no item grant).
+        let mut charge_area = bind_area();
+        charge_area.st.combat.skill_levels.remove(&0);
+        charge_area.st.units[0].client = Some(0);
+        let mut charge_tables = ItemTables::synthetic(Vec::new(), Vec::new(), Vec::new());
+        charge_tables.affix.charged_bits = 6;
+        charge_tables.affix.charged_mask = 0x3F;
+        let mut charge_loot = Loot::new(std::sync::Arc::new(LootData::new(charge_tables)), 1);
+        let charge_layer = ((BIND as u32) << 6) | 3;
+        let charge_key = (item_charges::STAT_ITEM_CHARGED_SKILL << 16) | charge_layer;
+
+        // Swap-slot charges must not grant restore ownership.
+        let mut stats = std::collections::BTreeMap::new();
+        stats.insert(charge_key, (5 << 8) | 2);
+        let swap_item = Item {
+            guid: 9001,
+            class_id: 0,
+            code: 0,
+            item_type: 0,
+            quality: 0,
+            file_index: 0,
+            item_level: 1,
+            version: 0,
+            flags: 0,
+            mode: item_mode::EQUIPMENT,
+            page: 0,
+            previous_page: 0,
+            body_loc: 11,
+            pos: (0, 0),
+            seed: d2_server_drlg::seed::Seed::from_words(0, 0),
+            item_seed: d2_server_drlg::seed::Seed::from_words(0, 0),
+            init_seed: 0,
+            mod_seed: 0,
+            stats,
+            variant: 0,
+            prefixes: [0; 3],
+            suffixes: [0; 3],
+            rare_prefix: 0,
+            rare_suffix: 0,
+            auto_magic: 0,
+            mods: Vec::new(),
+            action_stamp: 0,
+            unported: Vec::new(),
+            socketed: Vec::new(),
+            native: None,
+            named: Named::default(),
+        };
+        charge_loot.inventory(0).items.push(swap_item);
+        charge_area.st.loot = Some(charge_loot);
+        assert!(charge_area.respawn_bound_demon(0, &saved, 782, (11, 22), (102, 100), 0).is_none());
+
+        // Active equipment slot with remaining charges restores at charge level 3, ignoring saved 20.
+        charge_area.st.loot.as_mut().unwrap().inventory(0).items[0].body_loc = 4;
+        let restored_charge = charge_area
+            .respawn_bound_demon(0, &saved, 782, (11, 22), (102, 100), 0)
+            .expect("charge-only Bind Demon should restore");
+        assert_eq!(charge_area.st.units[restored_charge as usize].stat(stat::HITPOINTS), 400 << 8);
+        assert_eq!(charge_area.st.combat.warlock.minion_level(782), Some(3));
     }
 }
