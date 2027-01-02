@@ -21,6 +21,7 @@ bnet-crypt-vm = { workspace = true, optional = true }
 rustls = { workspace = true }
 same-file = { workspace = true }
 serde = { workspace = true }
+serde_json = { workspace = true }
 stormlib-rs = { workspace = true }
 tempfile = { workspace = true }
 d2-tickets = { workspace = true, optional = true }
